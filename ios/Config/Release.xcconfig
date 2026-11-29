@@ -1,3 +1,5 @@
 APS_ENVIRONMENT = production
 BACKEND_URL =
+// The commit a device build comes from, for diagnostics: CRIB_BUILD_REF=$(git rev-parse --short HEAD)
+CRIB_BUILD_REF =
 #include? "Local.xcconfig"

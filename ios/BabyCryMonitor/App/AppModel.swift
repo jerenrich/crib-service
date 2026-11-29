@@ -201,6 +201,9 @@ import UIKit
     @ObservationIgnored private var inactivityRestart = InactivityRestartTracker()
     @ObservationIgnored private let tracksInactivityRestart: Bool
     @ObservationIgnored private var protectedDataObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private var deviceConditionObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private var powerObserved = false
+    @ObservationIgnored private var reportedMonitoringCommand: UUID?
     private static let inactivityRestartKey = "inactivityRestart"
     private struct HeartbeatRequest {
         let id = UUID()
@@ -297,6 +300,10 @@ import UIKit
         } catch { storageHealthy = false; storageFailure = error; self.error = "Local metadata storage failed: \(error.localizedDescription)"; log.record("metadata_load_failed", error: error) }
         settingsDirty = defaults.bool(forKey: "settingsDirty")
         UIDevice.current.isBatteryMonitoringEnabled = true
+        // Start from the real state, so neither the timeline nor the first heartbeat
+        // reports a relaunch on the charger as power being connected.
+        let battery = UIDevice.current.batteryState
+        if battery != .unknown { powerConnected = battery == .charging || battery == .full; powerObserved = true }
         audio.onStatus = { [weak self] status in self?.audioChanged(status) }
         audio.onClassification = { [weak self] event in
             self?.consumeClassification(event)
@@ -453,6 +460,15 @@ import UIKit
             monitoringControlDeadline = defaults.object(forKey: monitoringControlPendingKey + "|deadline") as? Date ?? .distantPast
             monitoringControlMessage = "Waiting for nursery monitoring confirmation…"
             checkMonitoringControlDeadline()
+        }
+        if automaticallyStart {
+            let state = UIApplication.shared.applicationState
+            log.launchContext(appState: state == .active ? "active" : state == .background ? "background" : "inactive",
+                              protectedDataAvailable: UIApplication.shared.isProtectedDataAvailable, role: role?.rawValue, paired: paired,
+                              monitoringInterruptedAt: needsRestart ? interruptedMonitoringAt ?? currentTime() : nil,
+                              lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
+                              thermalState: ProcessInfo.processInfo.thermalState.rawValue)
+            startDeviceConditionLogging()
         }
         if needsRestart, role == .listener {
             engine.recordTimeline("monitoring_unverified", at: interruptedMonitoringAt ?? currentTime()); persist()
@@ -683,7 +699,7 @@ import UIKit
         clearLiveSound()
         setParentConnectionDeadline(nil)
         cancelCalibration()
-        stop(); flushLocalMonitoringReportBeforeReset()
+        stop(reason: "role_change"); flushLocalMonitoringReportBeforeReset()
         environmentRevision += 1; role = value; defaults.set(value.rawValue, forKey: "role")
         resetMonitoringControl()
         timeline = nil; timelineError = nil
@@ -864,21 +880,21 @@ import UIKit
             engine.markMonitoring(true); persist()
             guard storageHealthy else { return }
             lastSampleAt = currentTime(); needsRestart = false; error = nil
-            log.record("monitoring_started")
+            log.monitoring("started", source: remote ? "remote" : "local", commandID: commandID)
             recordBatterySample()
         } catch is CancellationError { return }
         catch { self.error = error.localizedDescription; log.record("monitoring_start_failed", error: error) }
     }
-    func stop(remote: Bool = false) {
+    func stop(remote: Bool = false, reason: String = "user") {
         invalidateNurserySoundCommands(cancelLocal: true, reason: "microphone_stop")
         if !remote { controlGeneration += 1 }
         clearMonitoringFailure()
         if !remote, role == .listener, paired { queueLocalMonitoringReport(false) }
-        haltMonitoring()
+        haltMonitoring(source: remote ? "remote" : "local", reason: reason)
     }
     /// Pause from either iPhone keeps capture available for remote resume, but
     /// no sample reaches detection or live sound. Stop releases the microphone.
-    func pauseMonitoring(remote: Bool = false) {
+    func pauseMonitoring(remote: Bool = false, commandID: UUID? = nil) {
         guard role == .listener, !starting, !managingDevice else { return }
         if !remote {
             controlGeneration += 1
@@ -895,7 +911,7 @@ import UIKit
         chartNotificationTimes.removeAll(); chartSampledAt = nil
         if standby { audioStatus = "Standby · Microphone on · Cry alerts off" }
         persist(); synchronizeLiveSound(); queueHeartbeat(); recordBatterySample()
-        log.record("monitoring_paused")
+        log.monitoring("paused", source: remote ? "remote" : "local", commandID: commandID)
     }
     /// Monitoring stopped without a person's Stop or Pause: the nursery is no longer
     /// covered. Send one persistent alert through the durable outbox; the server
@@ -920,11 +936,11 @@ import UIKit
     }
     /// Ends capture without reporting a Stop. Only a person's Stop may retire
     /// crying alerts; a stall or lost pairing must leave reminders running.
-    private func haltMonitoring() {
+    private func haltMonitoring(source: String, reason: String) {
         let wasActive = monitoring || recoveringAudio || microphoneActive
         detectionPaused = false; detectionStartedAt = nil
         audio.stop(); engine.suspend(); persist()
-        if wasActive { log.record("monitoring_stopped") }
+        if wasActive { log.monitoring("stopped", source: source, reason: reason) }
         recordBatterySample()
     }
     private var localMonitoringReportKey: String { pairingKey + "|localMonitoringReport" }
@@ -1003,17 +1019,20 @@ import UIKit
         do {
             let state = try await registeredClient().resumeOnUnlock(enabled)
             parentStatus?.resumeOnUnlock = state; monitoringControlError = nil
+            log.monitoringCommand(phase: enabled ? "resume_on_unlock_armed" : "resume_on_unlock_cancelled", role: "parent")
             monitoringControlMessage = state == nil ? nil : "Monitoring resumes when the nursery iPhone is unlocked"
             nextParentRefreshAt = .distantPast
         } catch {
             monitoringControlError = enabled ? "Couldn't arrange resuming on unlock. Check your connection and try again." : "Couldn't stop waiting for the unlock. Try again."
+            log.monitoringCommand(phase: "resume_on_unlock_failed", role: "parent", enabled: enabled, error: error)
         }
     }
     func requestMonitoring(_ enabled: Bool, ignoringRestartGate: Bool = false) async {
         guard role == .parent, paired, !requestingMonitoring, !managingDevice else { return }
         if enabled, !ignoringRestartGate, let restart = listenerRestartAt,
            restart.timeIntervalSince(currentTime()) < Self.restartGateWindow {
-            restartGatePrompt = RestartGatePrompt(restartAt: restart); return
+            restartGatePrompt = RestartGatePrompt(restartAt: restart)
+            log.monitoringCommand(phase: "gated", role: "parent", enabled: true); return
         }
         requestingMonitoring = true; defer { requestingMonitoring = false }
         if !enabled { remoteSound.disconnected(); parentMonitoringEvidence.pause(at: currentTime()) }
@@ -1023,6 +1042,7 @@ import UIKit
         monitoringControlDeadline = currentTime().addingTimeInterval(30)
         monitoringControlError = nil
         persistMonitoringControl()
+        log.monitoringCommand(phase: "requested", role: "parent", enabled: enabled, commandID: id)
         monitoringControlMessage = enabled ? "Start requested · Waiting for the nursery microphone…" : "Pause requested · Waiting for nursery confirmation…"
         do {
             let client = try await registeredClient()
@@ -1030,6 +1050,7 @@ import UIKit
             guard revision == environmentRevision, pendingMonitoringCommand?.id == id else { return }
             pendingMonitoringCommand = command
             persistMonitoringControl()
+            log.monitoringCommand(phase: "accepted", role: "parent", enabled: enabled, commandID: id)
             nextParentRefreshAt = .distantPast
             Task { await refreshParent() }
         } catch {
@@ -1040,13 +1061,14 @@ import UIKit
             if case BackendError.response(let code, _) = error, (400..<500).contains(code) {
                 monitoringControlDeadline = .distantPast
             }
-            log.record("monitoring_control_failed", error: error)
+            log.monitoringCommand(phase: "failed", role: "parent", enabled: enabled, commandID: id, error: error)
             persistMonitoringControl()
         }
         checkMonitoringControlDeadline()
     }
     private func checkMonitoringControlDeadline() {
         guard let command = pendingMonitoringCommand, let deadline = monitoringControlDeadline, currentTime() >= deadline else { return }
+        log.monitoringCommand(phase: "timed_out", role: "parent", enabled: command.enabled, commandID: command.id)
         monitoringControlError = command.enabled
             ? "Monitoring could not be started or verified. Open Crib Service on the nursery phone, check microphone permission and internet access, then try again. Do not rely on alerts until Monitoring is confirmed."
             : "Monitoring pause could not be verified. Check the nursery phone. Detection may still be active. If the service received your request, repeating crying alerts and the current connection-loss alerts were stopped."
@@ -1064,6 +1086,7 @@ import UIKit
         }
         guard status.paired else {
             monitoringControlError = "Monitoring could not be changed because the phones are no longer paired."
+            log.monitoringCommand(phase: "unpaired", role: "parent", enabled: pending.enabled, commandID: pending.id)
             pendingMonitoringCommand = nil; monitoringControlDeadline = nil; monitoringControlMessage = nil
             persistMonitoringControl()
             return
@@ -1084,6 +1107,7 @@ import UIKit
         if !command.enabled {
             remoteSound.disconnected(); parentMonitoringEvidence.pause(at: currentTime())
         }
+        log.monitoringCommand(phase: "confirmed", role: "parent", enabled: command.enabled, commandID: command.id)
         monitoringControlError = nil; pendingMonitoringCommand = nil; monitoringControlDeadline = nil
         persistMonitoringControl()
         return true
@@ -1098,14 +1122,19 @@ import UIKit
         // Persist before execution so a lost acknowledgement never replays a Start.
         if defaults.string(forKey: handledKey) != command.id.uuidString {
             defaults.set(command.id.uuidString, forKey: handledKey)
+            log.monitoringCommand(phase: "received", role: "listener", enabled: command.enabled, commandID: command.id)
             if command.enabled { await start(remote: true, deadline: deadline, commandID: command.id) }
-            else { pauseMonitoring(remote: true) }
+            else { pauseMonitoring(remote: true, commandID: command.id) }
         }
         guard revision == environmentRevision, control == controlGeneration, role == .listener else { return }
         // A route change can cancel the original audio.start() while recovery
         // continues. Leave this command pending and confirm on the next poll.
         guard !recoveringAudio else { return }
         let succeeded = command.enabled ? monitoring : !monitoring
+        if reportedMonitoringCommand != command.id {
+            reportedMonitoringCommand = command.id
+            log.monitoringCommand(phase: succeeded ? "applied" : "not_applied", role: "listener", enabled: command.enabled, commandID: command.id)
+        }
         do {
             try await client.completeMonitoring(command.id, succeeded: succeeded)
             guard revision == environmentRevision, control == controlGeneration else { return }
@@ -1323,6 +1352,19 @@ import UIKit
             requestImmediateAlertDelivery()
         }
         if previousState == .crying, state != .crying { queueHeartbeat() }
+    }
+    /// Heat and Low Power Mode can throttle or end background work. The launch line
+    /// has the starting values; these add each later change.
+    private func startDeviceConditionLogging() {
+        let center = NotificationCenter.default
+        deviceConditionObservers = [
+            center.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.log.record("thermal_state", code: ProcessInfo.processInfo.thermalState.rawValue) }
+            },
+            center.addObserver(forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.log.record("low_power_mode", code: ProcessInfo.processInfo.isLowPowerModeEnabled ? 1 : 0) }
+            }
+        ]
     }
     private func startInactivityRestartTracking() {
         recordInactivityRestart(inactivityRestart.launched(bootAt: Self.systemBootTime(), at: currentTime()))
@@ -1615,9 +1657,12 @@ import UIKit
         #endif
         batteryLevel = device.batteryLevel >= 0 ? Double(device.batteryLevel) : nil
         let powered = device.batteryState == .charging || device.batteryState == .full
-        if powerConnected != powered, role == .listener, paired {
+        // The first reading after launch is the starting state, not a change: a
+        // relaunch on the charger must not add "connected to power" to the timeline.
+        if powerObserved, powerConnected != powered, role == .listener, paired {
             engine.recordTimeline(powered ? "power_connected" : "power_disconnected", at: now); persist()
         }
+        if device.batteryState != .unknown { powerObserved = true }
         powerConnected = powered
         if microphoneActive, let lastSampleAt, now.timeIntervalSince(lastSampleAt) > 3 {
             let wasCovering = monitoring || (otherAudioPaused && !detectionPaused)
@@ -1625,7 +1670,7 @@ import UIKit
             // Queue the stop alert and begin its upload (under background time)
             // before releasing audio: without capture, iOS soon suspends the app.
             if wasCovering { reportUnexpectedStop() }
-            haltMonitoring(); error = "Monitoring stopped: microphone samples stopped arriving."; needsRestart = true
+            haltMonitoring(source: "automatic", reason: "audio_stalled"); error = "Monitoring stopped: microphone samples stopped arriving."; needsRestart = true
         }
         // Detection has been off for a minute without anyone pausing it. Once the
         // sound has stopped, detection is only waiting out its resume delay; an
@@ -2190,7 +2235,7 @@ import UIKit
             clearLiveSound()
             // The old pairing is gone: discard its unsent report rather than retrying it.
             resetMonitoringControl(); clearLocalMonitoringReport()
-            haltMonitoring(); pendingHeartbeats.removeAll(); timeline = nil; timelineError = nil
+            haltMonitoring(source: "automatic", reason: "pairing_changed"); pendingHeartbeats.removeAll(); timeline = nil; timelineError = nil
             engine = CrySessionManager(); configuration = engine.snapshot.configuration; persist()
             settingsDirty = false; defaults.set(false, forKey: "settingsDirty")
             needsRestart = false
@@ -2544,7 +2589,7 @@ import UIKit
         managingDevice = true
         clearLiveSound()
         defer { managingDevice = false }
-        cancelCalibration(); stop()
+        cancelCalibration(); stop(reason: "unpair")
         environmentRevision += 1
         pendingHeartbeats.removeAll(); heartbeatTask?.cancel(); settingsTask?.cancel(); listenerStatusTask?.cancel()
         let old = credential

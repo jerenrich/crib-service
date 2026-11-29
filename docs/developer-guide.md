@@ -162,8 +162,11 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild \
   -project ios/BabyCryMonitor.xcodeproj -scheme BabyCryMonitor \
   -configuration Debug -destination 'generic/platform=iOS' \
   -xcconfig .local/cribservice-rollout-2026-10-23/Local.current-signing.xcconfig \
+  CRIB_BUILD_REF=$(git rev-parse --short HEAD) \
   build
 ```
+
+`CRIB_BUILD_REF` is optional. It stamps the commit into the iPhone and Watch apps, where the diagnostic log's `launch_context` line and export header report it as `build_ref`. Without it they say `build_ref=unknown`; the version and build number alone are 1.0 and 1 for every build.
 
 Signing investigation on 25 October 2026: Xcode's account window showed `jordan.erenrich@gmail.com` and the Jordan Erenrich developer team with Admin access. The old **Crib Service Development** iPhone profile remains valid but lacks Time Sensitive support, newly required by the iOS target. The refreshed **iOS Team Provisioning Profile: com.jordanerenrich.cribservice**, created at 12:55:56 UTC, includes that entitlement. Xcode rejects this managed profile under globally forced manual signing. Automatic signing for both targets still reported `No Accounts` for the Watch target despite the visible account; the per-platform configuration above successfully built and deeply verified both apps and their embedded profiles with Time Sensitive support. That command-line error does not establish that the user is signed out of Xcode.
 
@@ -471,7 +474,7 @@ Unit tests cover brief noise, shorter episodes, confirmation-based timing, exact
 
 ## Privacy and retention
 
-Logging coverage, privacy guarantees, deployment steps and incident queries are documented in [the diagnostics review and runbook](diagnostics-review.md). Server diagnostics use a restricted D1 journal (seven-day scheduled retention, capped at 10,000 entries); automatic Worker request logging remains disabled. API request references connect opt-in app exports to server records without adding device identities or payloads to diagnostic rows. Apply migration `0003_diagnostics.sql` before deploying these Worker changes.
+Logging coverage, privacy guarantees, deployment steps and incident queries are documented in [the diagnostics review and runbook](diagnostics-review.md). Server diagnostics use a restricted D1 journal (seven-day scheduled retention; fast routine heartbeat, status and cron successes leave after 10,000 newer entries, and everything else is capped at 70,000); automatic Worker request logging remains disabled. API request references connect opt-in app exports to server records without adding device identities or payloads to diagnostic rows. Apply migration `0003_diagnostics.sql` before deploying these Worker changes.
 
 Microphone buffers exist only transiently in AVFoundation. Local episode maximum/average levels remain local. While Parent home is active, the nursery relays its current 32 quarter-second dBFS readings, applied threshold, detector state and episode timing through an authenticated TLS WebSocket for the shared live chart. These transient scalar readings are never written to D1, Durable Object storage, socket attachments, diagnostic logs, or the event timeline. The connection service operator handles the readings in transit. Audio recordings, microphone buffers and acoustic feature vectors are never uploaded. HTTPS also sends device authentication, push token, pairing code, configuration, timestamps, episode start/end/alert metadata, state, power/battery metadata, and alert events. Device metadata and episodes are sensitive; the Worker/database operator can access them.
 

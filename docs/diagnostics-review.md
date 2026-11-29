@@ -1,5 +1,50 @@
 # Logging and diagnostics review
 
+## Journal retention tiers, control provenance and launch context — 29 November 2026
+
+A review of the logs against recent incident work found five gaps. None of the changes adds audio, payloads, names, addresses or device identities, and none uploads a device log.
+
+**Server journal retention.** The journal's 10,000-row bound spanned about 23 hours in production, although rows are meant to last seven days. Of those rows 93% were fast routine successes (5,131 heartbeats, 2,790 status polls, 1,388 cron completions); only about 690 were anything else, such as alerts, dispatches, monitoring commands and failures. Migration `0021_journal_retention_tiers.sql` replaces the insert trigger:
+
+- A `heartbeat`, `status` or `maintenance` row with outcome `ok` and `elapsed_ms` under 2,000 still leaves once 10,000 newer entries exist.
+- Every other row, including slow and failed heartbeats, stays until the minute cron's seven-day expiry.
+- A hard bound removes any row once 70,000 newer entries exist (about seven days at the current rate), so a cron outage or a failure storm can't grow the table without limit.
+
+At the measured rate this keeps about 5,000 more rows, roughly 5 MB. The worst case is 70,000 rows, reached only if nearly every row for days is a non-routine one. The trigger reads at most 32 rows by primary key per insert. A routine row can outlive its window if the sequence skips more than 32 numbers at exactly that point; the other two bounds still remove it. Apply the migration before or with the Worker deploy; no Worker code depends on it.
+
+**Who made a control request.** `monitoring_commands` rows all end as `applied`, so they can't show which phone paused or resumed. API journal rows for `monitoring` (including resume-on-unlock), `settings`, `acknowledge`, `stop_alerts`, `resume_alerts` and `connection_preferences` now carry `details.actor`: `listener`, `owner`, `partner`, or `parent` when no second caregiver has joined. It is a role label like the existing caregiver `member` field, never a device identifier or name. Match a journal row to its command by time:
+
+```sql
+SELECT datetime(recorded_at/1000, 'unixepoch') AS utc, operation, outcome, http_status,
+       json_extract(details, '$.actor') AS actor
+FROM diagnostics
+WHERE operation IN ('monitoring', 'acknowledge', 'stop_alerts', 'resume_alerts', 'settings')
+ORDER BY sequence;
+```
+
+**Monitoring changes in the device logs.** The Listener's `monitoring_started`, `monitoring_paused` and `monitoring_stopped` lines now say where the change came from:
+
+- `source=local` is a tap on the nursery iPhone, `source=remote` a command from a caregiver's iPhone (with its `command_id`), and `source=automatic` a stop nobody asked for.
+- `monitoring_stopped` adds `reason=user|role_change|unpair|pairing_changed|audio_stalled`.
+- `monitoring_command phase=received|applied|not_applied role=listener enabled=… command_id=…` brackets each remote command, so a Start that failed without starting the microphone still leaves lines.
+
+A caregiver's iPhone writes `monitoring_command role=parent` with `phase=requested`, `accepted` (the server stored it), `confirmed` (a fresh heartbeat showed the requested state), `timed_out`, `failed` or `unpaired`. `phase=gated` is the Resume gate sheet opening instead of a request, and `resume_on_unlock_armed|cancelled|failed` are its choices. The command UUID is the same in the Parent's lines, the Listener's lines and `monitoring_commands.id`. A request the server rejects logs `failed` and then `timed_out`, because the rejection ends the wait at once.
+
+**Launch, exit and device conditions.** Each launch adds one line after `app_launched`:
+
+`launch_context app_state=active|inactive|background protected_data=… role=… paired=… monitoring_interrupted=… [monitoring_last_observed_at=…] low_power=… thermal=0–3 version=… build=… build_ref=… os=…`
+
+- `app_state=background` is a launch by iOS (a push, a refresh or a relaunch) with nobody opening the app.
+- `monitoring_interrupted=true` means monitoring was on when the previous process last saved its state, and `monitoring_last_observed_at` is that time: the latest moment the old process is known to have been monitoring.
+- `build_ref` is the commit passed as `CRIB_BUILD_REF` when the app was built (see the developer guide). It is `unknown` otherwise. The export header carries it too.
+- `app_terminating` is written when iOS ends the app in an orderly way, which includes closing it in the app switcher. A crash, a memory kill or an iPhone restart leaves no such line, so its absence before the next `app_launched` separates the two.
+- `memory_warning` (at most one line a minute) precedes most memory kills.
+- `thermal_state code=0–3` and `low_power_mode code=0|1` record each change after launch. Heat and Low Power Mode both restrict background work.
+
+**Phantom power event.** After a relaunch on the charger the Listener added "connected to power" to the timeline, because its first battery reading was compared with a default of "not connected". The first reading is now the starting state. The server still records a real change across a relaunch by comparing heartbeats.
+
+Validation: 491 Worker tests and both TypeScript checks pass, including new tests for the three retention rules and the role label. The iOS unit tests cover the new lines, their fixed vocabularies and the once-only command lines. Nothing here is deployed or installed: the migration and Worker need a deploy, and the device lines need a new build on each iPhone. `app_terminating`, `memory_warning` and the thermal and Low Power lines are driven by iOS callbacks that the simulator tests don't trigger, so they are unverified on a device.
+
 ## Listener inactivity restart tracking — 29 November 2026
 
 On 28 November at 23:10:18 J14 went offline for 14 minutes. It was iOS's inactivity reboot, not a Crib or Wi-Fi fault: an iPhone that hasn't been unlocked for about 72 hours restarts itself. The system log shows `AppleSEPKeyStore ... notifying user space of inactivity reboot`, then `SpringBoard ... Received device inactivity notification. Rebooting...`. Before the first unlock after a restart the iPhone joins no Wi-Fi (`allowAutoJoinBeforeFirstUnlock FALSE`) and Crib can't launch, so J14 stayed dark until it was unlocked at 23:24:31. Its last unlock was when monitoring was started on it at 25 November 23:09:33. Every pause and resume after that came from the Parent, and the restart came 72 h 45 s later.

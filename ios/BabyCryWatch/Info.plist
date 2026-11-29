@@ -8,6 +8,7 @@
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>$(MARKETING_VERSION)</string>
 <key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
+<key>CribBuildRef</key><string>$(CRIB_BUILD_REF)</string>
 <key>WKApplication</key><true/>
 <key>WKCompanionAppBundleIdentifier</key><string>com.jordanerenrich.cribservice</string>
 <key>WKRunsIndependentlyOfCompanionApp</key><false/>
