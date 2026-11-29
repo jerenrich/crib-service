@@ -144,6 +144,16 @@ struct DebugView: View {
             }
             if model.role == .listener {
                 Section {
+                    if let until = model.inactivityRestartTestUntil, until > Date() {
+                        Text("Reporting a restart at \(until.addingTimeInterval(-20 * 60).formatted(date: .omitted, time: .shortened)) until \(until.formatted(date: .omitted, time: .shortened))").font(.footnote)
+                        Button("End restart test", role: .destructive) { model.stopInactivityRestartTest() }
+                    } else {
+                        Button("Simulate restart in 20 minutes") { model.startInactivityRestartTest() }
+                    }
+                } header: { Text("Restart warning test") } footer: {
+                    Text("For 40 minutes this iPhone tells the server it was last unlocked 71 h 40 min ago, as if iOS will restart it 20 minutes from now. While monitoring, each caregiver in waking hours (07:30–21:30) gets the restart reminder within about a minute. To test the restart alarm too, close Crib in the app switcher within 20 minutes: about 3 minutes later the Parent gets \u{201C}Nursery iPhone restarted\u{201D} without the usual delay. Reopen Crib to end it.")
+                }
+                Section {
                     if model.captureTestRunning {
                         Button("Stop audio mode test", role: .destructive) { model.stopCaptureTest() }
                     } else {

@@ -13,6 +13,15 @@ Crib now tracks unlocks to predict the restart as the last unlock plus 72 hours.
 
 A missed unlock makes the prediction early, never late. Listener heartbeats carry `inactivityRestart` (last unlock, its source and the boot time) once the server advertises `unlock-tracking`. The Worker validates and stores it with the heartbeat; nothing acts on it yet. Verified on J14 on 29 November between 08:35 and 08:41: background Face ID unlocks and locks were all recorded, and the lock-time foreground blip was ignored.
 
+**Warnings and the restart alarm.** The Worker predicts the restart as the last unlock + 72 h, and the warnings treat it as 15 minutes earlier. Each caregiver iPhone sends `X-Crib-Time-Zone`, stored as `devices.time_zone`. Waking hours are 07:30–21:30 in that zone.
+- **When warnings go out.** Every minute, while the Listener is actively monitoring (not paused) and reported a real unlock (`observed` or `foreground`, never `boot`), cron may send each caregiver's iPhone one or two warnings:
+  - a heads-up at the latest waking moment at least 3 h before the deadline and no more than 24 h before it;
+  - a reminder in the last hour, if that falls in waking hours.
+  Nothing is sent in quiet hours, to an iPhone without a stored time zone, or for a Listener that has been silent for over 5 minutes. `restart_warnings` sends each warning once per predicted restart, so a new unlock cancels pending warnings by moving the prediction.
+- **How warnings look.** They're `interruption-level: active` banners on the iPhone only (`thread-id listener-restart`, `type listener_restart_warning`), so Sleep Focus can hold them. Diagnostics rows use `operation=restart_warning` with `restart_warning=heads_up|reminder`.
+- **The restart alarm.** If the Listener's last heartbeat came within 20 minutes of its predicted restart, the outage alarm skips the Parent's connection alert delay. It fires once the outage is detected (about 3 minutes), as `listener_disconnected` with `reason: inactivity_restart` and the title "Nursery iPhone restarted".
+- **Test mode.** The Listener's Diagnostics has **Restart warning test**. For 40 minutes its heartbeats report an unlock 71 h 40 min ago, so a reminder arrives within a minute in waking hours. Closing Crib in the app switcher during the test exercises the restart alarm. The real unlock record is untouched, and a relaunch ends the test.
+
 ## Watch inactive notification presentation — 6 November 2026
 
 Opening a custom Watch notification requests fresh Parent status. The visible

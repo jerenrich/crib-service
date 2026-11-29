@@ -15,9 +15,10 @@ export function payload(alert:Alert) {
  const unit=(value:number,name:string)=>`${value} ${name}${value===1?'':'s'}`;
  const duration=minutes>0?`${unit(minutes,'minute')}${seconds?` ${unit(seconds,'second')}`:''}`:unit(seconds,'second');
  const disconnected=alert.type==='listener_disconnected',failed=alert.type==='monitoring_failed';
- const otherAudio=failed&&alert.reason==='other_audio';
- const title=disconnected?'Listener connection lost':otherAudio?'Crying detection paused':failed?'Nursery monitoring stopped':alert.isTest?'Test · Crib Service':alert.isRepeat?'Repeat alert · Check on baby':'Baby is crying';
- const body=disconnected?`No Listener update for at least ${duration}. Check the nursery phone’s power, internet and monitoring. Snooze to pause alerts for the duration chosen in Settings.`:
+ const otherAudio=failed&&alert.reason==='other_audio',restarted=disconnected&&alert.reason==='inactivity_restart';
+ const title=restarted?'Nursery iPhone restarted':disconnected?'Listener connection lost':otherAudio?'Crying detection paused':failed?'Nursery monitoring stopped':alert.isTest?'Test · Crib Service':alert.isRepeat?'Repeat alert · Check on baby':'Baby is crying';
+ const body=restarted?'iOS restarted it because it had not been unlocked for 3 days. Monitoring is off until someone unlocks it with Face ID or its passcode. Snooze to pause alerts for the duration chosen in Settings.':
+  disconnected?`No Listener update for at least ${duration}. Check the nursery phone’s power, internet and monitoring. Snooze to pause alerts for the duration chosen in Settings.`:
   otherAudio?'Another sound is playing on the nursery iPhone, so crying is not being detected. Detection resumes by itself when the sound stops. Snooze to pause alerts for the duration chosen in Settings.':
   failed?'The nursery iPhone stopped listening unexpectedly and is not detecting crying. Tap Start on it. Snooze to pause alerts for the duration chosen in Settings.':alert.isRepeat&&!alert.isTest?'Crying was detected. Acknowledge this alert to snooze alerts for the duration chosen in Settings.':alert.isTest&&alert.isRepeat?'Repeating Watch alert test. Use Stop Watch test in iPhone Settings to end the test.':alert.isTest?`Test notification from your Listener. Simulated the ${duration} alert threshold.`:`Crying-like sound has continued for ${duration}. Started at ${new Date(alert.cryStartedAt).toISOString().slice(11,16)} UTC. Acknowledge to snooze alerts for the duration chosen in Settings.`;
  // Keep alerting metadata identical so both devices request system sound/haptics.
@@ -71,6 +72,14 @@ export async function sendSilentCryAlarmPush(env:Env,encryptedToken:string,alert
  return sendNotification(env,encryptedToken,crypto.randomUUID(),{...content,...(alert.isTest?{configuredAlertTest:true}:{}),
   ...(methods.appWake?{silentCryAlarm:true,...(alarmCycle?{alarmCycleId:alarmCycle}:{})}:{}),...(methods.extension?{alarmExtension:true}:{}),
   aps:{...aps,...(methods.appWake?{'content-available':1}:{}),...(methods.extension?{'mutable-content':1}:{})}},'phone',60,collapseID,latency);
+}
+/** A plain, non-Time-Sensitive banner on a caregiver's iPhone only: Sleep Focus may hold it. */
+export async function sendRestartWarning(env:Env,encryptedToken:string,kind:'heads_up'|'reminder',clock:string,restartMs:number,latency=new Latency()):Promise<PushResult> {
+ const title=kind==='reminder'?`Nursery iPhone restarts around ${clock}`:`Unlock the nursery iPhone before ${clock}`;
+ const body=kind==='reminder'?'Unlock it with Face ID or its passcode now, or monitoring stops until someone does.'
+  :`It hasn’t been unlocked for nearly 3 days, so iOS will restart it around ${clock}. Monitoring stops then until someone unlocks it with Face ID or its passcode.`;
+ const id=crypto.randomUUID(),expiration=Math.max(60,Math.floor((restartMs-Date.now())/1000));
+ return sendNotification(env,encryptedToken,id,{aps:{alert:{title,body},'thread-id':'listener-restart','interruption-level':'active',sound:'default'},type:'listener_restart_warning'},'phone',expiration,id,latency);
 }
 export async function sendConnectionPush(env:Env,encryptedToken:string,id:string,state:'offline'|'stopped',target:'phone'|'watch',latency=new Latency()):Promise<PushResult> {
  const title=state==='stopped'?'Listener monitoring stopped':'Listener connection lost';

@@ -169,6 +169,9 @@ import UIKit
     @ObservationIgnored private let alerts = AlertCoordinator()
     /// Diagnostics A/B test of capture modes on the Listener.
     private(set) var captureTestStatus: String?
+    /// Diagnostics: heartbeats report a restart about 20 minutes away until this time.
+    private(set) var inactivityRestartTestUntil: Date?
+    @ObservationIgnored private var inactivityRestartTestUnlockAt: Date?
     private(set) var captureTestRunning = false
     @ObservationIgnored private var captureTestTask: Task<Void, Never>?
     @ObservationIgnored var captureTestTiming = (segment: Duration.seconds(15), total: Duration.seconds(120))
@@ -1305,6 +1308,25 @@ import UIKit
             }
         ]
     }
+    private var inactivityRestartReport: InactivityRestartReport? {
+        if let until = inactivityRestartTestUntil, until > currentTime(), let unlockAt = inactivityRestartTestUnlockAt {
+            return InactivityRestartReport(lastUnlockAt: unlockAt, lastUnlockSource: .observed, bootAt: inactivityRestart.bootAt)
+        }
+        return inactivityRestart.report
+    }
+    /// Reports an unlock 71 h 40 min ago for 40 minutes, so the server predicts a
+    /// restart 20 minutes from now. The real unlock record is unchanged, and a
+    /// relaunch ends the test.
+    func startInactivityRestartTest() {
+        let now = currentTime()
+        inactivityRestartTestUnlockAt = now.addingTimeInterval(20 * 60 - InactivityRestartTracker.interval)
+        inactivityRestartTestUntil = now.addingTimeInterval(40 * 60)
+        log.record("inactivity_restart_test_started"); queueHeartbeat()
+    }
+    func stopInactivityRestartTest() {
+        inactivityRestartTestUntil = nil; inactivityRestartTestUnlockAt = nil
+        log.record("inactivity_restart_test_stopped"); queueHeartbeat()
+    }
     private func recordInactivityRestart(_ events: [InactivityRestartEvent]) {
         guard !events.isEmpty else { return }
         if let data = try? JSONEncoder().encode(inactivityRestart) { defaults.set(data, forKey: Self.inactivityRestartKey) }
@@ -1867,7 +1889,7 @@ import UIKit
                          microphoneActive: microphoneActive,
                          detectionPaused: otherAudioPaused && !detectionPaused ? CryAlert.otherAudioReason
                             : interruptedCoverage ? CryAlert.audioInterruptedReason : nil,
-                         inactivityRestart: tracksInactivityRestart ? inactivityRestart.report : nil)
+                         inactivityRestart: tracksInactivityRestart ? inactivityRestartReport : nil)
     }
     /// Capture stopped without a person's Stop or Pause: audio is still recovering
     /// (an interruption on a locked Listener), or capture failed and its stop alert

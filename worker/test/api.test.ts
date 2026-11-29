@@ -12,6 +12,7 @@ import {eventReference,recordDiagnostic,operationFor} from '../src/diagnostics';
 import {flushConnections} from '../src/connections';
 import {soundFrame} from '../src/live-sound';
 import {reserveAlarmRequest} from '../src/alarm-scheduling';
+import {flushRestartWarnings,dueRestartWarning,headsUpAt,restartClock,validTimeZone,predictedRestartMs} from '../src/restart-warnings';
 
 let testEnv:Env;
 const secret=btoa('0123456789abcdef0123456789abcdef');
@@ -45,7 +46,7 @@ beforeAll(async()=>{
  testEnv={...env};
 });
 beforeEach(async()=>{
- await env.DB.batch(['resolved_episodes','monitoring_commands','alert_snoozes','timeline_events','diagnostics','connection_notices','connection_states','events','heartbeats','pairs','pairing_codes','devices','rate_limits'].map(table=>env.DB.prepare(`DELETE FROM ${table}`)));
+ await env.DB.batch(['restart_warnings','resolved_episodes','monitoring_commands','alert_snoozes','timeline_events','diagnostics','connection_notices','connection_states','events','heartbeats','pairs','pairing_codes','devices','rate_limits'].map(table=>env.DB.prepare(`DELETE FROM ${table}`)));
  pushResponses=[];pushRequests=[];
  vi.stubGlobal('fetch',vi.fn(async(input:string|URL|Request,init?:RequestInit)=>{
   // The configured (development) host, or production once after BadDeviceToken.
@@ -284,6 +285,92 @@ describe('connection alerts, readiness and replacement',()=>{
   const content=JSON.parse(String(pushRequests[0].init?.body));
   expect(content).toMatchObject({type:'listener_disconnected',durationSeconds:600});
   expect(content.aps.alert.body).toContain('at least 10 minutes');
+ });
+ describe('iOS inactivity restart',()=>{
+  const hours=3600_000,utc=(iso:string)=>Date.parse(iso);
+  // A zone where the real current time is in waking hours, for end-to-end flushes.
+  const awakeZone=()=>['UTC','Asia/Tokyo','America/New_York','Asia/Kolkata','Pacific/Auckland','America/Los_Angeles','Europe/Berlin']
+   .find(zone=>{const [h,m]=new Intl.DateTimeFormat('en-GB',{timeZone:zone,hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(new Date()).split(':').map(Number);const t=h*60+m;return t>=7*60+40&&t<21*60+20;})!;
+  const unlockedAgo=(restartInMs:number,source='observed')=>({lastUnlockAt:new Date(Date.now()-72*hours+restartInMs).toISOString(),lastUnlockSource:source});
+  it('schedules warnings in waking hours with a 15-minute margin',()=>{
+   const london='Europe/London';
+   // Restart 23:24: heads-up from 20:09 (3 h before 23:09), no reminder in quiet hours.
+   const late=utc('2026-12-01T23:24:00Z');
+   expect(headsUpAt(late-15*60_000,london)).toBe(utc('2026-12-01T20:09:00Z'));
+   expect(dueRestartWarning(utc('2026-12-01T20:08:00Z'),late,london)).toBeNull();
+   expect(dueRestartWarning(utc('2026-12-01T20:10:00Z'),late,london)).toBe('heads_up');
+   expect(dueRestartWarning(utc('2026-12-01T22:30:00Z'),late,london)).toBeNull();
+   expect(restartClock(late,london)).toBe('23:05');
+   // Restart 03:00: the heads-up moves to the end of the previous evening.
+   const night=utc('2026-12-02T03:00:00Z');
+   expect(headsUpAt(night-15*60_000,london)).toBe(utc('2026-12-01T21:25:00Z'));
+   expect(dueRestartWarning(utc('2026-12-01T21:26:00Z'),night,london)).toBe('heads_up');
+   expect(dueRestartWarning(utc('2026-12-02T02:00:00Z'),night,london)).toBeNull();
+   // Restart 10:00: heads-up the evening before, reminder an hour before the deadline.
+   const morning=utc('2026-12-02T10:00:00Z');
+   expect(dueRestartWarning(utc('2026-12-02T07:40:00Z'),morning,london)).toBe('heads_up');
+   expect(dueRestartWarning(utc('2026-12-02T08:46:00Z'),morning,london)).toBe('reminder');
+   expect(dueRestartWarning(utc('2026-12-02T09:46:00Z'),morning,london)).toBeNull();
+   // More than 24 hours ahead: nothing yet. Summer time shifts the local hours.
+   expect(dueRestartWarning(utc('2026-11-30T12:00:00Z'),late,london)).toBeNull();
+   expect(dueRestartWarning(utc('2026-07-01T06:35:00Z'),utc('2026-07-01T08:30:00Z'),london)).toBe('heads_up');
+   expect(dueRestartWarning(utc('2026-07-01T07:20:00Z'),utc('2026-07-01T08:30:00Z'),london)).toBe('reminder');
+   expect(dueRestartWarning(utc('2026-07-01T06:25:00Z'),utc('2026-07-01T08:30:00Z'),london)).toBeNull();
+   expect(validTimeZone('Europe/London')).toBe('Europe/London');
+   for(const zone of ['Mars/Base','','../etc','x'.repeat(65),null])expect(validTimeZone(zone)).toBeNull();
+   expect(predictedRestartMs({lastUnlockAt:'2026-11-25T23:09:33.000Z',lastUnlockSource:'boot'})).toBeNull();
+   expect(predictedRestartMs({lastUnlockAt:'2026-11-25T23:09:33.000Z',lastUnlockSource:'observed'})).toBe(utc('2026-11-28T23:09:33Z'));
+  });
+  it('stores a valid Parent time zone from the request header',async()=>{
+   const {parent}=await paired();
+   const get=(zone:string)=>worker.fetch(new Request('https://monitor.test/v1/listener/status',{headers:{'CF-Connecting-IP':'127.0.0.1','x-crib-time-zone':zone,authorization:`Bearer ${parent.deviceId}.${parent.secret}`}}),testEnv);
+   const zone=async()=>(await env.DB.prepare('SELECT time_zone FROM devices WHERE id=?').bind(parent.deviceId).first<{time_zone:string|null}>())?.time_zone;
+   expect((await get('Europe/London')).status).toBe(200);expect(await zone()).toBe('Europe/London');
+   await get('Not/AZone');expect(await zone()).toBe('Europe/London');
+  });
+  it('warns the caregiver iPhone once, gently, only while monitoring with a known unlock',async()=>{
+   const {parent,listener}=await paired();
+   await call('device/push-token',parent,{token:'ab'.repeat(32)});await call('device/watch-push-token',parent,{token:'cd'.repeat(32)});
+   const zone=awakeZone();
+   await env.DB.prepare('UPDATE devices SET time_zone=? WHERE id=?').bind(zone,parent.deviceId).run();
+   // Paused, a boot placeholder, or no time zone: no warning.
+   await call('listener/heartbeat',listener,{...beat(listener,false),inactivityRestart:unlockedAgo(30*60_000)});await flushRestartWarnings(testEnv);
+   await call('listener/heartbeat',listener,{...beat(listener),inactivityRestart:unlockedAgo(30*60_000,'boot')});await flushRestartWarnings(testEnv);
+   await env.DB.prepare('UPDATE devices SET time_zone=NULL WHERE id=?').bind(parent.deviceId).run();
+   await call('listener/heartbeat',listener,{...beat(listener),inactivityRestart:unlockedAgo(30*60_000)});await flushRestartWarnings(testEnv);
+   expect(pushRequests).toHaveLength(0);
+   await env.DB.prepare('UPDATE devices SET time_zone=? WHERE id=?').bind(zone,parent.deviceId).run();
+   mockPush();await flushRestartWarnings(testEnv);await flushRestartWarnings(testEnv);
+   expect(pushRequests).toHaveLength(1);
+   const content=JSON.parse(String(pushRequests[0].init?.body));
+   expect(content).toMatchObject({type:'listener_restart_warning',aps:{'interruption-level':'active','thread-id':'listener-restart'}});
+   expect(content.aps.alert.title).toMatch(/^Nursery iPhone restarts around \d\d:\d\d$/);
+   expect(new Headers(pushRequests[0].init?.headers).get('apns-topic')).toBe('com.example.BabyCryMonitor');
+   // A fresh unlock predicts a new restart three days away: nothing more to send.
+   await call('listener/heartbeat',listener,{...beat(listener),inactivityRestart:unlockedAgo(72*hours)});await flushRestartWarnings(testEnv);
+   expect(pushRequests).toHaveLength(1);
+  });
+  it('alarms as soon as an outage matches the predicted restart, and says why',async()=>{
+   const {parent,listener}=await paired();
+   await env.DB.prepare('UPDATE devices SET connection_alert_delay=600 WHERE id=?').bind(parent.deviceId).run();
+   await call('device/push-token',parent,{token:'ab'.repeat(32)});
+   await call('listener/heartbeat',listener,{...beat(listener),inactivityRestart:unlockedAgo(60_000)});await flushConnections(testEnv);
+   // Silent for 4 minutes, well inside the 10-minute delay: the restart explains it.
+   await stale();mockPush();await flushConnections(testEnv);await flushConnections(testEnv);
+   expect(pushRequests).toHaveLength(1);
+   const content=JSON.parse(String(pushRequests[0].init?.body));
+   expect(content).toMatchObject({type:'listener_disconnected',reason:'inactivity_restart'});
+   expect(content.aps.alert.title).toBe('Nursery iPhone restarted');
+   expect(content.aps['interruption-level']).toBe('time-sensitive');
+  });
+  it('keeps the chosen delay for an outage far from the predicted restart',async()=>{
+   const {parent,listener}=await paired();
+   await env.DB.prepare('UPDATE devices SET connection_alert_delay=600 WHERE id=?').bind(parent.deviceId).run();
+   await call('device/push-token',parent,{token:'ab'.repeat(32)});
+   await call('listener/heartbeat',listener,{...beat(listener),inactivityRestart:unlockedAgo(2*hours)});await flushConnections(testEnv);
+   await stale();await flushConnections(testEnv);await flushConnections(testEnv);
+   expect(pushRequests).toHaveLength(0);
+  });
  });
  it('validates the delay, keeps the opt-in and detects outages sooner for short delays',async()=>{
   const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
@@ -2299,7 +2386,7 @@ describe('monitoring controls',()=>{
   const ready=new Promise<void>(r=>{entered=r;}),gate=new Promise<void>(r=>{release=r;});
   const db=interceptDB(async(sql,_args,method,execute)=>{
    const result=await execute();
-   if(sql.includes('SELECT n.*,d.connection_alert_delay FROM connection_notices n')&&method==='all'){entered();await gate;}
+   if(sql.includes('SELECT n.*,d.connection_alert_delay,h.metadata FROM connection_notices n')&&method==='all'){entered();await gate;}
    return result;
   });
   const cron=flushConnections({...testEnv,DB:db});await ready;
