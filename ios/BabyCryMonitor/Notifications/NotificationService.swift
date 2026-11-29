@@ -197,6 +197,8 @@ extension NotificationProviding {
 }
 @MainActor final class AppDelegate: NSObject, UIApplicationDelegate {
     var notifications: (any NotificationProviding)?
+    /// Set at launch, so lifecycle lines don't depend on a window having appeared.
+    static weak var log: DiagnosticLog?
     func application(_ application: UIApplication, didReceiveRemoteNotification userInfo: [AnyHashable: Any]) async -> UIBackgroundFetchResult {
         if userInfo["networkCheckIn"] as? Bool == true {
             await NotificationService.onCheckIn?()
@@ -210,6 +212,10 @@ extension NotificationProviding {
         return .noData
     }
     func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) { notifications?.registered(deviceToken) }
+    /// Closing Crib in the app switcher ends it through here; a crash, a memory kill
+    /// or an iPhone restart does not. The line is written before this returns.
+    func applicationWillTerminate(_ application: UIApplication) { Self.log?.record("app_terminating") }
+    func applicationDidReceiveMemoryWarning(_ application: UIApplication) { Self.log?.record("memory_warning") }
     func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
         (notifications as? NotificationService)?.log?.record("push_registration_failed", error: error)
         notifications?.failed()

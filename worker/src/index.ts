@@ -84,6 +84,10 @@ export default {
     // At-home restart reminders compare networks. Never delay a crying alert for it.
     if(!alertUpload){const observed=observeNetwork(env,device,ip).catch(()=>{});if(ctx)ctx.waitUntil(observed);else await observed;}
     const family=device.role==='parent'?await familyFor(env,device):null;
+    // A fixed role label on people's control actions: which side paused, resumed,
+    // snoozed or changed settings. `parent` means no second caregiver has joined.
+    if(['POST /v1/monitoring','POST /v1/monitoring/resume-on-unlock','POST /v1/settings','POST /v1/alert/resume','POST /v1/alert/stop','POST /v1/alert/acknowledge','POST /v1/connection-alerts'].includes(route))
+     latency.details.actor=device.role==='listener'?'listener':!family?'parent':family.owner_id===device.id?'owner':'partner';
     const sharedRoutes=['GET /v1/listener/status','GET /v1/timeline','GET /v1/live-sound','POST /v1/monitoring','POST /v1/settings','POST /v1/alert/resume','POST /v1/alert/stop','POST /v1/alert/acknowledge','POST /v1/connection-alerts','POST /v1/monitoring/resume-on-unlock'];
     const nurserySnooze=device.role==='listener'&&['POST /v1/alert/acknowledge','POST /v1/alert/resume','POST /v1/alert/stop'].includes(route);
     const shared=nurserySnooze?await listenerSnoozeDevice(env,device):sharedRoutes.includes(route)?await sharedDevice(env,device,family):device;

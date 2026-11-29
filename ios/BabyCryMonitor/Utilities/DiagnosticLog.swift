@@ -36,6 +36,7 @@ import Observation
     private static let timestampStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
     private static let events: Set<String> = [
         "inactivity_restart_test_started", "inactivity_restart_test_stopped", "network_check_in_received",
+        "app_terminating", "memory_warning", "thermal_state", "low_power_mode",
         "alert_pipeline_ready", "classifier_alert_pipeline_ready", "nursery_sound_pipeline_ready", "app_launched", "background_time_expired", "alarm_snapshot_failed", "alarm_snapshot_unavailable", "alarm_lock_probe_failed", "alarm_journal_failed", "alarm_attempts_upload_discarded", "monitoring_start_superseded", "foreground", "background", "monitoring_recovered_after_relaunch",
         "paired_successfully", "pairing_created", "pairing_failed", "credential_failed", "metadata_load_failed",
         "monitoring_started", "monitoring_stopped", "monitoring_paused", "monitoring_start_failed", "microphone_permission_denied",
@@ -95,11 +96,12 @@ import Observation
                                       "backend_unavailable", "push_token_upload_failed", "watch_sync_failed", "watch_snapshot_failed", "watch_snapshot_received",
                                       "listener_status_failed", "monitoring_start_blocked_storage", "monitoring_start_blocked_safety",
                                       "parent_connection_warning_armed", "parent_connection_warning_failed", "watch_payload_unrecognized",
-                                      "alert_held_for_monitoring_report"]
+                                      "alert_held_for_monitoring_report", "memory_warning"]
         // State re-read on every foreground: keep the first value and any change.
         let states: Set<String> = ["notification_sound_permission_before_request", "notification_alert_permission",
                                    "notification_sound_permission", "notification_time_sensitive_permission", "notification_wake_problems",
-                                   "notification_permission_allowed", "notification_permission_denied", "push_token_uploaded"]
+                                   "notification_permission_allowed", "notification_permission_denied", "push_token_uploaded",
+                                   "thermal_state", "low_power_mode"]
         let details = error.map { Self.errorDetails($0) } ?? ""
         let fingerprint = "event_\(event)_\(code ?? 0)_\(details)"
         if states.contains(event) {
@@ -114,6 +116,52 @@ import Observation
     #if os(iOS)
     func inactivityRestart(_ event: InactivityRestartEvent) { append(event.logLine) }
     #endif
+    /// What this process started as. iOS also launches Crib in the background for a
+    /// push or refresh, and after a crash or restart; only fixed tokens and numbers.
+    func launchContext(appState: String, protectedDataAvailable: Bool?, role: String?, paired: Bool,
+                       monitoringInterruptedAt: Date?, lowPowerMode: Bool, thermalState: Int) {
+        var entry = "launch_context app_state=\(["active", "inactive", "background"].contains(appState) ? appState : "unknown")"
+        entry += " protected_data=\(protectedDataAvailable.map(String.init) ?? "unknown")"
+        entry += " role=\(role.flatMap { ["listener", "parent"].contains($0) ? $0 : nil } ?? "unset") paired=\(paired)"
+        // Monitoring was on when the previous process last saved its state.
+        entry += " monitoring_interrupted=\(monitoringInterruptedAt != nil)"
+        if let at = monitoringInterruptedAt { entry += " monitoring_last_observed_at=\(at.formatted(Self.timestampStyle))" }
+        entry += " low_power=\(lowPowerMode) thermal=\((0...3).contains(thermalState) ? String(thermalState) : "unknown")"
+        append(entry + " " + Self.buildFields)
+    }
+    /// A monitoring change on the Listener: which iPhone asked for it, and why it stopped.
+    func monitoring(_ change: String, source: String, commandID: UUID? = nil, reason: String? = nil) {
+        guard ["started", "paused", "stopped"].contains(change), ["local", "remote", "automatic"].contains(source) else { return }
+        var entry = "monitoring_\(change) source=\(source)"
+        if let commandID { entry += " command_id=\(commandID.uuidString.lowercased())" }
+        if let reason, ["user", "role_change", "unpair", "pairing_changed", "audio_stalled"].contains(reason) { entry += " reason=\(reason)" }
+        append(entry)
+    }
+    /// A remote Start or Pause. The command UUID is the same on the Parent, the
+    /// server's `monitoring_commands` row and the Listener.
+    func monitoringCommand(phase: String, role: String, enabled: Bool? = nil, commandID: UUID? = nil, error: (any Error)? = nil) {
+        guard ["parent", "listener"].contains(role),
+              ["requested", "accepted", "confirmed", "timed_out", "failed", "gated", "unpaired", "resume_on_unlock_armed",
+               "resume_on_unlock_cancelled", "resume_on_unlock_failed", "received", "applied", "not_applied"].contains(phase) else { return }
+        var entry = "monitoring_command phase=\(phase) role=\(role)"
+        if let enabled { entry += " enabled=\(enabled)" }
+        if let commandID { entry += " command_id=\(commandID.uuidString.lowercased())" }
+        if let error { entry += " " + Self.errorDetails(error) }
+        append(entry)
+    }
+    /// The app's version and, when the build supplied one, the commit it was built from.
+    private static var buildFields: String {
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        return "version=\(bundleValue("CFBundleShortVersionString", "^[0-9.]{1,16}$")) build=\(bundleValue("CFBundleVersion", "^[0-9.]{1,16}$"))"
+            + " build_ref=\(buildRef) os=\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)"
+    }
+    /// `CRIB_BUILD_REF` at build time: a commit hash, or `unknown` when none was passed.
+    private static var buildRef: String { bundleValue("CribBuildRef", "^[0-9a-f]{7,40}(-dirty)?$") }
+    private static func bundleValue(_ key: String, _ pattern: String) -> String {
+        guard let text = Bundle.main.object(forInfoDictionaryKey: key) as? String,
+              text.range(of: pattern, options: .regularExpression) != nil else { return "unknown" }
+        return text
+    }
     func alertRequestStarted(eventID: UUID, clientRequestID: UUID) {
         append("alert_upload phase=started event_id=\(eventID.uuidString.lowercased()) client_request_id=\(clientRequestID.uuidString.lowercased())")
     }
@@ -569,7 +617,7 @@ import Observation
             classifierPending = "classifier_recovery_pending " + pending + " suppressed_failures=\(suppressedClassifierFailures)\n"
         }
         #endif
-        return "Crib Service diagnostics · app=\(version) build=\(build) os=\(ProcessInfo.processInfo.operatingSystemVersionString)\npersistence=\(persistenceAvailable ? "available" : "unavailable")\n"
+        return "Crib Service diagnostics · app=\(version) build=\(build) build_ref=\(Self.buildRef) os=\(ProcessInfo.processInfo.operatingSystemVersionString)\npersistence=\(persistenceAvailable ? "available" : "unavailable")\n"
             + "retention_limit=\(Self.maximumLines) retained_lines=\(lines.count)\n"
             + "first_record_at=\(coverageDate(lines.first)) last_record_at=\(coverageDate(lines.last))\n"
             + "diagnostic_coverage " + coverageFields + "\n"

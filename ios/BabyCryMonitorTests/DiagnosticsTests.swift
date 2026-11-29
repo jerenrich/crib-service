@@ -4,6 +4,47 @@ import XCTest
 @testable import BabyCryMonitor
 
 extension DiagnosticsTests {
+    @MainActor func testLaunchContextAndMonitoringProvenanceUseFixedVocabulary() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let log = DiagnosticLog(directory: directory), id = UUID(), interrupted = Date(timeIntervalSince1970: 1_800_000_000)
+        log.launchContext(appState: "background", protectedDataAvailable: false, role: "listener", paired: true,
+                          monitoringInterruptedAt: interrupted, lowPowerMode: false, thermalState: 1)
+        let launch = try XCTUnwrap(log.lines.last)
+        XCTAssertTrue(launch.contains("launch_context app_state=background protected_data=false role=listener paired=true monitoring_interrupted=true monitoring_last_observed_at=2027-01-15T08:00:00.000Z low_power=false thermal=1 version="))
+        XCTAssertNotNil(launch.range(of: " build=[0-9.]+ build_ref=(unknown|[0-9a-f]{7,40}(-dirty)?) os=[0-9]+\\.[0-9]+\\.[0-9]+$", options: .regularExpression),
+                        "A commit when the build passed one, otherwise unknown")
+        log.launchContext(appState: "private state", protectedDataAvailable: nil, role: "private role", paired: false,
+                          monitoringInterruptedAt: nil, lowPowerMode: true, thermalState: 99)
+        XCTAssertTrue(log.lines.last!.contains("launch_context app_state=unknown protected_data=unknown role=unset paired=false monitoring_interrupted=false low_power=true thermal=unknown"))
+        log.monitoring("started", source: "remote", commandID: id)
+        XCTAssertTrue(log.lines.last!.hasSuffix("monitoring_started source=remote command_id=\(id.uuidString.lowercased())"))
+        log.monitoring("stopped", source: "automatic", reason: "audio_stalled")
+        XCTAssertTrue(log.lines.last!.hasSuffix("monitoring_stopped source=automatic reason=audio_stalled"))
+        log.monitoring("stopped", source: "local", reason: "private reason")
+        XCTAssertTrue(log.lines.last!.hasSuffix("monitoring_stopped source=local"))
+        let count = log.lines.count
+        log.monitoring("exploded", source: "local"); log.monitoring("started", source: "someone")
+        log.monitoringCommand(phase: "private", role: "parent"); log.monitoringCommand(phase: "requested", role: "stranger")
+        XCTAssertEqual(log.lines.count, count, "Unknown values are dropped, never written")
+        log.monitoringCommand(phase: "failed", role: "parent", enabled: true, commandID: id,
+                              error: URLError(.timedOut, userInfo: [NSLocalizedDescriptionKey: "private-description"]))
+        XCTAssertTrue(log.lines.last!.contains("monitoring_command phase=failed role=parent enabled=true command_id=\(id.uuidString.lowercased()) domain=NSURLErrorDomain code=-1001"))
+        XCTAssertFalse(log.export.contains("private"))
+        XCTAssertTrue(DiagnosticLog(directory: directory).lines.contains { $0.contains("monitoring_command phase=failed") }, "The lines are saved")
+    }
+    @MainActor func testLifecycleAndDeviceConditionLinesKeepChangesAndSampleRepeats() {
+        let log = DiagnosticLog(directory: URL(fileURLWithPath: "/dev/null"))
+        for code in [0, 0, 2, 2, 0] { log.record("thermal_state", code: code) }
+        XCTAssertEqual(log.lines.filter { $0.contains("thermal_state") }.map { String($0.split(separator: " ").last!) }, ["code=0", "code=2", "code=0"])
+        for code in [1, 1, 0] { log.record("low_power_mode", code: code) }
+        XCTAssertEqual(log.lines.filter { $0.contains("low_power_mode") }.count, 2)
+        for _ in 0..<5 { log.record("memory_warning") }
+        XCTAssertEqual(log.lines.filter { $0.contains("memory_warning") }.count, 1, "A burst of warnings is one line a minute")
+        log.record("app_terminating")
+        XCTAssertTrue(log.lines.last!.hasSuffix("app_terminating"))
+    }
+
     @MainActor func testLockProbeFailureKeepsErrorCodeWithoutPrivatePaths() {
         let log = DiagnosticLog(directory: URL(fileURLWithPath: "/dev/null"))
         let secret = "/private/lock-probe-path"

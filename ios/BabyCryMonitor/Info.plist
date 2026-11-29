@@ -8,6 +8,7 @@
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>$(MARKETING_VERSION)</string>
 <key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
+<key>CribBuildRef</key><string>$(CRIB_BUILD_REF)</string>
 <key>LSRequiresIPhoneOS</key><true/>
 <key>NSMicrophoneUsageDescription</key><string>Listen for sustained crying-like sound. Audio is processed on this iPhone. You can optionally save calibration recordings locally and explicitly export them.</string>
 <key>NSAlarmKitUsageDescription</key><string>Create silent-tone alarms for crying or a lost Listener connection when you enable Silent Watch alarms, and run alarm tests you request.</string>
