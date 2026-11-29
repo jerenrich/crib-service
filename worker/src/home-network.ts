@@ -38,12 +38,12 @@ export async function observeNetwork(env:Env,device:Device,ip:string|null,now=Da
  if(device[column]===hash&&now-(device[`${column}_at`]??0)<networkWriteIntervalMs)return;
  await env.DB.prepare(`UPDATE devices SET ${column}=?,${column}_at=? WHERE id=?`).bind(hash,now,device.id).run();
 }
-function fresh(at:number|null|undefined,now:number) {return at!=null&&now-at<=homeFreshnessMs;}
+function fresh(at:number|null|undefined,now:number,within:number) {return at!=null&&now-at<=within;}
 /** Both devices were recently on the same network, in either address family. */
-export function sameNetwork(a:NetworkColumns,b:NetworkColumns,now=Date.now()):boolean {
+export function sameNetwork(a:NetworkColumns,b:NetworkColumns,now=Date.now(),within=homeFreshnessMs):boolean {
  return (['v4','v6'] as const).some(family=>{
   const hash=a[`network_${family}`];
-  return !!hash&&hash===b[`network_${family}`]&&fresh(a[`network_${family}_at`],now)&&fresh(b[`network_${family}_at`],now);
+  return !!hash&&hash===b[`network_${family}`]&&fresh(a[`network_${family}_at`],now,within)&&fresh(b[`network_${family}_at`],now,within);
  });
 }
 export function networkSeenAt(device:NetworkColumns):number {return Math.max(device.network_v4_at??0,device.network_v6_at??0);}

@@ -30,6 +30,50 @@ final class InactivityRestartTests: XCTestCase {
         XCTAssertEqual(relaunched.lastUnlockSource, .foreground)
     }
 
+    func testForegroundAfterRelaunchCountsWhenTheLastProcessEndedUnlocked() {
+        var tracker = InactivityRestartTracker()
+        _ = tracker.locked(at: at(0.5))
+        _ = tracker.unlocked(at: at(1), source: .observed)
+        // Crib is updated or closed while the iPhone is unlocked, so the lock that follows is never seen.
+        var relaunched = try! JSONDecoder().decode(InactivityRestartTracker.self, from: JSONEncoder().encode(tracker))
+        XCTAssertNotNil(relaunched.unlocked(at: at(11), source: .foreground), "The stored session may have ended unseen")
+        XCTAssertEqual(relaunched.predictedRestartAt, at(83))
+        XCTAssertNil(relaunched.unlocked(at: at(12), source: .foreground), "Now a session this process recorded")
+        XCTAssertEqual(relaunched.predictedRestartAt, at(83))
+    }
+
+    func testForegroundSoonAfterRelaunchKeepsTheStoredUnlock() {
+        var tracker = InactivityRestartTracker()
+        _ = tracker.unlocked(at: at(1), source: .observed)
+        // Crib is updated and reopened ten minutes into the same unlocked session.
+        var relaunched = try! JSONDecoder().decode(InactivityRestartTracker.self, from: JSONEncoder().encode(tracker))
+        XCTAssertNil(relaunched.unlocked(at: at(1).addingTimeInterval(600), source: .foreground), "The earlier unlock is the real one")
+        XCTAssertEqual(relaunched.predictedRestartAt, at(73))
+        XCTAssertEqual(relaunched.lastUnlockSource, .observed)
+        // Past the trusted window the stored session no longer counts.
+        XCTAssertNotNil(relaunched.unlocked(at: at(1).addingTimeInterval(InactivityRestartTracker.storedSessionTrust + 1), source: .foreground))
+    }
+
+    func testCribOnScreenWithoutAPasscodeKeepsRenewingTheUnlock() {
+        var tracker = InactivityRestartTracker()
+        _ = tracker.launched(bootAt: at(-10), at: at(0))
+        XCTAssertEqual(tracker.activeWithoutPasscode(at: at(0), opened: true), .active(at: at(0), opened: true, predictedRestartAt: at(72)))
+        XCTAssertEqual(tracker.report?.lastUnlockSource, .foreground, "Servers already accept this source")
+        // Staying on screen renews once an hour.
+        XCTAssertNil(tracker.activeWithoutPasscode(at: at(0.5), opened: false))
+        let renewed = tracker.activeWithoutPasscode(at: at(1), opened: false)
+        XCTAssertEqual(renewed?.logLine, "device_active passcode=none opened=0 predicted_restart_at=2026-11-21T12:06:40.000Z")
+        XCTAssertEqual(tracker.predictedRestartAt, at(73))
+        // Opening Crib always counts: no lock is ever reported that could end the session.
+        XCTAssertNotNil(tracker.activeWithoutPasscode(at: at(1.1), opened: true))
+        XCTAssertEqual(tracker.predictedRestartAt, at(73.1))
+        // A boot placeholder is replaced at once, and a clock set back does not block renewal.
+        var booted = InactivityRestartTracker()
+        _ = booted.launched(bootAt: at(5), at: at(5))
+        XCTAssertNotNil(booted.activeWithoutPasscode(at: at(5.1), opened: false))
+        XCTAssertNotNil(booted.activeWithoutPasscode(at: at(4), opened: false))
+    }
+
     func testForegroundIsIgnoredOnceThisProcessReceivesLockNotifications() {
         var tracker = InactivityRestartTracker()
         XCTAssertNotNil(tracker.unlocked(at: at(1), source: .foreground))

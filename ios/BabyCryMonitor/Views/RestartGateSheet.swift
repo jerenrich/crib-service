@@ -11,10 +11,14 @@ struct RestartGateSheet: View {
 
     var body: some View {
         let clock = Self.clock(prompt.restartAt), armed = model.resumeOnUnlock != nil
+        // The predicted time can pass with the iPhone still running: a wrong
+        // prediction is an early one, so the restart is still ahead.
+        let overdue = prompt.restartAt <= model.now
         VStack(alignment: .leading, spacing: 14) {
-            Text(armed ? "Waiting for the nursery iPhone" : "The nursery iPhone restarts around \(clock)")
+            Text(armed ? "Waiting for the nursery iPhone" : overdue ? "The nursery iPhone may restart at any time" : "The nursery iPhone restarts around \(clock)")
                 .font(.title3.weight(.semibold))
             Text(armed ? "Monitoring resumes as soon as someone unlocks it with Face ID or its passcode, within the hour it was requested."
+                 : overdue ? "iOS restarts it once it hasn’t been unlocked for about 3 days. Crib expected that around \(clock), so it could happen at any moment. Monitoring stops then and stays off until someone unlocks it."
                  : "\(Self.remaining(until: prompt.restartAt, now: model.now)) iOS restarts it because it hasn’t been unlocked for nearly 3 days. Monitoring stops then and stays off until someone unlocks it.")
                 .foregroundStyle(Palette.muted).fixedSize(horizontal: false, vertical: true)
             if armed {
@@ -24,7 +28,7 @@ struct RestartGateSheet: View {
                 Button { Task { await model.armResumeOnUnlock() } } label: { label("Resume when it’s unlocked", filled: true) }
                     .accessibilityIdentifier("restartGateResumeOnUnlock")
             }
-            HoldToConfirmButton(title: "Hold to resume until \(clock)") {
+            HoldToConfirmButton(title: overdue ? "Hold to resume anyway" : "Hold to resume until \(clock)") {
                 model.restartGatePrompt = nil
                 Task { await model.requestMonitoring(true, ignoringRestartGate: true) }
             }

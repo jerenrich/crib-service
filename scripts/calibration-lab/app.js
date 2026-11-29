@@ -12,7 +12,7 @@ const SWEEPS = {
 const APP_FRACTION = DEFAULTS.requiredFraction;  // fixed in the app (SoundEvidenceWindow.requiredFraction)
 // Observation windows the app offers (SettingsView.swift), and the finer steps
 // the slider walks when "Only values the app offers" is off.
-const APP_DURATIONS = [5, 30, 60, 120, 180, 300, 600];
+const APP_DURATIONS = [5, 10, 30, 60, 120, 180, 300, 600];
 const ALL_DURATIONS = [5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 300, 450, 600];
 const durationSteps = () => (state.appSteps ? APP_DURATIONS : ALL_DURATIONS);
 const nearestIndex = (list, v) => list.reduce((best, x, i) => (Math.abs(x - v) < Math.abs(list[best] - v) ? i : best), 0);

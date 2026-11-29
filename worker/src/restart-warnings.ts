@@ -57,15 +57,22 @@ export async function resumeOnUnlock(env:Env,device:Device,value:Record<string,u
  const access=sharedAccess(device),now=Date.now();
  if(!value.enabled){await env.DB.prepare(`DELETE FROM resume_on_unlock WHERE listener_id=? AND ${access.sql}`).bind(pair.listener_id,...access.args).run();return {resumeOnUnlock:null};}
  const row={requested_at:now,expires_at:now+resumeOnUnlockMs};
- const result=await env.DB.prepare(`INSERT INTO resume_on_unlock(listener_id,parent_id,pair_created_at,requested_at,expires_at)
-  SELECT ?,?,?,?,? WHERE EXISTS(SELECT 1 FROM pairs WHERE parent_id=? AND listener_id=? AND created_at=?) AND ${access.sql}
-  ON CONFLICT(listener_id) DO UPDATE SET parent_id=excluded.parent_id,pair_created_at=excluded.pair_created_at,requested_at=excluded.requested_at,expires_at=excluded.expires_at`)
-  .bind(pair.listener_id,pair.parent_id,pair.created_at,row.requested_at,row.expires_at,pair.parent_id,pair.listener_id,pair.created_at,...access.args).run();
+ // "Now" on the Listener's own clock is its latest heartbeat's timestamp. Only an
+ // unlock it reports after that counts, so its clock is never compared with this
+ // one, and an unlock it already reported (a real or a simulated one) never does.
+ const last=await env.DB.prepare('SELECT metadata FROM heartbeats WHERE listener_id=?').bind(pair.listener_id).first<{metadata:string}>();
+ let listenerClock=NaN;
+ try{listenerClock=Date.parse((JSON.parse(last?.metadata??'{}') as {timestamp?:string}).timestamp??'');}catch{}
+ const result=await env.DB.prepare(`INSERT INTO resume_on_unlock(listener_id,parent_id,pair_created_at,requested_at,expires_at,listener_clock_at)
+  SELECT ?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM pairs WHERE parent_id=? AND listener_id=? AND created_at=?) AND ${access.sql}
+  ON CONFLICT(listener_id) DO UPDATE SET parent_id=excluded.parent_id,pair_created_at=excluded.pair_created_at,requested_at=excluded.requested_at,expires_at=excluded.expires_at,listener_clock_at=excluded.listener_clock_at`)
+  .bind(pair.listener_id,pair.parent_id,pair.created_at,row.requested_at,row.expires_at,Number.isFinite(listenerClock)?listenerClock:null,pair.parent_id,pair.listener_id,pair.created_at,...access.args).run();
  if(!result.meta.changes)throw new APIError(409,'Pairing changed.');
  return {resumeOnUnlock:resumeOnUnlockRepresentation(row,now)};
 }
 /** Heartbeat batch statements: a Standby heartbeat reporting an unlock after the
- * request queues an ordinary Resume (60 s to apply); monitoring, or expiry, ends it. */
+ * request (by the Listener's clock at the request, `listener_clock_at`) queues an
+ * ordinary Resume (60 s to apply); monitoring, or expiry, ends it. */
 export function resumeOnUnlockStatements(env:Env,pair:Pair,heartbeat:Heartbeat,now:number) {
  const standby=!heartbeat.monitoring&&heartbeat.microphoneActive===true&&heartbeat.detectionPaused===undefined;
  const report=heartbeat.inactivityRestart,unlock=report&&report.lastUnlockSource!=='boot'?Date.parse(report.lastUnlockAt):0;
@@ -73,9 +80,9 @@ export function resumeOnUnlockStatements(env:Env,pair:Pair,heartbeat:Heartbeat,n
  return [
   env.DB.prepare(`INSERT INTO monitoring_commands(id,claim_id,parent_id,listener_id,pair_created_at,enabled,status,created_at,expires_at)
    SELECT ?,?,r.parent_id,r.listener_id,r.pair_created_at,1,'pending',?,? FROM resume_on_unlock r
-   WHERE r.listener_id=? AND r.parent_id=? AND r.pair_created_at=? AND r.expires_at>? AND ?=1 AND ?>r.requested_at`)
+   WHERE r.listener_id=? AND r.parent_id=? AND r.pair_created_at=? AND r.expires_at>? AND ?=1 AND ?>COALESCE(r.listener_clock_at,r.requested_at)`)
    .bind(crypto.randomUUID(),crypto.randomUUID(),now,now+60_000,pair.listener_id,pair.parent_id,pair.created_at,now,ready,unlock),
-  env.DB.prepare('DELETE FROM resume_on_unlock WHERE listener_id=? AND (expires_at<=? OR ?=1 OR (?=1 AND ?>requested_at))')
+  env.DB.prepare('DELETE FROM resume_on_unlock WHERE listener_id=? AND (expires_at<=? OR ?=1 OR (?=1 AND ?>COALESCE(listener_clock_at,requested_at)))')
    .bind(pair.listener_id,now,heartbeat.monitoring?1:0,ready,unlock)
  ];
 }
@@ -93,9 +100,11 @@ export function awake(ms:number,timeZone:string):boolean {
  const {hour,minute}=localParts(ms,timeZone),minutes=hour*60+minute;
  return minutes>=wakingMinutes.start&&minutes<wakingMinutes.end;
 }
-/** The latest waking moment at least 3 h before the deadline and at most 24 h before it. */
+/** The latest waking moment at least 3 h before the deadline and at most 24 h before it.
+ * Snapped to the start of its minute: cron runs once a minute, so a moment inside the
+ * last waking minute would otherwise have no run between it and quiet hours. */
 export function headsUpAt(deadline:number,timeZone:string):number|null {
- for(let t=deadline-headsUpLeadMs;t>=deadline-headsUpHorizonMs;t-=stepMs)if(awake(t,timeZone))return t;
+ for(let t=deadline-headsUpLeadMs;t>=deadline-headsUpHorizonMs;t-=stepMs)if(awake(t,timeZone))return t-t%60_000;
  return null;
 }
 /** Which warning is due now, if any. Nothing is ever due outside waking hours. */
@@ -117,6 +126,20 @@ export function restartClock(restart:number,timeZone:string):string {
 /** At-home reminders start this long before the deadline, matching the Parent's Resume gate. */
 export const homeWindowMs=18*3600_000;
 export const homeRepeatMs=2*3600_000,maxHomeReminders=3,checkInIntervalMs=30*60_000;
+/** How long a caregiver seen at home keeps the away heads-up back. A backgrounded
+ * app is seen only at each check-in, so this outlasts the check-in interval. */
+export const presenceFreshnessMs=checkInIntervalMs+5*60_000;
+/**
+ * Whether a caregiver at home keeps the away heads-up back for a recipient in
+ * `timeZone`. A sighting older than 15 minutes is only probable: that caregiver
+ * may have left. It holds the heads-up back just while the recipient is still
+ * awake once the doubt has settled, so it can never push the heads-up into quiet hours.
+ */
+export function heldBackByPresence(someoneHome:boolean,someoneProbablyHome:boolean,now:number,timeZone:string):boolean {
+ return someoneHome||(someoneProbablyHome&&awake(now+presenceFreshnessMs-homeFreshnessMs,timeZone));
+}
+/** A claim still `sending` after this long was abandoned mid-send and may be sent again. */
+export const staleClaimMs=2*60_000;
 /**
  * Which warning one caregiver iPhone should get now, if any. Never outside waking
  * hours. A caregiver on the Listener's network gets up to 3 reminders, 2 hours
@@ -149,6 +172,8 @@ export async function flushRestartWarnings(env:Env,requestId=crypto.randomUUID()
   FROM pairs p JOIN heartbeats h ON h.listener_id=p.listener_id JOIN devices l ON l.id=p.listener_id
   JOIN devices r ON r.id=p.parent_id OR r.id=(SELECT f.partner_id FROM caregiver_families f WHERE f.owner_id=p.parent_id AND f.pair_created_at=p.created_at)
   WHERE json_extract(h.metadata,'$.monitoring')=1 AND json_extract(h.metadata,'$.inactivityRestart.lastUnlockSource') IN ('observed','foreground')`).all<Row>();
+ // `now` plus the time this run has taken so far.
+ const started=Date.now(),clock=()=>now+Date.now()-started;
  const listeners=new Map<string,Row[]>();
  for(const row of rows.results)listeners.set(row.listener_id,[...(listeners.get(row.listener_id)??[]),row]);
  for(const [listenerId,recipients] of listeners){
@@ -161,13 +186,19 @@ export async function flushRestartWarnings(env:Env,requestId=crypto.randomUUID()
   const deadline=restart-restartMarginMs;if(now>=deadline||now<deadline-Math.max(homeWindowMs,headsUpHorizonMs))continue;
   const listener:NetworkColumns={network_v4:first.l_v4,network_v4_at:first.l_v4_at,network_v6:first.l_v6,network_v6_at:first.l_v6_at};
   const home=new Map(recipients.map(row=>[row.recipient_id,sameNetwork(listener,row,now)]));
-  const someoneHome=[...home.values()].some(Boolean),predicted=new Date(restart).toISOString();
+  // Only a caregiver who can be warned stands in for the away ones.
+  const warnable=recipients.filter(row=>!!row.push_token&&!!validTimeZone(row.time_zone));
+  const someoneHome=warnable.some(row=>home.get(row.recipient_id)===true);
+  const someoneProbablyHome=warnable.some(row=>sameNetwork(listener,row,now,presenceFreshnessMs));
+  const predicted=new Date(restart).toISOString();
   for(const row of recipients){
    const timeZone=validTimeZone(row.time_zone);if(!timeZone||!row.push_token)continue;
-   const sent=(await env.DB.prepare('SELECT kind,created_at FROM restart_warnings WHERE listener_id=? AND recipient_id=? AND predicted_restart_at=?')
-    .bind(listenerId,row.recipient_id,predicted).all<{kind:string;created_at:number}>()).results;
-   const kind=planRestartWarning({now,restart,timeZone,home:home.get(row.recipient_id)===true,someoneHome,sent});
-   if(kind){await sendWarning(env,requestId,row,listenerId,predicted,kind,restart,timeZone,now);continue;}
+   const sent=(await env.DB.prepare(`SELECT kind,created_at FROM restart_warnings WHERE listener_id=? AND recipient_id=? AND predicted_restart_at=?
+    AND NOT (status='sending' AND created_at<?)`)
+    .bind(listenerId,row.recipient_id,predicted,clock()-staleClaimMs).all<{kind:string;created_at:number}>()).results;
+   const kind=planRestartWarning({now,restart,timeZone,home:home.get(row.recipient_id)===true,someoneHome:heldBackByPresence(someoneHome,someoneProbablyHome,now,timeZone),sent});
+   // The claim carries the time it is made, not the run's start, so a long run's claims are not born stale.
+   if(kind){await sendWarning(env,requestId,row,listenerId,predicted,kind,restart,timeZone,clock());continue;}
    // Ask the iPhone to check in, so the server can tell whether it is home.
    if(now>=deadline-homeWindowMs&&awake(now,timeZone)&&now-networkSeenAt(row)>homeFreshnessMs&&now-(row.network_check_in_at??0)>=checkInIntervalMs&&networkSeenAt(listener)>0){
     const claimed=await env.DB.prepare('UPDATE devices SET network_check_in_at=? WHERE id=? AND COALESCE(network_check_in_at,0)<=?').bind(now,row.recipient_id,now-checkInIntervalMs).run();
@@ -184,7 +215,8 @@ export async function flushRestartWarnings(env:Env,requestId=crypto.randomUUID()
 }
 async function sendWarning(env:Env,requestId:string,row:Row,listenerId:string,predicted:string,kind:RestartWarningKind,restart:number,timeZone:string,now:number) {
  const claimed=await env.DB.prepare(`INSERT INTO restart_warnings(listener_id,recipient_id,predicted_restart_at,kind,status,created_at)
-  VALUES(?,?,?,?,'sending',?) ON CONFLICT DO NOTHING RETURNING kind`).bind(listenerId,row.recipient_id,predicted,kind,now).first();
+  VALUES(?,?,?,?,'sending',?) ON CONFLICT(listener_id,recipient_id,predicted_restart_at,kind) DO UPDATE SET created_at=excluded.created_at
+  WHERE restart_warnings.status='sending' AND restart_warnings.created_at<? RETURNING kind`).bind(listenerId,row.recipient_id,predicted,kind,now,now-staleClaimMs).first();
  if(!claimed||!row.push_token)return;
  const started=Date.now(),latency=new Latency();latency.details.dispatch_source='restart_warning';latency.details.restart_warning=kind.startsWith('home:')?'home':kind as 'heads_up'|'reminder';
  let result:PushResult;

@@ -12,7 +12,7 @@ import {eventReference,recordDiagnostic,operationFor} from '../src/diagnostics';
 import {flushConnections} from '../src/connections';
 import {soundFrame} from '../src/live-sound';
 import {reserveAlarmRequest} from '../src/alarm-scheduling';
-import {flushRestartWarnings,dueRestartWarning,headsUpAt,restartClock,validTimeZone,predictedRestartMs,planRestartWarning} from '../src/restart-warnings';
+import {flushRestartWarnings,dueRestartWarning,headsUpAt,restartClock,validTimeZone,predictedRestartMs,planRestartWarning,presenceFreshnessMs,checkInIntervalMs,heldBackByPresence} from '../src/restart-warnings';
 import {networkPrefix,sameNetwork} from '../src/home-network';
 
 let testEnv:Env;
@@ -307,6 +307,12 @@ describe('connection alerts, readiness and replacement',()=>{
    expect(headsUpAt(night-15*60_000,london)).toBe(utc('2026-12-01T21:25:00Z'));
    expect(dueRestartWarning(utc('2026-12-01T21:26:00Z'),night,london)).toBe('heads_up');
    expect(dueRestartWarning(utc('2026-12-02T02:00:00Z'),night,london)).toBeNull();
+   // A deadline off the 5-minute grid (02:04:40): the heads-up starts on a whole
+   // minute, so a once-a-minute cron run falls between it and quiet hours.
+   const offGrid=utc('2026-12-02T02:19:40Z');
+   expect(headsUpAt(offGrid-15*60_000,london)).toBe(utc('2026-12-01T21:29:00Z'));
+   expect(dueRestartWarning(utc('2026-12-01T21:29:00Z'),offGrid,london)).toBe('heads_up');
+   expect(dueRestartWarning(utc('2026-12-01T21:30:00Z'),offGrid,london)).toBeNull();
    // Restart 10:00: heads-up the evening before, reminder an hour before the deadline.
    const morning=utc('2026-12-02T10:00:00Z');
    expect(dueRestartWarning(utc('2026-12-02T07:40:00Z'),morning,london)).toBe('heads_up');
@@ -406,6 +412,16 @@ describe('connection alerts, readiness and replacement',()=>{
    expect(sameNetwork(listener,{network_v4:'b',network_v4_at:seen,network_v6:'x',network_v6_at:seen},now)).toBe(true);
    expect(sameNetwork(listener,{network_v4:'a',network_v4_at:now-16*60_000,network_v6:null,network_v6_at:null},now)).toBe(false);
    expect(sameNetwork(listener,{network_v4:'b',network_v4_at:seen,network_v6:null,network_v6_at:null},now)).toBe(false);
+   // Presence, which holds back the away heads-up, outlasts the 30-minute check-in interval.
+   expect(presenceFreshnessMs).toBeGreaterThan(checkInIntervalMs);
+   expect(sameNetwork(listener,{network_v4:'a',network_v4_at:now-31*60_000,network_v6:null,network_v6_at:null},now,presenceFreshnessMs)).toBe(true);
+   expect(sameNetwork(listener,{network_v4:'a',network_v4_at:now-36*60_000,network_v6:null,network_v6_at:null},now,presenceFreshnessMs)).toBe(false);
+   // A sighting that is only probable never holds the heads-up back into quiet hours (21:30).
+   const london='Europe/London';
+   expect(heldBackByPresence(true,true,utc('2026-12-01T21:26:00Z'),london)).toBe(true);
+   expect(heldBackByPresence(false,true,utc('2026-12-01T20:00:00Z'),london)).toBe(true);
+   expect(heldBackByPresence(false,true,utc('2026-12-01T21:26:00Z'),london)).toBe(false);
+   expect(heldBackByPresence(false,false,utc('2026-12-01T20:00:00Z'),london)).toBe(false);
   });
   it('reminds caregivers at home up to three times, and the away ones only if nobody is home',()=>{
    const london='Europe/London',restart=utc('2026-12-01T23:24:00Z');
@@ -450,6 +466,61 @@ describe('connection alerts, readiness and replacement',()=>{
    // Its status request from home refreshes the network; the next reminder waits 2 hours.
    await from('203.0.113.5','listener/status',parent,undefined,'GET');
    await flushRestartWarnings(testEnv);expect(pushRequests).toHaveLength(2);
+  });
+  it('still gives the away caregiver the heads-up when the one at home cannot be warned',async()=>{
+   const {parent,listener}=await paired(),partner=device('parent');await register(partner);
+   const invitation=await (await call('caregivers/invite',parent,{name:'Sam'})).json() as {code:string};
+   expect((await call('caregivers/join',partner,{code:invitation.code,name:'Alex'})).status).toBe(200);
+   const from=(ip:string,path:string,d:TestDevice,b?:unknown,method='POST')=>worker.fetch(new Request(`https://monitor.test/v1/${path}`,{method,headers:{'content-type':'application/json','CF-Connecting-IP':ip,authorization:`Bearer ${d.deviceId}.${d.secret}`},body:method==='GET'?undefined:JSON.stringify(b??{})}),testEnv);
+   // The owner is away. The partner is on the Listener's network with an older
+   // build: no time zone and no push token, so no warning can reach that iPhone.
+   await from('198.51.100.7','device/push-token',parent,{token:'ab'.repeat(32)});
+   await env.DB.prepare('UPDATE devices SET time_zone=? WHERE id=?').bind(awakeZone(),parent.deviceId).run();
+   await from('203.0.113.5','listener/status',partner,undefined,'GET');
+   // Two hours before the deadline: the heads-up is due, the final-hour reminder is not.
+   await from('203.0.113.5','listener/heartbeat',listener,{...beat(listener),inactivityRestart:unlockedAgo(2*hours+15*60_000)});
+   mockPush();await flushRestartWarnings(testEnv);await flushRestartWarnings(testEnv);
+   expect(pushRequests).toHaveLength(1);
+   const alert=JSON.parse(String(pushRequests[0].init?.body)).aps.alert;
+   expect(alert.title).toMatch(/^Unlock the nursery iPhone before \d\d:\d\d$/);
+   expect(alert.body).not.toContain('home Wi-Fi');
+  });
+  it('sends a warning again when its claim was abandoned mid-send',async()=>{
+   const {parent,listener}=await paired();
+   await call('device/push-token',parent,{token:'ab'.repeat(32)});
+   await env.DB.prepare('UPDATE devices SET time_zone=? WHERE id=?').bind(awakeZone(),parent.deviceId).run();
+   const unlock=unlockedAgo(30*60_000);
+   await call('listener/heartbeat',listener,{...beat(listener),inactivityRestart:unlock});
+   const predicted=new Date(Date.parse(unlock.lastUnlockAt)+72*hours).toISOString();
+   const claim=(createdAt:number)=>env.DB.prepare("INSERT OR REPLACE INTO restart_warnings(listener_id,recipient_id,predicted_restart_at,kind,status,created_at) VALUES(?,?,?,'reminder','sending',?)")
+    .bind(listener.deviceId,parent.deviceId,predicted,createdAt).run();
+   // A send in flight keeps its claim.
+   await claim(Date.now());await flushRestartWarnings(testEnv);
+   expect(pushRequests).toHaveLength(0);
+   // A cron run that died mid-send left this one behind 3 minutes ago.
+   await claim(Date.now()-3*60_000);mockPush();await flushRestartWarnings(testEnv);await flushRestartWarnings(testEnv);
+   expect(pushRequests).toHaveLength(1);
+   expect((await env.DB.prepare('SELECT status FROM restart_warnings WHERE listener_id=?').bind(listener.deviceId).first<{status:string}>())?.status).toBe('sent');
+  });
+  it('recognises the awaited unlock on the Listener clock, however far it is from the server clock',async()=>{
+   const {parent,listener}=await paired();
+   // The Listener's clock runs 10 minutes behind the server's.
+   const behind=(ms:number)=>new Date(Date.now()-10*60_000+ms).toISOString();
+   const standby=(ms:number,lastUnlockAt:string)=>({...beat(listener,false),microphoneActive:true,timestamp:behind(ms),inactivityRestart:{lastUnlockAt,lastUnlockSource:'observed'}});
+   const status=async()=>await (await call('listener/status',parent,undefined,'GET')).json() as {resumeOnUnlock:unknown;monitoringCommand:{enabled:boolean;status:string}|null};
+   // The restart test is running: the reported unlock is a simulated one, 71 h 40 min ago.
+   await call('listener/heartbeat',listener,standby(0,behind(-71*hours-40*60_000)));
+   await call('monitoring/resume-on-unlock',parent,{enabled:true});
+   // The test ends and the real unlock from yesterday is reported again: newer
+   // than the simulated one, but not an unlock since the request.
+   await call('listener/heartbeat',listener,standby(1000,behind(-20*hours)));
+   expect((await status()).monitoringCommand).toBeNull();
+   expect((await status()).resumeOnUnlock).not.toBeNull();
+   // Unlocked two seconds after the request: still "before" it by the server's clock.
+   await call('listener/heartbeat',listener,standby(3000,behind(2000)));
+   const after=await status();
+   expect(after.monitoringCommand).toMatchObject({enabled:true,status:'pending'});
+   expect(after.resumeOnUnlock).toBeNull();
   });
   it('keeps the chosen delay for an outage far from the predicted restart',async()=>{
    const {parent,listener}=await paired();

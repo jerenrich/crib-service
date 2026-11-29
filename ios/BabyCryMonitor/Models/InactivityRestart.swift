@@ -41,23 +41,52 @@ struct InactivityRestartTracker: Codable, Equatable, Sendable {
     /// the app active right after the lock (29 Nov 2026 08:37:12 on J14).
     /// Not stored: a new process has seen nothing yet.
     private(set) var observingLockChanges = false
+    /// Set once this process has recorded an unlock. A stored unlock with no
+    /// later lock may be long over: the previous process can have ended while
+    /// the iPhone was unlocked and missed the lock that followed.
+    /// Not stored, like `observingLockChanges`.
+    private var unlockRecordedByThisProcess = false
+    /// How long a new process trusts a stored unlocked session to be the
+    /// current one. Within it the earlier unlock stays (Crib relaunched in the
+    /// same session, say after an update). Beyond it the session has probably
+    /// ended unseen, and keeping its unlock would predict hours early. Either
+    /// way the error is small: early by at most this long, or late only when
+    /// the iPhone had stayed unlocked for longer than this before the relaunch.
+    static let storedSessionTrust: TimeInterval = 15 * 60
     private enum CodingKeys: String, CodingKey { case lastUnlockAt, lastUnlockSource, lastLockAt, bootAt }
 
     var predictedRestartAt: Date? { lastUnlockAt?.addingTimeInterval(Self.interval) }
 
     /// Whether the latest unlock Crib knows about is still the current one.
-    private var inKnownUnlockedSession: Bool {
-        guard let lastUnlockAt, lastUnlockSource != .boot else { return false }
-        return lastLockAt.map { $0 < lastUnlockAt } ?? true
+    private func inKnownUnlockedSession(at now: Date) -> Bool {
+        guard let lastUnlockAt, lastUnlockSource != .boot, lastLockAt.map({ $0 < lastUnlockAt }) ?? true else { return false }
+        return unlockRecordedByThisProcess || now.timeIntervalSince(lastUnlockAt) <= Self.storedSessionTrust
     }
 
     /// Records an unlock. Returns nil when it adds nothing: a foreground
     /// inside an unlocked session Crib already recorded.
     mutating func unlocked(at now: Date, source: UnlockSource) -> InactivityRestartEvent? {
         if source == .observed { observingLockChanges = true }
-        else if observingLockChanges || inKnownUnlockedSession { return nil }
-        lastUnlockAt = now; lastUnlockSource = source
+        else if observingLockChanges || inKnownUnlockedSession(at: now) { return nil }
+        lastUnlockAt = now; lastUnlockSource = source; unlockRecordedByThisProcess = true
         return .unlocked(at: now, source: source, predictedRestartAt: now.addingTimeInterval(Self.interval))
+    }
+
+    /// How often Crib staying open on an iPhone without a passcode renews the unlock.
+    static let activeRenewal: TimeInterval = 60 * 60
+
+    /// Crib is on screen on an iPhone that has no passcode. iOS reports no
+    /// locks or unlocks there, so the rules above would keep the first
+    /// foreground forever and warn about an iPhone that is plainly in use.
+    /// Crib being on screen is the one sign that such an iPhone is unlocked:
+    /// opening it always counts, and staying open counts again every
+    /// `activeRenewal`. Use outside Crib is invisible, so the prediction can
+    /// still be early. Sent as `foreground`, which servers already accept.
+    mutating func activeWithoutPasscode(at now: Date, opened: Bool) -> InactivityRestartEvent? {
+        if !opened, lastUnlockSource != .boot, let lastUnlockAt,
+           (0..<Self.activeRenewal).contains(now.timeIntervalSince(lastUnlockAt)) { return nil }
+        lastUnlockAt = now; lastUnlockSource = .foreground; unlockRecordedByThisProcess = true
+        return .active(at: now, opened: opened, predictedRestartAt: now.addingTimeInterval(Self.interval))
     }
 
     mutating func locked(at now: Date) -> InactivityRestartEvent {
@@ -103,6 +132,8 @@ extension InactivityRestartTracker {
 enum InactivityRestartEvent: Equatable, Sendable {
     case unlocked(at: Date, source: InactivityRestartTracker.UnlockSource, predictedRestartAt: Date)
     case locked(at: Date, predictedRestartAt: Date?)
+    /// Crib was opened (or is still open) on an iPhone with no passcode.
+    case active(at: Date, opened: Bool, predictedRestartAt: Date)
     case booted(bootAt: Date, previousBootAt: Date?, lastUnlockAt: Date?,
                 lastUnlockSource: InactivityRestartTracker.UnlockSource?, predictedRestartAt: Date?)
     case state(at: Date, bootAt: Date?, lastUnlockAt: Date?,
@@ -121,6 +152,8 @@ enum InactivityRestartEvent: Equatable, Sendable {
         case let .locked(at, predicted):
             return "device_locked predicted_restart_at=\(Self.time(predicted))"
                 + (predicted.map { " remaining_s=\(Self.seconds($0.timeIntervalSince(at)))" } ?? "")
+        case let .active(_, opened, predicted):
+            return "device_active passcode=none opened=\(opened ? 1 : 0) predicted_restart_at=\(Self.time(predicted))"
         case let .booted(boot, previous, unlock, source, predicted):
             // Positive error: the restart came after the predicted time.
             return "device_booted boot_at=\(Self.time(boot)) previous_boot_at=\(Self.time(previous))"

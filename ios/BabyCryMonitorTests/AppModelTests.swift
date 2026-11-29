@@ -2378,6 +2378,8 @@ final class AppModelTests: XCTestCase {
             model = AppModel(defaults: defaults, metadataStore: store, log: log, audio: audioService ?? audio, liveSound: liveSound, connectivity: connectivity,
                              notifications: notifications, keychain: Credentials(listener: listener, parent: parent),
                              makeClient: { _, _ in backend }, currentTime: { time.now }, heartbeatJitter: heartbeatJitter, automaticallyStart: automaticallyStart)
+            // Tests model an iPhone with a passcode unless they say otherwise, whatever the simulator reports.
+            model.passcodeSetOverride = true
         }
         deinit {
             UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
@@ -2673,6 +2675,106 @@ final class AppModelTests: XCTestCase {
         XCTAssertNil(fixture.model.resumeOnUnlock)
         let requests = await fixture.backend.resumeOnUnlockRequests
         XCTAssertEqual(requests, [true, false])
+    }
+    @MainActor func testResumeOnUnlockThatLapsesStopsPromisingAndSaysMonitoringIsStillOff() async throws {
+        let fixture = try Fixture(); fixture.model.selectRole(.parent)
+        // The Parent paused monitoring a minute ago, and the Listener sits in Standby.
+        let pause = MonitoringCommand(id: UUID(), enabled: false, status: "applied", createdAt: fixture.time.now.addingTimeInterval(-60), expiresAt: fixture.time.now.addingTimeInterval(-30))
+        var status = ParentStatus(paired: true, lastHeartbeat: fixture.time.now, serverTime: fixture.time.now, monitoringCommand: pause, monitoring: false, configuration: MonitoringConfiguration())
+        status.listenerRestartAt = fixture.time.now.addingTimeInterval(3 * 3600)
+        await fixture.backend.setStatus(status); await fixture.model.refreshParent()
+        await fixture.model.armResumeOnUnlock()
+        let expiresAt = fixture.time.now.addingTimeInterval(3600)
+        status.resumeOnUnlock = ResumeOnUnlockState(requestedAt: fixture.time.now, expiresAt: expiresAt)
+        await fixture.backend.setStatus(status); await fixture.model.refreshParent()
+        XCTAssertEqual(fixture.model.monitoringControlMessage, AppModel.resumeOnUnlockMessage)
+        XCTAssertFalse(fixture.model.resumeOnUnlockLapsed)
+        // An hour later nobody has unlocked the nursery iPhone, and the server has dropped the request.
+        fixture.time.now = expiresAt.addingTimeInterval(5)
+        status.resumeOnUnlock = nil; status.serverTime = fixture.time.now; status.lastHeartbeat = fixture.time.now
+        await fixture.backend.setStatus(status); await fixture.model.refreshParent()
+        XCTAssertTrue(fixture.model.resumeOnUnlockLapsed)
+        XCTAssertEqual(fixture.model.monitoringControlMessage, AppModel.resumeOnUnlockLapsedMessage)
+        // Later refreshes confirm the earlier Pause; they must not take the notice away.
+        fixture.time.now = fixture.time.now.addingTimeInterval(10)
+        status.serverTime = fixture.time.now; status.lastHeartbeat = fixture.time.now
+        await fixture.backend.setStatus(status); await fixture.model.refreshParent(); await fixture.model.refreshParent()
+        XCTAssertTrue(fixture.model.resumeOnUnlockLapsed)
+        XCTAssertEqual(fixture.model.monitoringControlMessage, AppModel.resumeOnUnlockLapsedMessage)
+        XCTAssertNil(fixture.model.monitoringControlError)
+        // Dismissing the alert keeps the line; monitoring coming on removes it.
+        fixture.model.dismissResumeOnUnlockLapse()
+        XCTAssertEqual(fixture.model.monitoringControlMessage, AppModel.resumeOnUnlockLapsedMessage)
+        status.monitoring = true
+        await fixture.backend.setStatus(status); await fixture.model.refreshParent()
+        XCTAssertFalse(fixture.model.resumeOnUnlockLapsed)
+        XCTAssertNotEqual(fixture.model.monitoringControlMessage, AppModel.resumeOnUnlockLapsedMessage)
+    }
+    @MainActor func testCribOpenOnAListenerWithoutAPasscodeCountsAsUnlocked() async throws {
+        let fixture = try Fixture(automaticallyStart: true)
+        fixture.model.passcodeSetOverride = false; fixture.model.applicationActiveOverride = true
+        let lines = { (marker: String) in fixture.model.log.lines.filter { $0.contains("device_active passcode=none \(marker)") }.count }
+        // Opening Crib is the sign that an iPhone without a passcode is unlocked, every time.
+        fixture.model.setAppActive(true); await fixture.model.foreground()
+        XCTAssertEqual(lines("opened=1"), 1)
+        fixture.time.now = fixture.time.now.addingTimeInterval(600)
+        await fixture.model.foreground()
+        XCTAssertEqual(lines("opened=1"), 2)
+        // Left on screen, it renews the unlock once an hour, not on every tick.
+        fixture.time.now = fixture.time.now.addingTimeInterval(1800); await fixture.model.tick()
+        XCTAssertEqual(lines("opened=0"), 0)
+        fixture.time.now = fixture.time.now.addingTimeInterval(1800); await fixture.model.tick(); await fixture.model.tick()
+        XCTAssertEqual(lines("opened=0"), 1)
+        // Off screen nothing is known, so nothing is renewed.
+        fixture.model.setAppActive(false)
+        fixture.time.now = fixture.time.now.addingTimeInterval(2 * 3600); await fixture.model.tick()
+        XCTAssertEqual(lines("opened=0"), 1)
+        // With a passcode set, opening Crib in a session it already recorded adds nothing.
+        fixture.model.passcodeSetOverride = true
+        fixture.model.setAppActive(true); await fixture.model.foreground()
+        XCTAssertEqual(lines("opened=1"), 2)
+        fixture.time.now = fixture.time.now.addingTimeInterval(2 * 3600); await fixture.model.tick()
+        XCTAssertEqual(lines("opened=0"), 1)
+        XCTAssertFalse(fixture.model.log.lines.contains { $0.contains("device_unlocked source=foreground") })
+    }
+    @MainActor func testResumeOnUnlockMessageReturnsAfterAPollThatMissedTheRequest() async throws {
+        let fixture = try Fixture(); fixture.model.selectRole(.parent)
+        var status = ParentStatus(paired: true, serverTime: fixture.time.now, monitoring: false, configuration: MonitoringConfiguration())
+        await fixture.backend.setStatus(status); await fixture.model.refreshParent()
+        await fixture.model.armResumeOnUnlock()
+        // A poll that started before the request was armed reports none.
+        await fixture.model.refreshParent()
+        XCTAssertFalse(fixture.model.resumeOnUnlockLapsed)
+        // The next one reports it, and the line is back.
+        status.resumeOnUnlock = ResumeOnUnlockState(requestedAt: fixture.time.now, expiresAt: fixture.time.now.addingTimeInterval(3600))
+        await fixture.backend.setStatus(status); await fixture.model.refreshParent()
+        XCTAssertEqual(fixture.model.monitoringControlMessage, AppModel.resumeOnUnlockMessage)
+        XCTAssertFalse(fixture.model.resumeOnUnlockLapsed)
+    }
+    @MainActor func testResumeOnUnlockThatWasUsedIsNotReportedAsLapsed() async throws {
+        let fixture = try Fixture(); fixture.model.selectRole(.parent)
+        let requestedAt = fixture.time.now
+        var status = ParentStatus(paired: true, serverTime: fixture.time.now, monitoring: false, configuration: MonitoringConfiguration())
+        status.resumeOnUnlock = ResumeOnUnlockState(requestedAt: requestedAt, expiresAt: requestedAt.addingTimeInterval(3600))
+        await fixture.backend.setStatus(status); await fixture.model.refreshParent()
+        // The app is away while the unlock resumes monitoring and the partner later pauses it again.
+        fixture.time.now = requestedAt.addingTimeInterval(3 * 3600)
+        status.resumeOnUnlock = nil; status.serverTime = fixture.time.now
+        status.monitoringCommand = MonitoringCommand(id: UUID(), enabled: false, status: "applied", createdAt: requestedAt.addingTimeInterval(2 * 3600), expiresAt: requestedAt.addingTimeInterval(2 * 3600 + 30))
+        await fixture.backend.setStatus(status); await fixture.model.refreshParent()
+        XCTAssertFalse(fixture.model.resumeOnUnlockLapsed)
+        XCTAssertNil(fixture.model.monitoringControlMessage)
+        XCTAssertNil(fixture.model.monitoringControlError)
+    }
+    @MainActor func testRemoteResumeAfterAPassedRestartDeadlineStillAsks() async throws {
+        let fixture = try Fixture(); fixture.model.selectRole(.parent)
+        var status = ParentStatus(paired: true, configuration: MonitoringConfiguration())
+        // A prediction that has passed was an early one: the restart is still ahead.
+        status.listenerRestartAt = fixture.time.now.addingTimeInterval(-2 * 3600)
+        await fixture.backend.setStatus(status); await fixture.model.refreshParent()
+        await fixture.model.requestMonitoring(true)
+        XCTAssertEqual(fixture.model.restartGatePrompt?.restartAt, status.listenerRestartAt)
+        XCTAssertNil(fixture.model.pendingMonitoringCommand)
     }
     @MainActor func testParentRequestRequiresMicrophoneConfirmationAndTimesOutProminently() async throws {
         let fixture = try Fixture(); fixture.model.selectRole(.parent)
