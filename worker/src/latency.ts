@@ -61,7 +61,8 @@ export interface TimingDetails {
  claim_result_source?:'reply'|'receipt';claim_receipt_outcome?:'matched'|'missing'|'error';
  heartbeat_result_source?:'reply'|'receipt';heartbeat_receipt_outcome?:'matched'|'missing'|'error';
  client_request_id?:string;in_flight_span?:Span;in_flight_ms?:number;
- dispatch_source?:'upload'|'reminder'|'maintenance'|'connection'|'watch_test';
+ dispatch_source?:'upload'|'reminder'|'maintenance'|'connection'|'watch_test'|'restart_warning';
+ restart_warning?:'heads_up'|'reminder';
  observed_status?:'pending'|'sending'|'sent'|'blocked'|'uncertain'|'failed';
  exit_reason?:'acknowledged'|'suppressed'|'resolved'|'in_flight'|'already_sent'|'backoff'|'not_pending'|'not_found'|'not_created'|'no_pair'|'monitoring_stopped'|'no_pending_alert'|'stale_heartbeat'|'not_crying'|'below_threshold'|'muted'|'not_due'|'superseded';
  push_outcome?:'sent'|'retry'|'blocked'|'uncertain'|'failed';
@@ -353,7 +354,8 @@ export function safeTimingDetails(value:TimingDetails|undefined):string|null {
  if(['memory','in_flight','coordinator_reused','coordinator_created'].includes(value.provider_token_source!))safe.provider_token_source=value.provider_token_source;
  if(typeof value.provider_token_ref==='string'&&/^[0-9a-f]{64}$/.test(value.provider_token_ref))safe.provider_token_ref=value.provider_token_ref;
  if(spans.includes(value.failed_span!))safe.failed_span=value.failed_span;
- if(['upload','reminder','maintenance','connection','watch_test'].includes(value.dispatch_source!))safe.dispatch_source=value.dispatch_source;
+ if(['upload','reminder','maintenance','connection','watch_test','restart_warning'].includes(value.dispatch_source!))safe.dispatch_source=value.dispatch_source;
+ if(['heads_up','reminder'].includes(value.restart_warning!))safe.restart_warning=value.restart_warning;
  if(['pending','sending','sent','blocked','uncertain','failed'].includes(value.observed_status!))safe.observed_status=value.observed_status;
  if(['sent','retry','blocked','uncertain','failed'].includes(value.push_outcome!))safe.push_outcome=value.push_outcome;
  if(['acknowledged','suppressed','resolved','in_flight','already_sent','backoff','not_pending','not_found','not_created','no_pair','monitoring_stopped','no_pending_alert','stale_heartbeat','not_crying','below_threshold','muted','not_due','superseded'].includes(value.exit_reason!))safe.exit_reason=value.exit_reason;

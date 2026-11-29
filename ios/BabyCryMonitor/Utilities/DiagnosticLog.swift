@@ -35,6 +35,7 @@ import Observation
     private var storagePrepared = false
     private static let timestampStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
     private static let events: Set<String> = [
+        "inactivity_restart_test_started", "inactivity_restart_test_stopped",
         "alert_pipeline_ready", "classifier_alert_pipeline_ready", "nursery_sound_pipeline_ready", "app_launched", "background_time_expired", "alarm_snapshot_failed", "alarm_snapshot_unavailable", "alarm_lock_probe_failed", "alarm_journal_failed", "alarm_attempts_upload_discarded", "monitoring_start_superseded", "foreground", "background", "monitoring_recovered_after_relaunch",
         "paired_successfully", "pairing_created", "pairing_failed", "credential_failed", "metadata_load_failed",
         "monitoring_started", "monitoring_stopped", "monitoring_paused", "monitoring_start_failed", "microphone_permission_denied",
@@ -110,6 +111,9 @@ import Observation
         recent[fingerprint] = Date()
         append(event + (code.map { " code=\($0)" } ?? "") + (details.isEmpty ? "" : " " + details))
     }
+    #if os(iOS)
+    func inactivityRestart(_ event: InactivityRestartEvent) { append(event.logLine) }
+    #endif
     func alertRequestStarted(eventID: UUID, clientRequestID: UUID) {
         append("alert_upload phase=started event_id=\(eventID.uuidString.lowercased()) client_request_id=\(clientRequestID.uuidString.lowercased())")
     }

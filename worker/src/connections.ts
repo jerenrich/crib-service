@@ -9,6 +9,7 @@ import {APIError,requireRole,type Alert,type Device,type Env} from './types';
 import {sendConnectionPush,type PushResult} from './apns';
 import {eventReference,recordDiagnostic,PushPreparationError,type Stage,type Outcome} from './diagnostics';
 import {Latency} from './latency';
+import {restartExplainsSilenceSQL,restartExplainsSilence} from './restart-warnings';
 
 export async function connectionPreferences(env:Env,device:Device,value:Record<string,unknown>) {
  requireRole(device,'parent');
@@ -67,21 +68,24 @@ export async function flushConnections(env:Env,requestId=crypto.randomUUID()) {
  // Promote each outage into the ordinary persistent alert pipeline. The notice
  // UUID is the episode/idempotency key; cron retries never create a new episode.
  // Include sent legacy notices so an existing outage gains persistent reminders.
- const outages=await env.DB.prepare(`SELECT n.*,d.connection_alert_delay FROM connection_notices n
+ // An outage that the predicted iOS inactivity restart explains alerts as soon as
+ // it is detected, without the Parent's delay: nobody will fix it but a person.
+ const outages=await env.DB.prepare(`SELECT n.*,d.connection_alert_delay,h.metadata FROM connection_notices n
   JOIN pairs p ON p.parent_id=n.parent_id AND p.listener_id=n.listener_id
   JOIN devices d ON d.id=p.parent_id JOIN heartbeats h ON h.listener_id=p.listener_id
   WHERE n.state='offline' AND n.status<>'cancelled' AND n.created_at>=p.created_at
    AND (n.status<>'escalated' OR NOT EXISTS(SELECT 1 FROM events e WHERE e.event_id=n.id))
    AND d.connection_alerts=1 AND ${coveringHeartbeatSQL()}
-   AND h.received_at=n.observed_at AND h.received_at<${outageAlertCutoffSQL()}
+   AND h.received_at=n.observed_at AND (h.received_at<${outageAlertCutoffSQL()} OR ${restartExplainsSilenceSQL()})
   ORDER BY n.created_at LIMIT 25`).bind(now)
-  .all<{id:string;parent_id:string;listener_id:string;observed_at:string;created_at:number;connection_alert_delay:number}>();
+  .all<{id:string;parent_id:string;listener_id:string;observed_at:string;created_at:number;connection_alert_delay:number;metadata:string}>();
  for(const outage of outages.results){
   // Retain the shared wire shape for older clients: for this type, the start
   // is the last heartbeat and duration is the Parent's alert delay, not crying.
   const event:Alert={eventId:outage.id,episodeId:outage.id,listenerId:outage.listener_id,
    type:'listener_disconnected',cryStartedAt:outage.observed_at,durationSeconds:outage.connection_alert_delay,
-   createdAt:new Date(now).toISOString(),isRepeat:false};
+   createdAt:new Date(now).toISOString(),isRepeat:false,
+   ...(restartExplainsSilence(outage.observed_at,outage.metadata)?{reason:'inactivity_restart' as const}:{})};
   await env.DB.batch([
    env.DB.prepare(`INSERT INTO events(event_id,episode_id,listener_id,parent_id,is_repeat,payload,created_at)
     SELECT ?,?,?,?,0,?,? WHERE EXISTS(SELECT 1 FROM pairs p JOIN devices d ON d.id=p.parent_id

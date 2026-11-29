@@ -115,9 +115,13 @@ struct Heartbeat: Codable, Sendable {
     var timelineEvents: [TimelineEvent]? = nil
     var microphoneActive: Bool? = nil
     var detectionPaused: String? = nil
+    /// When this iPhone was last seen unlocked, for predicting iOS's 72-hour
+    /// inactivity restart. See `InactivityRestartTracker`.
+    var inactivityRestart: InactivityRestartReport? = nil
     /// The same check-in without fields an older server would reject outright.
     func compatible(with features: ServerFeatures) -> Heartbeat {
         var value = self
+        if !features.unlockTracking { value.inactivityRestart = nil }
         if detectionPaused == CryAlert.audioInterruptedReason, !features.audioInterruption { value.detectionPaused = nil }
         guard !features.detectionPause else { return value }
         value.detectionPaused = nil
@@ -142,6 +146,8 @@ final class ServerFeatures: @unchecked Sendable {
     var audioInterruption: Bool { lock.withLock { advertised.contains("audio-interruption") } }
     /// A monitoring heartbeat received after an applied Stop expires records a Start.
     var heartbeatStart: Bool { lock.withLock { advertised.contains("heartbeat-start") } }
+    /// Heartbeats may report `inactivityRestart`.
+    var unlockTracking: Bool { lock.withLock { advertised.contains("unlock-tracking") } }
     func observe(_ header: String?) {
         let values = Set((header ?? "").split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty })
         lock.withLock { advertised = values }
@@ -317,6 +323,8 @@ struct BackendClient: BackendServing {
         request.httpMethod = method; request.timeoutInterval = requestTimeout
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(credential.deviceId.uuidString.lowercased()).\(credential.secret)", forHTTPHeaderField: "Authorization")
+        // Restart warnings arrive in each caregiver's own waking hours.
+        request.setValue(TimeZone.current.identifier, forHTTPHeaderField: "X-Crib-Time-Zone")
         let operation = ["/v1/device/register": "register", "/v1/pairing/create": "pairing_create", "/v1/pairing/claim": "pairing_claim",
                          "/v1/alarm/scheduled": "alarm_scheduled", "/v1/alarm/attempts": "alarm_attempts", "/v1/silent-watch-alarms": "alarm_settings", "/v1/device/push-token": "push_token", "/v1/device/watch-push-token": "watch_token",
                          "/v1/listener/heartbeat": "heartbeat", "/v1/listener/event": "alert", "/v1/listener/status": "status",

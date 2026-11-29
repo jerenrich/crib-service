@@ -169,6 +169,9 @@ import UIKit
     @ObservationIgnored private let alerts = AlertCoordinator()
     /// Diagnostics A/B test of capture modes on the Listener.
     private(set) var captureTestStatus: String?
+    /// Diagnostics: heartbeats report a restart about 20 minutes away until this time.
+    private(set) var inactivityRestartTestUntil: Date?
+    @ObservationIgnored private var inactivityRestartTestUnlockAt: Date?
     private(set) var captureTestRunning = false
     @ObservationIgnored private var captureTestTask: Task<Void, Never>?
     @ObservationIgnored var captureTestTiming = (segment: Duration.seconds(15), total: Duration.seconds(120))
@@ -193,6 +196,11 @@ import UIKit
     @ObservationIgnored private var monitoringGeneration = 0
     @ObservationIgnored private let heartbeatJitter: () -> Double
     @ObservationIgnored private var lastConnectivityAvailable: Bool
+    /// Predicts iOS's 72-hour inactivity restart; see `InactivityRestartTracker`.
+    @ObservationIgnored private var inactivityRestart = InactivityRestartTracker()
+    @ObservationIgnored private let tracksInactivityRestart: Bool
+    @ObservationIgnored private var protectedDataObservers: [NSObjectProtocol] = []
+    private static let inactivityRestartKey = "inactivityRestart"
     private struct HeartbeatRequest {
         let id = UUID()
         let client: any BackendServing
@@ -258,6 +266,7 @@ import UIKit
         self.watch = PhoneWatchBridge(enabled: automaticallyStart)
         self.currentTime = currentTime; self.heartbeatJitter = heartbeatJitter
         self.lastConnectivityAvailable = connectivity.available
+        self.tracksInactivityRestart = automaticallyStart
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--uitesting-reset"), let bundle = Bundle.main.bundleIdentifier {
             defaults.removePersistentDomain(forName: bundle)
@@ -267,6 +276,8 @@ import UIKit
         safetyAccepted = defaults.bool(forKey: "safetyAccepted")
         localConnectionWarningEnabled = defaults.bool(forKey: "localConnectionWarningEnabled")
         keepScreenAwake = defaults.bool(forKey: "keepScreenAwake")
+        if let data = defaults.data(forKey: Self.inactivityRestartKey),
+           let saved = try? JSONDecoder().decode(InactivityRestartTracker.self, from: data) { inactivityRestart = saved }
         backendURL = defaults.string(forKey: "backendURL") ?? (Bundle.main.object(forInfoDictionaryKey: "BackendURL") as? String ?? "")
         var interruptedMonitoringAt: Date?
         do {
@@ -407,6 +418,7 @@ import UIKit
             log.record("classifier_alert_pipeline_ready", code: 1)
             log.checkpointCoverage()
             if needsRestart { log.record("monitoring_recovered_after_relaunch") }
+            startInactivityRestartTracking()
             // Local health and freshness must advance even while a request is suspended.
             loopTask = Task { [weak self] in
                 while !Task.isCancelled {
@@ -1278,6 +1290,61 @@ import UIKit
         }
         if previousState == .crying, state != .crying { queueHeartbeat() }
     }
+    private func startInactivityRestartTracking() {
+        recordInactivityRestart(inactivityRestart.launched(bootAt: Self.systemBootTime(), at: currentTime()))
+        let center = NotificationCenter.default
+        protectedDataObservers = [
+            center.addObserver(forName: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.recordInactivityRestart([self.inactivityRestart.unlocked(at: self.currentTime(), source: .observed)].compactMap { $0 })
+                }
+            },
+            center.addObserver(forName: UIApplication.protectedDataWillBecomeUnavailableNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.recordInactivityRestart([self.inactivityRestart.locked(at: self.currentTime())])
+                }
+            }
+        ]
+    }
+    private var inactivityRestartReport: InactivityRestartReport? {
+        if let until = inactivityRestartTestUntil, until > currentTime(), let unlockAt = inactivityRestartTestUnlockAt {
+            return InactivityRestartReport(lastUnlockAt: unlockAt, lastUnlockSource: .observed, bootAt: inactivityRestart.bootAt)
+        }
+        return inactivityRestart.report
+    }
+    /// Reports an unlock 71 h 40 min ago for 40 minutes, so the server predicts a
+    /// restart 20 minutes from now. The real unlock record is unchanged, and a
+    /// relaunch ends the test.
+    func startInactivityRestartTest() {
+        let now = currentTime()
+        inactivityRestartTestUnlockAt = now.addingTimeInterval(20 * 60 - InactivityRestartTracker.interval)
+        inactivityRestartTestUntil = now.addingTimeInterval(40 * 60)
+        log.record("inactivity_restart_test_started"); queueHeartbeat()
+    }
+    func stopInactivityRestartTest() {
+        inactivityRestartTestUntil = nil; inactivityRestartTestUnlockAt = nil
+        log.record("inactivity_restart_test_stopped"); queueHeartbeat()
+    }
+    private func recordInactivityRestart(_ events: [InactivityRestartEvent]) {
+        guard !events.isEmpty else { return }
+        if let data = try? JSONEncoder().encode(inactivityRestart) { defaults.set(data, forKey: Self.inactivityRestartKey) }
+        for event in events {
+            // A Parent iPhone locks and unlocks all day. Only the Listener's are worth the log space.
+            switch event {
+            case .unlocked, .locked: if role != .listener { continue }
+            case .booted, .state: break
+            }
+            log.inactivityRestart(event)
+        }
+    }
+    /// Wall-clock time of the current boot, including time asleep.
+    private nonisolated static func systemBootTime() -> Date? {
+        var value = timeval(), size = MemoryLayout<timeval>.stride
+        guard sysctlbyname("kern.boottime", &value, &size, nil, 0) == 0, value.tv_sec > 0 else { return nil }
+        return Date(timeIntervalSince1970: TimeInterval(value.tv_sec) + TimeInterval(value.tv_usec) / 1_000_000)
+    }
     func setAppActive(_ active: Bool) {
         audio.setClassificationAppActive(active)
         appActive = active
@@ -1821,7 +1888,8 @@ import UIKit
                          timelineEvents: Array(snapshot.timelineEvents.filter { snapshot.pendingTimelineIDs.contains($0.id) }.prefix(100)),
                          microphoneActive: microphoneActive,
                          detectionPaused: otherAudioPaused && !detectionPaused ? CryAlert.otherAudioReason
-                            : interruptedCoverage ? CryAlert.audioInterruptedReason : nil)
+                            : interruptedCoverage ? CryAlert.audioInterruptedReason : nil,
+                         inactivityRestart: tracksInactivityRestart ? inactivityRestartReport : nil)
     }
     /// Capture stopped without a person's Stop or Pause: audio is still recovering
     /// (an interruption on a locked Listener), or capture failed and its stop alert
@@ -2511,6 +2579,8 @@ import UIKit
     func foreground() async {
         // Also runs at launch, which can be a background launch for a push.
         if appActive { log.record("foreground"); log.checkpointCoverage() }
+        // The app can be active only while the iPhone is unlocked.
+        if appActive, tracksInactivityRestart { recordInactivityRestart([inactivityRestart.unlocked(at: currentTime(), source: .foreground)].compactMap { $0 }) }
         #if DEBUG
         // These offline UI fixtures supply a complete paired snapshot. Loading
         // real credentials here would replace it with the empty test defaults.
