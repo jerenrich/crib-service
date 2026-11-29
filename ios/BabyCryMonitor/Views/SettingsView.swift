@@ -165,7 +165,7 @@ struct AlertTimingView: View {
                                   lowLabel: "Faster alerts", highLabel: "Fewer false alarms",
                                   identifier: "quickAlertDuration") { model.saveSetting(\.alertDuration, $0) }
                 } footer: {
-                    Text("After a full observation window, either detector can alert when at least 80% of that window qualifies, including 80% of the latest 5 seconds and a qualifying latest reading. Missing audio contributes no qualifying time. The detectors share one alert episode.")
+                    Text("After a full observation window, either detector can alert when at least 80% of that window qualifies, including 80% of the latest 5 seconds and a qualifying latest reading. Sound qualifies by reaching your volume threshold or, independently, an Apple baby-cry score of at least \(CryConfidenceDetector.thresholdDescription). A gap in the audio restarts that detector's window. The detectors share one alert episode.")
                 }
                 if let duty = model.caregiverDuty, duty.secondary != nil {
                     Section("Secondary caregiver") {
