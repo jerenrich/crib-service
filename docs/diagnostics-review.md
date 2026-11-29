@@ -22,6 +22,12 @@ A missed unlock makes the prediction early, never late. Listener heartbeats carr
 - **The restart alarm.** If the Listener's last heartbeat came within 20 minutes of its predicted restart, the outage alarm skips the Parent's connection alert delay. It fires once the outage is detected (about 3 minutes), as `listener_disconnected` with `reason: inactivity_restart` and the title "Nursery iPhone restarted".
 - **Test mode.** The Listener's Diagnostics has **Restart warning test**. For 40 minutes its heartbeats report an unlock 71 h 40 min ago, so a reminder arrives within a minute in waking hours. Closing Crib in the app switcher during the test exercises the restart alarm. The real unlock record is untouched, and a relaunch ends the test.
 
+**Resume gate.** Status reports `listenerRestartAt`, which is the predicted restart minus the margin; boot placeholders count here. When that's under 18 hours away, a remote Start or Resume on the Parent opens a sheet instead of sending the command. The sheet offers:
+- **Resume when it's unlocked:** `POST /v1/monitoring/resume-on-unlock`, kept for an hour in `resume_on_unlock` (migration 0019). The first Standby heartbeat that reports an `observed` or `foreground` unlock after the request queues an ordinary pending Resume, which the Listener has 60 s to apply, and ends the request. A monitoring heartbeat or expiry also ends it. The Listener sends a heartbeat as soon as it sees an unlock, so this happens within seconds.
+- **Hold to resume until HH:MM:** a 2-second press-and-hold, which sends the normal command.
+
+Pausing is never gated. Starting on the Listener itself needs no gate, because doing so unlocks it.
+
 ## Watch inactive notification presentation — 6 November 2026
 
 Opening a custom Watch notification requests fresh Parent status. The visible

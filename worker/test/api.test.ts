@@ -46,7 +46,7 @@ beforeAll(async()=>{
  testEnv={...env};
 });
 beforeEach(async()=>{
- await env.DB.batch(['restart_warnings','resolved_episodes','monitoring_commands','alert_snoozes','timeline_events','diagnostics','connection_notices','connection_states','events','heartbeats','pairs','pairing_codes','devices','rate_limits'].map(table=>env.DB.prepare(`DELETE FROM ${table}`)));
+ await env.DB.batch(['resume_on_unlock','restart_warnings','resolved_episodes','monitoring_commands','alert_snoozes','timeline_events','diagnostics','connection_notices','connection_states','events','heartbeats','pairs','pairing_codes','devices','rate_limits'].map(table=>env.DB.prepare(`DELETE FROM ${table}`)));
  pushResponses=[];pushRequests=[];
  vi.stubGlobal('fetch',vi.fn(async(input:string|URL|Request,init?:RequestInit)=>{
   // The configured (development) host, or production once after BadDeviceToken.
@@ -362,6 +362,37 @@ describe('connection alerts, readiness and replacement',()=>{
    expect(content).toMatchObject({type:'listener_disconnected',reason:'inactivity_restart'});
    expect(content.aps.alert.title).toBe('Nursery iPhone restarted');
    expect(content.aps['interruption-level']).toBe('time-sensitive');
+  });
+  it('reports the restart deadline and resumes from Standby once the Listener is unlocked',async()=>{
+   const {parent,listener}=await paired();
+   const standby={...beat(listener,false),microphoneActive:true};
+   const status=async()=>await (await call('listener/status',parent,undefined,'GET')).json() as {listenerRestartAt:string|null;resumeOnUnlock:{requestedAt:string;expiresAt:string}|null;monitoringCommand:{enabled:boolean;status:string}|null};
+   const old=unlockedAgo(5*hours);
+   await call('listener/heartbeat',listener,{...standby,inactivityRestart:old});
+   const before=await status();
+   expect(before.listenerRestartAt).toBe(new Date(Date.parse(old.lastUnlockAt)+72*hours-15*60_000).toISOString());
+   expect(before.resumeOnUnlock).toBeNull();
+   expect((await call('monitoring/resume-on-unlock',listener,{enabled:true})).status).toBe(403);
+   expect((await call('monitoring/resume-on-unlock',parent,{enabled:'yes'})).status).toBe(400);
+   const armed=await (await call('monitoring/resume-on-unlock',parent,{enabled:true})).json() as {resumeOnUnlock:{requestedAt:string}};
+   expect((await status()).resumeOnUnlock?.requestedAt).toBe(armed.resumeOnUnlock.requestedAt);
+   // The same old unlock, or a boot placeholder, resumes nothing.
+   await call('listener/heartbeat',listener,{...standby,inactivityRestart:old});
+   await call('listener/heartbeat',listener,{...standby,inactivityRestart:{...old,lastUnlockAt:new Date(Date.now()+1000).toISOString(),lastUnlockSource:'boot'}});
+   expect((await status()).monitoringCommand).toBeNull();
+   // A fresh unlock in Standby queues an ordinary Resume and ends the request.
+   await new Promise(r=>setTimeout(r,5));
+   await call('listener/heartbeat',listener,{...standby,inactivityRestart:{lastUnlockAt:new Date().toISOString(),lastUnlockSource:'observed'}});
+   const after=await status();
+   expect(after.monitoringCommand).toMatchObject({enabled:true,status:'pending'});
+   expect(after.resumeOnUnlock).toBeNull();
+   // Monitoring started some other way also ends a request.
+   await call('monitoring/resume-on-unlock',parent,{enabled:true});
+   await call('listener/heartbeat',listener,{...beat(listener),inactivityRestart:old});
+   expect((await status()).resumeOnUnlock).toBeNull();
+   await call('monitoring/resume-on-unlock',parent,{enabled:true});
+   expect((await (await call('monitoring/resume-on-unlock',parent,{enabled:false})).json() as {resumeOnUnlock:null}).resumeOnUnlock).toBeNull();
+   expect((await status()).resumeOnUnlock).toBeNull();
   });
   it('keeps the chosen delay for an outage far from the predicted restart',async()=>{
    const {parent,listener}=await paired();
@@ -3305,7 +3336,7 @@ describe('status database pressure and journal isolation',()=>{
   expect(value).toMatchObject({paired:true,monitoring:true});
   const row=await env.DB.prepare('SELECT details FROM diagnostics WHERE request_id=?').bind(response.headers.get('x-request-id')).first<{details:string}>();
   const timing=JSON.parse(row!.details);expect(timing.db_calls).toBe(5);
-  expect(timing.db_stages.status_pair_ms).toMatchObject({calls:1,statements:1});expect(timing.db_stages.status_snapshot_ms).toMatchObject({calls:1,statements:5});
+  expect(timing.db_stages.status_pair_ms).toMatchObject({calls:1,statements:1});expect(timing.db_stages.status_snapshot_ms).toMatchObject({calls:1,statements:6});
   for(const key of ['ip_rate_limit_ms','device_rate_limit_ms','authentication_lookup_ms'])expect(timing.db_stages[key]).toMatchObject({calls:1,completed:1,statements:1});
  });
  it('does not return a stale nursery snapshot after pairing changes during lookup',async()=>{
@@ -3405,7 +3436,7 @@ describe('heartbeat binding wait recovery',()=>{
   expect(d.db_stages.heartbeat_admission_ms).toMatchObject({calls:1,statements:3});
   expect(d.db_stages.heartbeat_snapshot_ms).toMatchObject({calls:1,statements:1});
   // Includes the guarded Start a monitoring heartbeat records after an applied Stop.
-  expect(d.db_stages.heartbeat_storage_ms).toMatchObject({calls:1,statements:7});
+  expect(d.db_stages.heartbeat_storage_ms).toMatchObject({calls:1,statements:9});
  });
  it('recovers a stalled credential reply with one fresh SELECT and charges quotas once',async()=>{
   const {listener}=await paired();let reads=0,release!:()=>void,entered!:()=>void;

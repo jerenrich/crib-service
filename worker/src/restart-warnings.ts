@@ -1,7 +1,9 @@
 import {sendRestartWarning,type PushResult} from './apns';
 import {recordDiagnostic,PushPreparationError} from './diagnostics';
 import {Latency} from './latency';
-import type {Env,InactivityRestartReport} from './types';
+import {APIError,requireRole,type Device,type Env,type Heartbeat,type InactivityRestartReport} from './types';
+import {onlyKeys} from './security';
+import {pairFor,sharedAccess} from './devices';
 
 // iOS restarts an iPhone that has not been unlocked for about 72 hours. Until
 // its first unlock after that the Listener joins no Wi-Fi and Crib cannot run
@@ -32,6 +34,49 @@ export function restartExplainsSilence(receivedAt:string,metadata:string):boolea
  try{report=(JSON.parse(metadata) as {inactivityRestart?:InactivityRestartReport}).inactivityRestart;}catch{return false;}
  const restart=predictedRestartMs(report);
  return restart!==null&&Math.abs(Date.parse(receivedAt)-restart)<=restartSilenceWindowMs;
+}
+
+/** What the Parent's Resume gate compares with its 18-hour limit: the restart minus the margin. Boot placeholders count. */
+export function restartDeadline(report:InactivityRestartReport|null|undefined):string|null {
+ if(!report)return null;
+ const unlock=Date.parse(report.lastUnlockAt);
+ return Number.isFinite(unlock)?new Date(unlock+inactivityRestartMs-restartMarginMs).toISOString():null;
+}
+
+export const resumeOnUnlockMs=60*60_000;
+type Pair={parent_id:string;listener_id:string;created_at:number};
+export function resumeOnUnlockRepresentation(row:{requested_at:number;expires_at:number}|null|undefined,now=Date.now()) {
+ return row&&row.expires_at>now?{requestedAt:new Date(row.requested_at).toISOString(),expiresAt:new Date(row.expires_at).toISOString()}:null;
+}
+/** Parent: arm or cancel "Resume when it's unlocked" for an hour. */
+export async function resumeOnUnlock(env:Env,device:Device,value:Record<string,unknown>) {
+ requireRole(device,'parent');onlyKeys(value,['enabled']);
+ if(typeof value.enabled!=='boolean')throw new APIError(400,'Choose whether to resume on unlock.');
+ const pair=await pairFor(env,device);if(!pair)throw new APIError(409,'Pair before controlling monitoring.');
+ const access=sharedAccess(device),now=Date.now();
+ if(!value.enabled){await env.DB.prepare(`DELETE FROM resume_on_unlock WHERE listener_id=? AND ${access.sql}`).bind(pair.listener_id,...access.args).run();return {resumeOnUnlock:null};}
+ const row={requested_at:now,expires_at:now+resumeOnUnlockMs};
+ const result=await env.DB.prepare(`INSERT INTO resume_on_unlock(listener_id,parent_id,pair_created_at,requested_at,expires_at)
+  SELECT ?,?,?,?,? WHERE EXISTS(SELECT 1 FROM pairs WHERE parent_id=? AND listener_id=? AND created_at=?) AND ${access.sql}
+  ON CONFLICT(listener_id) DO UPDATE SET parent_id=excluded.parent_id,pair_created_at=excluded.pair_created_at,requested_at=excluded.requested_at,expires_at=excluded.expires_at`)
+  .bind(pair.listener_id,pair.parent_id,pair.created_at,row.requested_at,row.expires_at,pair.parent_id,pair.listener_id,pair.created_at,...access.args).run();
+ if(!result.meta.changes)throw new APIError(409,'Pairing changed.');
+ return {resumeOnUnlock:resumeOnUnlockRepresentation(row,now)};
+}
+/** Heartbeat batch statements: a Standby heartbeat reporting an unlock after the
+ * request queues an ordinary Resume (60 s to apply); monitoring, or expiry, ends it. */
+export function resumeOnUnlockStatements(env:Env,pair:Pair,heartbeat:Heartbeat,now:number) {
+ const standby=!heartbeat.monitoring&&heartbeat.microphoneActive===true&&heartbeat.detectionPaused===undefined;
+ const report=heartbeat.inactivityRestart,unlock=report&&report.lastUnlockSource!=='boot'?Date.parse(report.lastUnlockAt):0;
+ const ready=standby&&unlock>0?1:0;
+ return [
+  env.DB.prepare(`INSERT INTO monitoring_commands(id,claim_id,parent_id,listener_id,pair_created_at,enabled,status,created_at,expires_at)
+   SELECT ?,?,r.parent_id,r.listener_id,r.pair_created_at,1,'pending',?,? FROM resume_on_unlock r
+   WHERE r.listener_id=? AND r.parent_id=? AND r.pair_created_at=? AND r.expires_at>? AND ?=1 AND ?>r.requested_at`)
+   .bind(crypto.randomUUID(),crypto.randomUUID(),now,now+60_000,pair.listener_id,pair.parent_id,pair.created_at,now,ready,unlock),
+  env.DB.prepare('DELETE FROM resume_on_unlock WHERE listener_id=? AND (expires_at<=? OR ?=1 OR (?=1 AND ?>requested_at))')
+   .bind(pair.listener_id,now,heartbeat.monitoring?1:0,ready,unlock)
+ ];
 }
 
 export function validTimeZone(value:string|null|undefined):string|null {

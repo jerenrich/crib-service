@@ -33,6 +33,7 @@ struct RootView: View {
             UIApplication.shared.isIdleTimerDisabled = keepAwake
         }
         .onChange(of: model.role) { _, _ in tab = .monitor }
+        .sheet(item: Binding(get: { model.restartGatePrompt }, set: { model.restartGatePrompt = $0 })) { RestartGateSheet(prompt: $0) }
         .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
         .task { model.setAppActive(phase == .active); await model.foreground() }
         .onChange(of: phase) { _, value in
