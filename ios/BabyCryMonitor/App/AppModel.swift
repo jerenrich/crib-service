@@ -172,6 +172,7 @@ import UIKit
     /// Diagnostics: heartbeats report a restart about 20 minutes away until this time.
     private(set) var inactivityRestartTestUntil: Date?
     @ObservationIgnored private var inactivityRestartTestUnlockAt: Date?
+    @ObservationIgnored private var inactivityRestartTestStartedAt: Date?
     private(set) var captureTestRunning = false
     @ObservationIgnored private var captureTestTask: Task<Void, Never>?
     @ObservationIgnored var captureTestTiming = (segment: Duration.seconds(15), total: Duration.seconds(120))
@@ -402,6 +403,11 @@ import UIKit
             Task { [weak self] in await self?.uploadPushTokenIfNeeded() }
         }
         notifications.onAlert = { [weak self] in self?.log.record("push_received"); Task { await self?.refreshParent() } }
+        if automaticallyStart {
+            NotificationService.onCheckIn = { [weak self] in
+                self?.log.record("network_check_in_received"); await self?.refreshParent()
+            }
+        }
         notifications.onAcknowledge = { [weak self] id in await self?.acknowledge(id) }
         watch.onCommand = { [weak self] command in
             guard let self else { return WatchSnapshot() }
@@ -979,8 +985,36 @@ import UIKit
         observedServerCommand = nil; monitoringHeartbeatAcceptedAt = nil
         monitoringControlDeadline = nil; monitoringControlError = nil; monitoringControlMessage = nil
     }
-    func requestMonitoring(_ enabled: Bool) async {
+    /// The Parent's Resume gate: a remote Start or Resume while the Listener's
+    /// iOS inactivity restart is under 18 hours away asks first (RestartGateSheet).
+    struct RestartGatePrompt: Identifiable, Equatable { let id = UUID(); let restartAt: Date }
+    var restartGatePrompt: RestartGatePrompt?
+    static let restartGateWindow: TimeInterval = 18 * 3600
+    var resumeOnUnlock: ResumeOnUnlockState? {
+        guard role == .parent, let value = parentStatus?.resumeOnUnlock, value.expiresAt > currentTime() else { return nil }
+        return value
+    }
+    var listenerRestartAt: Date? { role == .parent ? parentStatus?.listenerRestartAt : nil }
+    func armResumeOnUnlock() async { await setResumeOnUnlock(true) }
+    func cancelResumeOnUnlock() async { await setResumeOnUnlock(false) }
+    private func setResumeOnUnlock(_ enabled: Bool) async {
+        restartGatePrompt = nil
+        guard role == .parent, paired, !managingDevice else { return }
+        do {
+            let state = try await registeredClient().resumeOnUnlock(enabled)
+            parentStatus?.resumeOnUnlock = state; monitoringControlError = nil
+            monitoringControlMessage = state == nil ? nil : "Monitoring resumes when the nursery iPhone is unlocked"
+            nextParentRefreshAt = .distantPast
+        } catch {
+            monitoringControlError = enabled ? "Couldn't arrange resuming on unlock. Check your connection and try again." : "Couldn't stop waiting for the unlock. Try again."
+        }
+    }
+    func requestMonitoring(_ enabled: Bool, ignoringRestartGate: Bool = false) async {
         guard role == .parent, paired, !requestingMonitoring, !managingDevice else { return }
+        if enabled, !ignoringRestartGate, let restart = listenerRestartAt,
+           restart.timeIntervalSince(currentTime()) < Self.restartGateWindow {
+            restartGatePrompt = RestartGatePrompt(restartAt: restart); return
+        }
         requestingMonitoring = true; defer { requestingMonitoring = false }
         if !enabled { remoteSound.disconnected(); parentMonitoringEvidence.pause(at: currentTime()) }
         let revision = environmentRevision, id = UUID()
@@ -1298,6 +1332,8 @@ import UIKit
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.recordInactivityRestart([self.inactivityRestart.unlocked(at: self.currentTime(), source: .observed)].compactMap { $0 })
+                    // A caregiver may be waiting for this unlock to resume monitoring.
+                    if self.role == .listener { self.queueHeartbeat() }
                 }
             },
             center.addObserver(forName: UIApplication.protectedDataWillBecomeUnavailableNotification, object: nil, queue: .main) { [weak self] _ in
@@ -1309,7 +1345,9 @@ import UIKit
         ]
     }
     private var inactivityRestartReport: InactivityRestartReport? {
-        if let until = inactivityRestartTestUntil, until > currentTime(), let unlockAt = inactivityRestartTestUnlockAt {
+        // A real unlock after the test started resets the real timer, so it ends the simulation.
+        if let until = inactivityRestartTestUntil, until > currentTime(), let unlockAt = inactivityRestartTestUnlockAt,
+           let started = inactivityRestartTestStartedAt, (inactivityRestart.lastUnlockAt ?? .distantPast) <= started {
             return InactivityRestartReport(lastUnlockAt: unlockAt, lastUnlockSource: .observed, bootAt: inactivityRestart.bootAt)
         }
         return inactivityRestart.report
@@ -1320,11 +1358,11 @@ import UIKit
     func startInactivityRestartTest() {
         let now = currentTime()
         inactivityRestartTestUnlockAt = now.addingTimeInterval(20 * 60 - InactivityRestartTracker.interval)
-        inactivityRestartTestUntil = now.addingTimeInterval(40 * 60)
+        inactivityRestartTestUntil = now.addingTimeInterval(40 * 60); inactivityRestartTestStartedAt = now
         log.record("inactivity_restart_test_started"); queueHeartbeat()
     }
     func stopInactivityRestartTest() {
-        inactivityRestartTestUntil = nil; inactivityRestartTestUnlockAt = nil
+        inactivityRestartTestUntil = nil; inactivityRestartTestUnlockAt = nil; inactivityRestartTestStartedAt = nil
         log.record("inactivity_restart_test_stopped"); queueHeartbeat()
     }
     private func recordInactivityRestart(_ events: [InactivityRestartEvent]) {

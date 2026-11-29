@@ -22,7 +22,7 @@ export interface Env {
  TOKEN_ENCRYPTION_KEY: string;
  PAIRING_PEPPER: string;
 }
-export interface Device { id: string; role: 'parent' | 'listener'; secret_hash: string; push_token: string | null; config: string; time_zone?: string | null; familyAuthorization?:{memberId:string;pairCreatedAt:number};listenerAuthorization?:{listenerId:string;pairCreatedAt:number} }
+export interface Device { id: string; role: 'parent' | 'listener'; secret_hash: string; push_token: string | null; config: string; time_zone?: string | null; network_v4?: string | null; network_v4_at?: number | null; network_v6?: string | null; network_v6_at?: number | null; network_check_in_at?: number | null; familyAuthorization?:{memberId:string;pairCreatedAt:number};listenerAuthorization?:{listenerId:string;pairCreatedAt:number} }
 export interface Configuration { alertDuration: number; quietResetDuration: number; repeatInterval?: number | null; absoluteThreshold: number; snoozeDuration: number }
 export const defaultConfiguration: Configuration = {alertDuration:5, quietResetDuration:20, repeatInterval:5, absoluteThreshold:-35, snoozeDuration:60};
 export interface Episode {id:string; startedAt:string; endedAt?:string|null; alertSentAt?:string|null; quietConfirmed?:boolean}
@@ -43,7 +43,7 @@ export const heartbeatPauseReasons:readonly HeartbeatPauseReason[]=[...detection
 /** Advertised on every response; Listeners send pause fields only when present.
  * `audio-interruption`: heartbeats may report `detectionPaused:'audio_interrupted'`.
  * `heartbeat-start`: a monitoring heartbeat after an applied Stop records a Start. */
-export const serverFeatures='detection-pause,audio-interruption,heartbeat-start,unlock-tracking';
+export const serverFeatures='detection-pause,audio-interruption,heartbeat-start,unlock-tracking,resume-on-unlock';
 export interface StoredEvent {event_id:string; episode_id:string; listener_id:string; parent_id:string; payload:string; status:string; attempts:number; next_attempt:number; lease_until:number|null; created_at:number; acknowledged_at:string|null; resolved_at:string|null; push_target:'phone'|'watch'|null; last_error:string|null;claim_id?:string|null;delivery_state?:string|null;delivery_mode?:'watch_only'|null}
 /** `code` is a stable machine-readable reason returned with the error message. */
 export class APIError extends Error { constructor(public status:number, message:string, public code?:string) {super(message)} }

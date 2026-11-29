@@ -5,6 +5,7 @@ import {scheduleReminders} from './reminders';
 import {APIError,defaultConfiguration,requireRole,type Device,type Env,type Heartbeat} from './types';
 import {configuration,heartbeat as validateHeartbeat} from './security';
 import {pairFor,sharedAccess} from './devices';
+import {resumeOnUnlockStatements,resumeOnUnlockRepresentation,restartDeadline} from './restart-warnings';
 export async function saveHeartbeat(env:Env,device:Device,value:Record<string,unknown>,latency=new Latency()) {
  requireRole(device,'listener');const heartbeat=validateHeartbeat(value);
  if(heartbeat.listenerId!==device.id)throw new APIError(403,'Listener identity mismatch.');
@@ -35,6 +36,7 @@ export async function saveHeartbeat(env:Env,device:Device,value:Record<string,un
   env.DB.prepare("UPDATE events SET resolved_at=COALESCE(resolved_at,?) WHERE parent_id=? AND listener_id=? AND resolved_at IS NULL AND json_extract(payload,'$.type')='listener_disconnected' AND EXISTS(SELECT 1 FROM heartbeats h WHERE h.listener_id=events.listener_id AND json_extract(h.metadata,'$.__heartbeatReceipt')=?)").bind(new Date(observedAt).toISOString(),pair.parent_id,pair.listener_id,receiptID),
   // Monitoring after an applied Stop counts as Start, even without the Start report.
   ...(heartbeat.monitoring?[heartbeatStartStatement(env,pair,observedAt)]:[]),
+  ...resumeOnUnlockStatements(env,pair,heartbeat,observedAt),
   // Monitoring again (from this heartbeat) ends an unexpected-stop episode.
   ...(heartbeat.monitoring?[env.DB.prepare(`UPDATE events SET resolved_at=COALESCE(resolved_at,?) WHERE parent_id=? AND listener_id=? AND resolved_at IS NULL AND ${monitoringResumedSQL}`).bind(new Date(observedAt).toISOString(),pair.parent_id,pair.listener_id)]:[]),
   env.DB.prepare('SELECT d.config,d.alerts_muted_until FROM devices d JOIN pairs p ON p.parent_id=d.id WHERE p.parent_id=? AND p.listener_id=? AND p.created_at=?').bind(pair.parent_id,pair.listener_id,pair.created_at)
@@ -62,7 +64,8 @@ export async function listenerStatus(env:Env,device:Device,latency=new Latency()
   env.DB.prepare('SELECT * FROM monitoring_commands WHERE parent_id=? AND listener_id=? AND pair_created_at=? ORDER BY sequence DESC LIMIT 1').bind(pair.parent_id,pair.listener_id,pair.created_at),
   env.DB.prepare(`SELECT DISTINCT CASE WHEN COALESCE(json_extract(payload,'$.isTest'),0)=1 THEN event_id ELSE episode_id END AS id,
    COALESCE(json_extract(payload,'$.isTest'),0) AS test FROM events WHERE parent_id=? AND listener_id=? AND acknowledged_at IS NULL AND resolved_at IS NULL LIMIT 1001`)
-   .bind(pair.parent_id,pair.listener_id)
+   .bind(pair.parent_id,pair.listener_id),
+  env.DB.prepare('SELECT requested_at,expires_at FROM resume_on_unlock WHERE listener_id=? AND parent_id=? AND pair_created_at=?').bind(pair.listener_id,pair.parent_id,pair.created_at)
  ]));
  const last=snapshot[0].results[0] as {received_at:string;metadata:string}|undefined;
  const parent=snapshot[1].results[0] as {config:string;push_token:string|null;watch_push_token:string|null;connection_alerts:number;connection_alert_delay:number;alerts_muted_until:number;alerts_muted_by:string|null;silent_watch_alarms:number;alarm_app_wake:number;alarm_extension:number}|undefined;
@@ -78,6 +81,8 @@ export async function listenerStatus(env:Env,device:Device,latency=new Latency()
  const nextHeartbeatExpectedAt=last&&(metadata?.monitoring||metadata?.microphoneActive)?new Date(Date.parse(last.received_at)+15000).toISOString():null;
  return {paired:true,pairingID:`${pair.parent_id}|${pair.listener_id}|${pair.created_at}`,listenerId:pair.listener_id,lastHeartbeat:last?.received_at??null,monitoring:metadata?.monitoring??false,microphoneActive:metadata?.microphoneActive??metadata?.monitoring??false,batteryLevel:metadata?.batteryLevel??null,powerConnected:metadata?.powerConnected??false,state:metadata?.state??null,detectionPaused:metadata?.detectionPaused??null,currentEpisode:metadata?.currentEpisode??null,episodes:metadata?.episodes??[],configuration:parent?configuration(JSON.parse(parent.config)):defaultConfiguration,
  serverTime:new Date().toISOString(),nextHeartbeatExpectedAt,monitoringCommand,
+ listenerRestartAt:restartDeadline(metadata?.inactivityRestart),
+ resumeOnUnlock:resumeOnUnlockRepresentation(snapshot[5].results[0] as {requested_at:number;expires_at:number}|undefined),
  watchPushRegistered:parent?.watch_push_token!=null,phonePushRegistered:parent?.push_token!=null,
  silentWatchAlarmsEnabled:parent?.silent_watch_alarms===1,
  alarmMethods:{appWake:parent?.alarm_app_wake!==0,extension:parent?.alarm_extension===1},

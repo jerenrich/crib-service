@@ -74,12 +74,21 @@ export async function sendSilentCryAlarmPush(env:Env,encryptedToken:string,alert
   aps:{...aps,...(methods.appWake?{'content-available':1}:{}),...(methods.extension?{'mutable-content':1}:{})}},'phone',60,collapseID,latency);
 }
 /** A plain, non-Time-Sensitive banner on a caregiver's iPhone only: Sleep Focus may hold it. */
-export async function sendRestartWarning(env:Env,encryptedToken:string,kind:'heads_up'|'reminder',clock:string,restartMs:number,latency=new Latency()):Promise<PushResult> {
- const title=kind==='reminder'?`Nursery iPhone restarts around ${clock}`:`Unlock the nursery iPhone before ${clock}`;
+export type RestartWarningKind='heads_up'|'reminder'|'home:1'|'home:2'|'home:3';
+export async function sendRestartWarning(env:Env,encryptedToken:string,kind:RestartWarningKind,clock:string,restartMs:number,latency=new Latency()):Promise<PushResult> {
+ const repeat=kind==='home:2'||kind==='home:3';
+ const title=kind==='reminder'?`Nursery iPhone restarts around ${clock}`:repeat?`Reminder: unlock the nursery iPhone before ${clock}`:`Unlock the nursery iPhone before ${clock}`;
  const body=kind==='reminder'?'Unlock it with Face ID or its passcode now, or monitoring stops until someone does.'
+  :repeat?`It still hasn’t been unlocked. Unlock it with Face ID or its passcode to keep monitoring past ${clock}.`
+  :kind==='home:1'?`You’re on the home Wi-Fi. iOS will restart it around ${clock} because it hasn’t been unlocked for nearly 3 days, and monitoring stops until someone unlocks it.`
   :`It hasn’t been unlocked for nearly 3 days, so iOS will restart it around ${clock}. Monitoring stops then until someone unlocks it with Face ID or its passcode.`;
  const id=crypto.randomUUID(),expiration=Math.max(60,Math.floor((restartMs-Date.now())/1000));
  return sendNotification(env,encryptedToken,id,{aps:{alert:{title,body},'thread-id':'listener-restart','interruption-level':'active',sound:'default'},type:'listener_restart_warning'},'phone',expiration,id,latency);
+}
+/** Silent: wakes the Parent app for one status request, so the server sees its network. */
+export async function sendNetworkCheckIn(env:Env,encryptedToken:string,latency=new Latency()):Promise<PushResult> {
+ const id=crypto.randomUUID();
+ return sendNotification(env,encryptedToken,id,{aps:{'content-available':1},networkCheckIn:true},'phone',15*60,id,latency,undefined,undefined,'background');
 }
 export async function sendConnectionPush(env:Env,encryptedToken:string,id:string,state:'offline'|'stopped',target:'phone'|'watch',latency=new Latency()):Promise<PushResult> {
  const title=state==='stopped'?'Listener monitoring stopped':'Listener connection lost';
@@ -93,7 +102,7 @@ export async function sendWatchLatencyProbe(env:Env,encryptedToken:string,eventI
   sound:'default','interruption-level':'time-sensitive'},eventId,createdAt,isTest:true},'watch',60,eventId,latency,undefined,
   'com.jordanerenrich.cribservice.latencyprobe');
 }
-async function sendNotification(env:Env,encryptedToken:string,id:string,content:unknown,target:'phone'|'watch',expiration:number,collapseId=id,latency=new Latency(),schedule?:PushSchedule,topic?:string):Promise<PushResult> {
+async function sendNotification(env:Env,encryptedToken:string,id:string,content:unknown,target:'phone'|'watch',expiration:number,collapseId=id,latency=new Latency(),schedule?:PushSchedule,topic?:string,pushType:'alert'|'background'='alert'):Promise<PushResult> {
  // Errors before fetch are known not to have sent a notification and can safely retry.
  let deviceToken:string,jwt:string;
  try {deviceToken=await latency.measure('token_decrypt_ms',()=>decryptToken(env,encryptedToken));}catch{throw new PushPreparationError('token_decryption');}
@@ -102,7 +111,7 @@ async function sendNotification(env:Env,encryptedToken:string,id:string,content:
  const configured=env.APNS_ENVIRONMENT as 'development'|'production';
  if(schedule?.beforeRequest)await schedule.beforeRequest();
  schedule?.requestStarted?.();
- const headers={authorization:`bearer ${jwt}`,'apns-topic':topic??env.APNS_BUNDLE_ID+(target==='watch'?'.watchkitapp':''),'apns-push-type':'alert','apns-priority':'10','apns-id':id,'apns-collapse-id':collapseId,'apns-expiration':String(Math.floor(Date.now()/1000)+expiration),'content-type':'application/json'};
+ const headers={authorization:`bearer ${jwt}`,'apns-topic':topic??env.APNS_BUNDLE_ID+(target==='watch'?'.watchkitapp':''),'apns-push-type':pushType,'apns-priority':pushType==='background'?'5':'10','apns-id':id,'apns-collapse-id':collapseId,'apns-expiration':String(Math.floor(Date.now()/1000)+expiration),'content-type':'application/json'};
  const body=JSON.stringify(content);
  const first=await post(configured,deviceToken,headers,body,latency);
  if(first.appleReason!=='BadDeviceToken')return first.result;

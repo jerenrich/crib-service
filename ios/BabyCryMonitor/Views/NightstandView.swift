@@ -1132,12 +1132,15 @@ struct NightstandView: View {
     private var controlTitle: String {
         if listener && model.starting { return "Starting…" }
         if let command = model.pendingMonitoringCommand, !listener { return command.enabled ? "Starting…" : "Pausing…" }
+        if !listener, !monitoringActive, model.resumeOnUnlock != nil { return "Waiting for unlock…" }
         return monitoringActive ? "Pause Monitoring" : "Start Monitoring"
     }
 
     private func toggleMonitoring() {
         if listener {
             if monitoringActive { model.pauseMonitoring() } else { Task { await model.start() } }
+        } else if !monitoringActive, model.resumeOnUnlock != nil, let restart = model.listenerRestartAt {
+            model.restartGatePrompt = .init(restartAt: restart)
         } else { Task { await model.requestMonitoring(!monitoringActive) } }
     }
 
