@@ -110,6 +110,9 @@ import Observation
         recent[fingerprint] = Date()
         append(event + (code.map { " code=\($0)" } ?? "") + (details.isEmpty ? "" : " " + details))
     }
+    #if os(iOS)
+    func inactivityRestart(_ event: InactivityRestartEvent) { append(event.logLine) }
+    #endif
     func alertRequestStarted(eventID: UUID, clientRequestID: UUID) {
         append("alert_upload phase=started event_id=\(eventID.uuidString.lowercased()) client_request_id=\(clientRequestID.uuidString.lowercased())")
     }

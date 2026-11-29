@@ -1,6 +1,6 @@
 import {Latency,type Span} from './latency';
 import {validateTimelineEvents} from './timeline';
-import {APIError, type Env, type Configuration, type Episode, type Alert, type Heartbeat, type DetectionPauseReason, detectionPauseReasons, type HeartbeatPauseReason, heartbeatPauseReasons} from './types';
+import {APIError, type Env, type Configuration, type Episode, type Alert, type Heartbeat, type DetectionPauseReason, detectionPauseReasons, type HeartbeatPauseReason, heartbeatPauseReasons, type InactivityRestartReport} from './types';
 export const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 export function uuid(value:unknown):string { if(typeof value!=='string'||!uuidPattern.test(value)) throw new APIError(400,'Invalid UUID.'); return value.toLowerCase(); }
 export async function sha256(value:string):Promise<string> {const result = await crypto.subtle.digest('SHA-256',new TextEncoder().encode(value));return [...new Uint8Array(result)].map(b=>b.toString(16).padStart(2,'0')).join('');}
@@ -38,8 +38,17 @@ function episode(value:unknown):Episode {
  if(v.alertSentAt!=null)result.alertSentAt=date(v.alertSentAt);
  return result;
 }
+function inactivityRestartReport(value:unknown):InactivityRestartReport {
+ if(typeof value!=='object'||value===null||Array.isArray(value))throw new APIError(400,'Invalid unlock report.');
+ const v=value as Record<string,unknown>;
+ onlyKeys(v,['lastUnlockAt','lastUnlockSource','bootAt']);
+ if(!['observed','foreground','boot'].includes(String(v.lastUnlockSource)))throw new APIError(400,'Invalid unlock report.');
+ const result:InactivityRestartReport={lastUnlockAt:date(v.lastUnlockAt),lastUnlockSource:v.lastUnlockSource as InactivityRestartReport['lastUnlockSource']};
+ if(v.bootAt!=null)result.bootAt=date(v.bootAt);
+ return result;
+}
 export function heartbeat(value:Record<string,unknown>):Heartbeat {
- onlyKeys(value,['listenerId','timestamp','monitoring','microphoneActive','batteryLevel','powerConnected','state','currentEpisode','episodes','appliedConfiguration','timelineEvents','detectionPaused']);
+ onlyKeys(value,['listenerId','timestamp','monitoring','microphoneActive','batteryLevel','powerConnected','state','currentEpisode','episodes','appliedConfiguration','timelineEvents','detectionPaused','inactivityRestart']);
  // A pause for other audio keeps the microphone on with detection off, exactly
  // like Standby. An audio interruption has lost the microphone while recovering.
  if(value.detectionPaused!==undefined&&(!heartbeatPauseReasons.includes(value.detectionPaused as HeartbeatPauseReason)||value.monitoring!==false
@@ -51,6 +60,7 @@ export function heartbeat(value:Record<string,unknown>):Heartbeat {
  const result:Heartbeat={listenerId:uuid(value.listenerId), timestamp:date(value.timestamp),monitoring:value.monitoring,powerConnected:value.powerConnected,batteryLevel:value.batteryLevel as number|null|undefined,state:value.state as Heartbeat['state'],currentEpisode:value.currentEpisode==null?null:episode(value.currentEpisode),episodes:value.episodes.map(episode)};
  if(value.microphoneActive!==undefined)result.microphoneActive=value.microphoneActive as boolean;
  if(value.detectionPaused!==undefined)result.detectionPaused=value.detectionPaused as HeartbeatPauseReason;
+ if(value.inactivityRestart!=null)result.inactivityRestart=inactivityRestartReport(value.inactivityRestart);
  if(timelineEvents)result.timelineEvents=timelineEvents;
  if(value.appliedConfiguration!=null){
   if(typeof value.appliedConfiguration!=='object'||Array.isArray(value.appliedConfiguration))throw new APIError(400,'Invalid applied configuration.');

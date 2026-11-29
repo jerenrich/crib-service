@@ -362,6 +362,18 @@ describe('connection alerts, readiness and replacement',()=>{
   await call('listener/heartbeat',listener,beat(listener,false));mockPush();await flushConnections(testEnv);await flushConnections(testEnv);
   expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM connection_notices WHERE state='stopped'").first()).toEqual({n:1});
  });
+ it('stores the Listener unlock report used to predict its inactivity restart',async()=>{
+  const {listener}=await paired();
+  const report={lastUnlockAt:'2026-11-25T23:09:20.000Z',lastUnlockSource:'observed',bootAt:'2026-11-21T23:04:00.000Z'};
+  const response=await call('listener/heartbeat',listener,{...beat(listener),inactivityRestart:report});
+  expect(response.status).toBe(200);
+  expect(response.headers.get('x-crib-features')?.split(',')).toContain('unlock-tracking');
+  const row=await env.DB.prepare('SELECT metadata FROM heartbeats WHERE listener_id=?').bind(listener.deviceId).first<{metadata:string}>();
+  expect(JSON.parse(row!.metadata).inactivityRestart).toEqual(report);
+  for(const bad of [{...report,lastUnlockSource:'launch'},{...report,lastUnlockAt:'yesterday'},{...report,extra:1},[report]])
+   expect((await call('listener/heartbeat',listener,{...beat(listener),inactivityRestart:bad})).status).toBe(400);
+  expect((await call('listener/heartbeat',listener,{...beat(listener),inactivityRestart:{lastUnlockAt:report.lastUnlockAt,lastUnlockSource:'boot'}})).status).toBe(200);
+ });
  it('keeps covering an interrupted Listener that is recovering audio, so its silence still alerts',async()=>{
   const {parent,listener}=await paired();await call('connection-alerts',parent,{enabled:true});
   await call('device/push-token',parent,{token:'ab'.repeat(32)});

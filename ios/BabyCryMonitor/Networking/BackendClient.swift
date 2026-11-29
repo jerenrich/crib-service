@@ -115,9 +115,13 @@ struct Heartbeat: Codable, Sendable {
     var timelineEvents: [TimelineEvent]? = nil
     var microphoneActive: Bool? = nil
     var detectionPaused: String? = nil
+    /// When this iPhone was last seen unlocked, for predicting iOS's 72-hour
+    /// inactivity restart. See `InactivityRestartTracker`.
+    var inactivityRestart: InactivityRestartReport? = nil
     /// The same check-in without fields an older server would reject outright.
     func compatible(with features: ServerFeatures) -> Heartbeat {
         var value = self
+        if !features.unlockTracking { value.inactivityRestart = nil }
         if detectionPaused == CryAlert.audioInterruptedReason, !features.audioInterruption { value.detectionPaused = nil }
         guard !features.detectionPause else { return value }
         value.detectionPaused = nil
@@ -142,6 +146,8 @@ final class ServerFeatures: @unchecked Sendable {
     var audioInterruption: Bool { lock.withLock { advertised.contains("audio-interruption") } }
     /// A monitoring heartbeat received after an applied Stop expires records a Start.
     var heartbeatStart: Bool { lock.withLock { advertised.contains("heartbeat-start") } }
+    /// Heartbeats may report `inactivityRestart`.
+    var unlockTracking: Bool { lock.withLock { advertised.contains("unlock-tracking") } }
     func observe(_ header: String?) {
         let values = Set((header ?? "").split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty })
         lock.withLock { advertised = values }
