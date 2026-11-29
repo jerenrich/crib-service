@@ -172,6 +172,7 @@ import UIKit
     /// Diagnostics: heartbeats report a restart about 20 minutes away until this time.
     private(set) var inactivityRestartTestUntil: Date?
     @ObservationIgnored private var inactivityRestartTestUnlockAt: Date?
+    @ObservationIgnored private var inactivityRestartTestStartedAt: Date?
     private(set) var captureTestRunning = false
     @ObservationIgnored private var captureTestTask: Task<Void, Never>?
     @ObservationIgnored var captureTestTiming = (segment: Duration.seconds(15), total: Duration.seconds(120))
@@ -1339,7 +1340,9 @@ import UIKit
         ]
     }
     private var inactivityRestartReport: InactivityRestartReport? {
-        if let until = inactivityRestartTestUntil, until > currentTime(), let unlockAt = inactivityRestartTestUnlockAt {
+        // A real unlock after the test started resets the real timer, so it ends the simulation.
+        if let until = inactivityRestartTestUntil, until > currentTime(), let unlockAt = inactivityRestartTestUnlockAt,
+           let started = inactivityRestartTestStartedAt, (inactivityRestart.lastUnlockAt ?? .distantPast) <= started {
             return InactivityRestartReport(lastUnlockAt: unlockAt, lastUnlockSource: .observed, bootAt: inactivityRestart.bootAt)
         }
         return inactivityRestart.report
@@ -1350,11 +1353,11 @@ import UIKit
     func startInactivityRestartTest() {
         let now = currentTime()
         inactivityRestartTestUnlockAt = now.addingTimeInterval(20 * 60 - InactivityRestartTracker.interval)
-        inactivityRestartTestUntil = now.addingTimeInterval(40 * 60)
+        inactivityRestartTestUntil = now.addingTimeInterval(40 * 60); inactivityRestartTestStartedAt = now
         log.record("inactivity_restart_test_started"); queueHeartbeat()
     }
     func stopInactivityRestartTest() {
-        inactivityRestartTestUntil = nil; inactivityRestartTestUnlockAt = nil
+        inactivityRestartTestUntil = nil; inactivityRestartTestUnlockAt = nil; inactivityRestartTestStartedAt = nil
         log.record("inactivity_restart_test_stopped"); queueHeartbeat()
     }
     private func recordInactivityRestart(_ events: [InactivityRestartEvent]) {
