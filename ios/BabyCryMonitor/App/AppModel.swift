@@ -403,6 +403,11 @@ import UIKit
             Task { [weak self] in await self?.uploadPushTokenIfNeeded() }
         }
         notifications.onAlert = { [weak self] in self?.log.record("push_received"); Task { await self?.refreshParent() } }
+        if automaticallyStart {
+            NotificationService.onCheckIn = { [weak self] in
+                self?.log.record("network_check_in_received"); await self?.refreshParent()
+            }
+        }
         notifications.onAcknowledge = { [weak self] id in await self?.acknowledge(id) }
         watch.onCommand = { [weak self] command in
             guard let self else { return WatchSnapshot() }

@@ -28,6 +28,17 @@ A missed unlock makes the prediction early, never late. Listener heartbeats carr
 
 Pausing is never gated. Starting on the Listener itself needs no gate, because doing so unlocks it.
 
+**At-home reminders.** On every authenticated request except crying-alert uploads, the Worker stores a keyed HMAC of the device's network in `devices.network_v4` or `devices.network_v6` (migration 0020), with the time it was seen. For IPv4 it hashes the address; for IPv6, the /64 prefix. Raw addresses are never stored, and the hash is rewritten at most every 2 minutes unless it changes. A caregiver counts as home when their iPhone and the Listener were both seen on the same network, in either family, within the last 15 minutes.
+- **Home caregivers:** up to 3 reminders (`home:1` to `home:3`, 2 hours apart) from 18 hours before the deadline. The first one, on arrival, says they're on the home Wi-Fi.
+- **Away caregivers:** the timed heads-up only when no caregiver is home.
+- **Everyone:** the final-hour reminder.
+All of these stay in waking hours and need monitoring to be on.
+
+When a caregiver's network hasn't been seen for 15 minutes inside that window, cron sends at most one silent check-in push every 30 minutes (`networkCheckIn`, `apns-push-type: background`, priority 5, tracked in `devices.network_check_in_at`). The Parent answers it with one status request. These pushes are logged with `dispatch_source=network_check_in`. Limits:
+- A caregiver on cellular at home looks away, and gets the timed reminders instead.
+- iOS may hold back background pushes, and a force-quit app doesn't receive them.
+- "Home" means the same network, not the nursery.
+
 ## Watch inactive notification presentation — 6 November 2026
 
 Opening a custom Watch notification requests fresh Parent status. The visible

@@ -13,6 +13,7 @@ import {providerTokens} from './provider-token';
 import {openLiveSound} from './live-sound';
 import {APIError,type Env,serverFeatures} from './types';
 import {flushRestartWarnings,validTimeZone,resumeOnUnlock} from './restart-warnings';
+import {observeNetwork} from './home-network';
 import {body,rateLimit} from './security';
 import {admitAlert,admitHeartbeat,authenticate,register,savePushToken,saveWatchPushToken,saveSilentWatchAlarms,removeDeviceData,pairFor,listenerSnoozeDevice} from './devices';
 import {connectionPreferences,flushConnections} from './connections';
@@ -80,6 +81,8 @@ export default {
     // Restart warnings respect each caregiver's waking hours; store a changed zone only.
     const timeZone=device.role==='parent'?validTimeZone(request.headers.get('x-crib-time-zone')):null;
     if(timeZone&&timeZone!==device.time_zone)await env.DB.prepare('UPDATE devices SET time_zone=? WHERE id=?').bind(timeZone,device.id).run();
+    // At-home restart reminders compare networks. Never delay a crying alert for it.
+    if(!alertUpload){const observed=observeNetwork(env,device,ip).catch(()=>{});if(ctx)ctx.waitUntil(observed);else await observed;}
     const family=device.role==='parent'?await familyFor(env,device):null;
     const sharedRoutes=['GET /v1/listener/status','GET /v1/timeline','GET /v1/live-sound','POST /v1/monitoring','POST /v1/settings','POST /v1/alert/resume','POST /v1/alert/stop','POST /v1/alert/acknowledge','POST /v1/connection-alerts','POST /v1/monitoring/resume-on-unlock'];
     const nurserySnooze=device.role==='listener'&&['POST /v1/alert/acknowledge','POST /v1/alert/resume','POST /v1/alert/stop'].includes(route);

@@ -34,6 +34,11 @@ extension NotificationProviding {
     var onToken: ((String) -> Void)?
     var onAlert: (() -> Void)?
     var onAcknowledge: ((UUID) async -> Void)?
+    /// A silent check-in push: one status request lets the server see which
+    /// network this iPhone is on, for at-home restart reminders. Static, like
+    /// the alarm service, because a background launch may not have connected
+    /// the app delegate to the model yet; AppModel sets it during app init.
+    static var onCheckIn: (@MainActor () async -> Void)?
     weak var log: DiagnosticLog?
     override init() {
         super.init()
@@ -193,6 +198,10 @@ extension NotificationProviding {
 @MainActor final class AppDelegate: NSObject, UIApplicationDelegate {
     var notifications: (any NotificationProviding)?
     func application(_ application: UIApplication, didReceiveRemoteNotification userInfo: [AnyHashable: Any]) async -> UIBackgroundFetchResult {
+        if userInfo["networkCheckIn"] as? Bool == true {
+            await NotificationService.onCheckIn?()
+            return .newData
+        }
         // Real and configured-test alarms share this one marker and path.
         guard userInfo["silentCryAlarm"] as? Bool == true else { return .noData }
         if #available(iOS 26.0, *) {

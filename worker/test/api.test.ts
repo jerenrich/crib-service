@@ -12,7 +12,8 @@ import {eventReference,recordDiagnostic,operationFor} from '../src/diagnostics';
 import {flushConnections} from '../src/connections';
 import {soundFrame} from '../src/live-sound';
 import {reserveAlarmRequest} from '../src/alarm-scheduling';
-import {flushRestartWarnings,dueRestartWarning,headsUpAt,restartClock,validTimeZone,predictedRestartMs} from '../src/restart-warnings';
+import {flushRestartWarnings,dueRestartWarning,headsUpAt,restartClock,validTimeZone,predictedRestartMs,planRestartWarning} from '../src/restart-warnings';
+import {networkPrefix,sameNetwork} from '../src/home-network';
 
 let testEnv:Env;
 const secret=btoa('0123456789abcdef0123456789abcdef');
@@ -393,6 +394,62 @@ describe('connection alerts, readiness and replacement',()=>{
    await call('monitoring/resume-on-unlock',parent,{enabled:true});
    expect((await (await call('monitoring/resume-on-unlock',parent,{enabled:false})).json() as {resumeOnUnlock:null}).resumeOnUnlock).toBeNull();
    expect((await status()).resumeOnUnlock).toBeNull();
+  });
+  it('fingerprints IPv4 addresses and IPv6 /64 networks',()=>{
+   expect(networkPrefix('203.0.113.5')).toEqual({family:'v4',prefix:'203.0.113.5'});
+   expect(networkPrefix('::ffff:203.0.113.5')).toEqual({family:'v4',prefix:'203.0.113.5'});
+   expect(networkPrefix('2001:db8:1:2:aaaa::1')).toEqual({family:'v6',prefix:'2001:0db8:0001:0002'});
+   expect(networkPrefix('2001:DB8:1:2:bbbb:cccc:dddd:eeee')).toEqual({family:'v6',prefix:'2001:0db8:0001:0002'});
+   for(const bad of ['local','999.1.1.1','1:2:3','2001:db8::1::2','12345::1',null])expect(networkPrefix(bad)).toBeNull();
+   const now=Date.now(),seen=now-60_000;
+   const listener={network_v4:'a',network_v4_at:seen,network_v6:'x',network_v6_at:seen};
+   expect(sameNetwork(listener,{network_v4:'b',network_v4_at:seen,network_v6:'x',network_v6_at:seen},now)).toBe(true);
+   expect(sameNetwork(listener,{network_v4:'a',network_v4_at:now-16*60_000,network_v6:null,network_v6_at:null},now)).toBe(false);
+   expect(sameNetwork(listener,{network_v4:'b',network_v4_at:seen,network_v6:null,network_v6_at:null},now)).toBe(false);
+  });
+  it('reminds caregivers at home up to three times, and the away ones only if nobody is home',()=>{
+   const london='Europe/London',restart=utc('2026-12-01T23:24:00Z');
+   const plan=(at:string,home:boolean,someoneHome:boolean,sent:{kind:string;created_at:number}[]=[])=>planRestartWarning({now:utc(at),restart,timeZone:london,home,someoneHome,sent});
+   const sent=(kind:string,at:string)=>({kind,created_at:utc(at)});
+   expect(plan('2026-12-01T07:00:00Z',true,true)).toBeNull(); // quiet hours
+   expect(plan('2026-12-01T07:40:00Z',true,true)).toBe('home:1'); // arrival, within 18 h
+   expect(plan('2026-12-01T08:40:00Z',true,true,[sent('home:1','2026-12-01T07:40:00Z')])).toBeNull();
+   expect(plan('2026-12-01T09:41:00Z',true,true,[sent('home:1','2026-12-01T07:40:00Z')])).toBe('home:2');
+   const three=[sent('home:1','2026-12-01T07:40:00Z'),sent('home:2','2026-12-01T09:41:00Z'),sent('home:3','2026-12-01T11:42:00Z')];
+   expect(plan('2026-12-01T18:00:00Z',true,true,three)).toBeNull();
+   expect(plan('2026-11-30T21:00:00Z',true,true)).toBeNull(); // more than 18 h ahead
+   // Away: the heads-up goes out only when nobody is home, once, and not after an at-home reminder.
+   expect(plan('2026-12-01T20:10:00Z',false,false)).toBe('heads_up');
+   expect(plan('2026-12-01T20:10:00Z',false,true)).toBeNull();
+   expect(plan('2026-12-01T20:15:00Z',false,false,[sent('heads_up','2026-12-01T20:10:00Z')])).toBeNull();
+   expect(plan('2026-12-01T20:10:00Z',false,false,[sent('home:1','2026-12-01T07:40:00Z')])).toBeNull();
+   // The final hour reaches everyone, home or not.
+   const morning=utc('2026-12-02T10:00:00Z');
+   for(const [home,someoneHome] of [[true,true],[false,true],[false,false]])
+    expect(planRestartWarning({now:utc('2026-12-02T08:50:00Z'),restart:morning,timeZone:london,home,someoneHome,sent:three})).toBe('reminder');
+  });
+  it('sends the at-home reminder to a caregiver on the Listener network and checks in with one who is not seen',async()=>{
+   const {parent,listener}=await paired();
+   const from=(ip:string,path:string,d:TestDevice,b?:unknown,method='POST')=>worker.fetch(new Request(`https://monitor.test/v1/${path}`,{method,headers:{'content-type':'application/json','CF-Connecting-IP':ip,authorization:`Bearer ${d.deviceId}.${d.secret}`},body:method==='GET'?undefined:JSON.stringify(b??{})}),testEnv);
+   await from('203.0.113.5','device/push-token',parent,{token:'ab'.repeat(32)});
+   await env.DB.prepare('UPDATE devices SET time_zone=? WHERE id=?').bind(awakeZone(),parent.deviceId).run();
+   // Ten hours before the restart: no final-hour reminder, but inside the 18-hour window.
+   await from('203.0.113.5','listener/heartbeat',listener,{...beat(listener),inactivityRestart:unlockedAgo(10*hours)});
+   mockPush();await flushRestartWarnings(testEnv);await flushRestartWarnings(testEnv);
+   expect(pushRequests).toHaveLength(1);
+   const content=JSON.parse(String(pushRequests[0].init?.body));
+   expect(content.aps.alert.body).toContain('home Wi-Fi');
+   expect(content.aps['interruption-level']).toBe('active');
+   // Seen elsewhere long ago: one silent check-in, at most every 30 minutes.
+   await env.DB.prepare('UPDATE devices SET network_v4=?,network_v4_at=?,network_v6=NULL WHERE id=?').bind('elsewhere',Date.now()-60*60_000,parent.deviceId).run();
+   mockPush();await flushRestartWarnings(testEnv);await flushRestartWarnings(testEnv);
+   expect(pushRequests).toHaveLength(2);
+   expect(JSON.parse(String(pushRequests[1].init?.body))).toEqual({aps:{'content-available':1},networkCheckIn:true});
+   const headers=new Headers(pushRequests[1].init?.headers);
+   expect(headers.get('apns-push-type')).toBe('background');expect(headers.get('apns-priority')).toBe('5');
+   // Its status request from home refreshes the network; the next reminder waits 2 hours.
+   await from('203.0.113.5','listener/status',parent,undefined,'GET');
+   await flushRestartWarnings(testEnv);expect(pushRequests).toHaveLength(2);
   });
   it('keeps the chosen delay for an outage far from the predicted restart',async()=>{
    const {parent,listener}=await paired();

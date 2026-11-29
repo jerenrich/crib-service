@@ -1,4 +1,5 @@
-import {sendRestartWarning,type PushResult} from './apns';
+import {sendRestartWarning,sendNetworkCheckIn,type PushResult,type RestartWarningKind} from './apns';
+import {sameNetwork,networkSeenAt,homeFreshnessMs,type NetworkColumns} from './home-network';
 import {recordDiagnostic,PushPreparationError} from './diagnostics';
 import {Latency} from './latency';
 import {APIError,requireRole,type Device,type Env,type Heartbeat,type InactivityRestartReport} from './types';
@@ -113,34 +114,84 @@ export function restartClock(restart:number,timeZone:string):string {
  return `${String(hour).padStart(2,'0')}:${String(minute).padStart(2,'0')}`;
 }
 
+/** At-home reminders start this long before the deadline, matching the Parent's Resume gate. */
+export const homeWindowMs=18*3600_000;
+export const homeRepeatMs=2*3600_000,maxHomeReminders=3,checkInIntervalMs=30*60_000;
+/**
+ * Which warning one caregiver iPhone should get now, if any. Never outside waking
+ * hours. A caregiver on the Listener's network gets up to 3 reminders, 2 hours
+ * apart, from 18 hours before the deadline (the first one on arrival). Away
+ * caregivers get the timed heads-up only when nobody is home. Everyone gets the
+ * final-hour reminder: someone away can still call home.
+ */
+export function planRestartWarning(input:{now:number;restart:number;timeZone:string;home:boolean;someoneHome:boolean;sent:{kind:string;created_at:number}[]}):RestartWarningKind|null {
+ const {now,restart,timeZone,home,someoneHome,sent}=input,deadline=restart-restartMarginMs;
+ if(now>=deadline||!awake(now,timeZone))return null;
+ const has=(kind:string)=>sent.some(row=>row.kind===kind);
+ if(now>=deadline-reminderLeadMs)return has('reminder')?null:'reminder';
+ const homeSent=sent.filter(row=>row.kind.startsWith('home:'));
+ if(home){
+  if(now<deadline-homeWindowMs||homeSent.length>=maxHomeReminders)return null;
+  const last=Math.max(0,...homeSent.map(row=>row.created_at));
+  return now-last>=homeRepeatMs?`home:${homeSent.length+1}` as RestartWarningKind:null;
+ }
+ if(someoneHome||homeSent.length||has('heads_up'))return null;
+ return dueRestartWarning(now,restart,timeZone)==='heads_up'?'heads_up':null;
+}
+
+type Row=NetworkColumns&{listener_id:string;received_at:string;metadata:string;recipient_id:string;time_zone:string|null;push_token:string|null;network_check_in_at:number|null;
+ l_v4:string|null;l_v4_at:number|null;l_v6:string|null;l_v6_at:number|null};
 // Cron, once a minute. Only while actively monitoring: a paused Listener gets
 // no warning because Resume refuses near a restart instead.
 export async function flushRestartWarnings(env:Env,requestId=crypto.randomUUID(),now=Date.now()) {
- const rows=await env.DB.prepare(`SELECT p.listener_id,h.received_at,h.metadata,r.id AS recipient_id,r.time_zone,r.push_token
-  FROM pairs p JOIN heartbeats h ON h.listener_id=p.listener_id
+ const rows=await env.DB.prepare(`SELECT p.listener_id,h.received_at,h.metadata,r.id AS recipient_id,r.time_zone,r.push_token,r.network_check_in_at,
+   r.network_v4,r.network_v4_at,r.network_v6,r.network_v6_at,l.network_v4 AS l_v4,l.network_v4_at AS l_v4_at,l.network_v6 AS l_v6,l.network_v6_at AS l_v6_at
+  FROM pairs p JOIN heartbeats h ON h.listener_id=p.listener_id JOIN devices l ON l.id=p.listener_id
   JOIN devices r ON r.id=p.parent_id OR r.id=(SELECT f.partner_id FROM caregiver_families f WHERE f.owner_id=p.parent_id AND f.pair_created_at=p.created_at)
-  WHERE json_extract(h.metadata,'$.monitoring')=1 AND json_extract(h.metadata,'$.inactivityRestart.lastUnlockSource') IN ('observed','foreground')`)
-  .all<{listener_id:string;received_at:string;metadata:string;recipient_id:string;time_zone:string|null;push_token:string|null}>();
- for(const row of rows.results){
+  WHERE json_extract(h.metadata,'$.monitoring')=1 AND json_extract(h.metadata,'$.inactivityRestart.lastUnlockSource') IN ('observed','foreground')`).all<Row>();
+ const listeners=new Map<string,Row[]>();
+ for(const row of rows.results)listeners.set(row.listener_id,[...(listeners.get(row.listener_id)??[]),row]);
+ for(const [listenerId,recipients] of listeners){
+  const first=recipients[0];
   // A silent Listener is the outage alarm's job, not a warning's.
-  if(now-Date.parse(row.received_at)>5*60_000)continue;
-  const timeZone=validTimeZone(row.time_zone);if(!timeZone||!row.push_token)continue;
+  if(now-Date.parse(first.received_at)>5*60_000)continue;
   let report:InactivityRestartReport|undefined;
-  try{report=(JSON.parse(row.metadata) as {inactivityRestart?:InactivityRestartReport}).inactivityRestart;}catch{continue;}
+  try{report=(JSON.parse(first.metadata) as {inactivityRestart?:InactivityRestartReport}).inactivityRestart;}catch{continue;}
   const restart=predictedRestartMs(report);if(restart===null)continue;
-  const kind=dueRestartWarning(now,restart,timeZone);if(!kind)continue;
-  const predicted=new Date(restart).toISOString();
-  const claimed=await env.DB.prepare(`INSERT INTO restart_warnings(listener_id,recipient_id,predicted_restart_at,kind,status,created_at)
-   VALUES(?,?,?,?,'sending',?) ON CONFLICT DO NOTHING RETURNING kind`).bind(row.listener_id,row.recipient_id,predicted,kind,now).first();
-  if(!claimed)continue;
-  const started=Date.now(),latency=new Latency();latency.details.dispatch_source='restart_warning';latency.details.restart_warning=kind;
-  let result:PushResult;
-  try{result=await sendRestartWarning(env,row.push_token,kind,restartClock(restart,timeZone),restart,latency);}
-  catch(error){latency.failure(error);result={status:'retry',reason:error instanceof PushPreparationError?error.code:'apns_configuration'};}
-  // A retryable failure frees the slot for the next minute; anything else is final.
-  if(result.status==='retry')await env.DB.prepare('DELETE FROM restart_warnings WHERE listener_id=? AND recipient_id=? AND predicted_restart_at=? AND kind=?').bind(row.listener_id,row.recipient_id,predicted,kind).run();
-  else await env.DB.prepare('UPDATE restart_warnings SET status=? WHERE listener_id=? AND recipient_id=? AND predicted_restart_at=? AND kind=?').bind(result.status,row.listener_id,row.recipient_id,predicted,kind).run();
-  await recordDiagnostic(env,{requestId,started,operation:'restart_warning',stage:'push',outcome:result.reason??result.status,target:'phone',httpStatus:result.httpStatus,details:latency.details});
+  const deadline=restart-restartMarginMs;if(now>=deadline||now<deadline-Math.max(homeWindowMs,headsUpHorizonMs))continue;
+  const listener:NetworkColumns={network_v4:first.l_v4,network_v4_at:first.l_v4_at,network_v6:first.l_v6,network_v6_at:first.l_v6_at};
+  const home=new Map(recipients.map(row=>[row.recipient_id,sameNetwork(listener,row,now)]));
+  const someoneHome=[...home.values()].some(Boolean),predicted=new Date(restart).toISOString();
+  for(const row of recipients){
+   const timeZone=validTimeZone(row.time_zone);if(!timeZone||!row.push_token)continue;
+   const sent=(await env.DB.prepare('SELECT kind,created_at FROM restart_warnings WHERE listener_id=? AND recipient_id=? AND predicted_restart_at=?')
+    .bind(listenerId,row.recipient_id,predicted).all<{kind:string;created_at:number}>()).results;
+   const kind=planRestartWarning({now,restart,timeZone,home:home.get(row.recipient_id)===true,someoneHome,sent});
+   if(kind){await sendWarning(env,requestId,row,listenerId,predicted,kind,restart,timeZone,now);continue;}
+   // Ask the iPhone to check in, so the server can tell whether it is home.
+   if(now>=deadline-homeWindowMs&&awake(now,timeZone)&&now-networkSeenAt(row)>homeFreshnessMs&&now-(row.network_check_in_at??0)>=checkInIntervalMs&&networkSeenAt(listener)>0){
+    const claimed=await env.DB.prepare('UPDATE devices SET network_check_in_at=? WHERE id=? AND COALESCE(network_check_in_at,0)<=?').bind(now,row.recipient_id,now-checkInIntervalMs).run();
+    if(!claimed.meta.changes)continue;
+    const started=Date.now(),latency=new Latency();latency.details.dispatch_source='network_check_in';
+    let result:PushResult;
+    try{result=await sendNetworkCheckIn(env,row.push_token,latency);}
+    catch(error){latency.failure(error);result={status:'retry',reason:error instanceof PushPreparationError?error.code:'apns_configuration'};}
+    await recordDiagnostic(env,{requestId,started,operation:'restart_warning',stage:'push',outcome:result.reason??result.status,target:'phone',httpStatus:result.httpStatus,details:latency.details});
+   }
+  }
  }
  await env.DB.prepare('DELETE FROM restart_warnings WHERE created_at<?').bind(now-7*86400_000).run();
+}
+async function sendWarning(env:Env,requestId:string,row:Row,listenerId:string,predicted:string,kind:RestartWarningKind,restart:number,timeZone:string,now:number) {
+ const claimed=await env.DB.prepare(`INSERT INTO restart_warnings(listener_id,recipient_id,predicted_restart_at,kind,status,created_at)
+  VALUES(?,?,?,?,'sending',?) ON CONFLICT DO NOTHING RETURNING kind`).bind(listenerId,row.recipient_id,predicted,kind,now).first();
+ if(!claimed||!row.push_token)return;
+ const started=Date.now(),latency=new Latency();latency.details.dispatch_source='restart_warning';latency.details.restart_warning=kind.startsWith('home:')?'home':kind as 'heads_up'|'reminder';
+ let result:PushResult;
+ try{result=await sendRestartWarning(env,row.push_token,kind,restartClock(restart,timeZone),restart,latency);}
+ catch(error){latency.failure(error);result={status:'retry',reason:error instanceof PushPreparationError?error.code:'apns_configuration'};}
+ // A retryable failure frees the slot for the next minute; anything else is final.
+ if(result.status==='retry')await env.DB.prepare('DELETE FROM restart_warnings WHERE listener_id=? AND recipient_id=? AND predicted_restart_at=? AND kind=?').bind(listenerId,row.recipient_id,predicted,kind).run();
+ else await env.DB.prepare('UPDATE restart_warnings SET status=? WHERE listener_id=? AND recipient_id=? AND predicted_restart_at=? AND kind=?').bind(result.status,listenerId,row.recipient_id,predicted,kind).run();
+ await recordDiagnostic(env,{requestId,started,operation:'restart_warning',stage:'push',outcome:result.reason??result.status,target:'phone',httpStatus:result.httpStatus,details:latency.details});
 }
