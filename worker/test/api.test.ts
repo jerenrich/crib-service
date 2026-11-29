@@ -1683,6 +1683,27 @@ describe('private operational diagnostics',()=>{
   await recordDiagnostic(testEnv,{requestId:crypto.randomUUID(),operation:'status',stage:'handler',outcome:'ok',started:Date.now()});
   expect((await env.DB.prepare('SELECT sequence FROM diagnostics').all()).results).toHaveLength(1);
  });
+ it('keeps alert, failure and slow rows after routine successes leave the journal',async()=>{
+  const write=(operation:'heartbeat'|'status'|'maintenance'|'dispatch'|'monitoring',outcome:'ok'|'sent'|'rejected',elapsedMS=5)=>
+   recordDiagnostic(testEnv,{requestId:crypto.randomUUID(),operation,stage:'handler',outcome,started:Date.now(),elapsedMS});
+  const kept=async()=>(await env.DB.prepare('SELECT operation,outcome,elapsed_ms FROM diagnostics ORDER BY sequence').all()).results;
+  const advance=async(by:number)=>{
+   const last=await env.DB.prepare("SELECT seq FROM sqlite_sequence WHERE name='diagnostics'").first<{seq:number}>();
+   await env.DB.prepare("UPDATE sqlite_sequence SET seq=? WHERE name='diagnostics'").bind(last!.seq+by).run();
+  };
+  await write('heartbeat','ok');await write('maintenance','ok');await write('status','ok');
+  await write('dispatch','sent');await write('monitoring','ok');await write('status','rejected');await write('heartbeat','ok',2500);
+  // All seven rows are at least 10,000 entries old once this insert lands.
+  await advance(10000);await write('status','ok');
+  expect(await kept()).toEqual([
+   {operation:'dispatch',outcome:'sent',elapsed_ms:5},{operation:'monitoring',outcome:'ok',elapsed_ms:5},
+   {operation:'status',outcome:'rejected',elapsed_ms:5},{operation:'heartbeat',outcome:'ok',elapsed_ms:2500},
+   {operation:'status',outcome:'ok',elapsed_ms:5}
+  ]);
+  // The hard bound still applies to every row when cron cannot expire them.
+  await advance(70000);await write('dispatch','sent');
+  expect(await kept()).toEqual([{operation:'dispatch',outcome:'sent',elapsed_ms:5}]);
+ });
 });
 
 describe('configurable reminders and acknowledgement mute',()=>{
@@ -4867,6 +4888,25 @@ describe('two caregiver families',()=>{
   expect((await status(partner)).notificationRelevance.cryEpisodeIDs).toEqual([]);
   expect((await status(listener)).monitoring).toBe(true);
   expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM monitoring_commands').first('n')).toBe(0);
+ });
+ it('journals which side made a control request, by role only',async()=>{
+  const {parent,partner,listener}=await family(),single=await paired();
+  const actor=async(d:TestDevice,path:string,body?:unknown,method='POST')=>{
+   const response=await call(path,d,body,method);expect(response.status).toBe(200);
+   const row=await env.DB.prepare('SELECT details FROM diagnostics WHERE request_id=?').bind(response.headers.get('x-request-id')).first<{details:string|null}>();
+   return {actor:JSON.parse(row?.details??'{}').actor,details:row?.details??''};
+  };
+  const pause=()=>({id:crypto.randomUUID(),enabled:false});
+  expect((await actor(parent,'monitoring',pause())).actor).toBe('owner');
+  const fromPartner=await actor(partner,'monitoring',pause());
+  expect(fromPartner.actor).toBe('partner');
+  expect((await actor(listener,'monitoring',pause())).actor).toBe('listener');
+  expect((await actor(single.parent,'monitoring',pause())).actor).toBe('parent');
+  expect((await actor(partner,'monitoring/resume-on-unlock',{enabled:true})).actor).toBe('partner');
+  // A label, never an identity, and only on people's control actions.
+  for(const id of [parent.deviceId,partner.deviceId,listener.deviceId])expect(fromPartner.details).not.toContain(id);
+  expect(fromPartner.details).not.toContain('Alex');
+  expect((await actor(partner,'timeline',undefined,'GET')).actor).toBeUndefined();
  });
  it('lets the paired nursery snooze and resume the household without stopping monitoring',async()=>{
   const {parent,partner,listener}=await family(),event=alert(listener);

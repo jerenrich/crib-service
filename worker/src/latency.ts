@@ -29,6 +29,8 @@ export interface TimingDetails {
   member?:'owner'|'partner';duty?:'primary'|'secondary';primary?:'owner'|'partner';
   revision?:number;repaired_events?:number;escalation_seconds?:number;secondary_enabled?:boolean;
  };
+ /** Who made a control request, by role only. Never a device identity or name. */
+ actor?:'listener'|'parent'|'owner'|'partner';
  live_sound?:{
   phase:'connected'|'command_relayed'|'confirmation_relayed'|'rejected'|'failed'|'closed';
   role?:'parent'|'listener';reason?:'invalid_message'|'rate_limit'|'wrong_role'|'pairing_store'|'internal_error'|'transport'|'pairing_ended'|'peer_closed'|'playbackFailed'|'expired'|'unavailable';
@@ -287,6 +289,7 @@ export function safeTimingDetails(value:TimingDetails|undefined):string|null {
   if(typeof live.connection_id==='string'&&/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(live.connection_id))detail.connection_id=live.connection_id.toLowerCase();
   safe.live_sound=detail;
  }
+ if(['listener','parent','owner','partner'].includes(value.actor!))safe.actor=value.actor;
  if(typeof value.alarm_wake_requested==='boolean')safe.alarm_wake_requested=value.alarm_wake_requested;
  const seconds=(n:unknown)=>typeof n==='number'&&Number.isFinite(n)&&Math.abs(n)<=1e9?Math.round(n*1000)/1000:undefined;
  const corrected=seconds(value.alert_duration_corrected_s);if(corrected!==undefined&&Math.abs(corrected)<=604800)safe.alert_duration_corrected_s=corrected;

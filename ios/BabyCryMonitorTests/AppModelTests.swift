@@ -2009,6 +2009,7 @@ final class AppModelTests: XCTestCase {
         let queued = try XCTUnwrap(log.range(of: "monitoring_failure_alert_queued"))
         let released = try XCTUnwrap(log.range(of: "monitoring_stopped", range: queued.upperBound..<log.endIndex))
         XCTAssertLessThan(queued.lowerBound, released.lowerBound, "The upload starts before iOS can suspend the Listener")
+        XCTAssertTrue(log.contains("monitoring_stopped source=automatic reason=audio_stalled"))
     }
     @MainActor func testWorkerRejectedCredentialIsRegisteredAgainWithoutHoldingAlerts() async throws {
         let fixture = try Fixture(pending: true)
@@ -2646,6 +2647,13 @@ final class AppModelTests: XCTestCase {
         let resumed = await fixture.backend.monitoringRequests
         XCTAssertEqual(resumed.dropFirst(before).map(\.0), [false, true])
         XCTAssertNil(fixture.model.restartGatePrompt)
+        let commands = fixture.model.log.lines.filter { $0.contains("monitoring_command") }.map { $0.split(separator: " ").dropFirst().prefix(4).joined(separator: " ") }
+        XCTAssertEqual(commands.filter { $0.contains("phase=gated") || $0.contains("phase=requested") },
+                       ["monitoring_command phase=gated role=parent enabled=true", "monitoring_command phase=requested role=parent enabled=false",
+                        "monitoring_command phase=requested role=parent enabled=true"])
+        for sent in resumed.dropFirst(before) {
+            XCTAssertTrue(fixture.model.log.lines.contains { $0.contains("phase=requested") && $0.contains("command_id=\(sent.1.uuidString.lowercased())") })
+        }
     }
     @MainActor func testRemoteResumeWithRestartMoreThan18HoursAwayIsNotGated() async throws {
         let fixture = try Fixture(); fixture.model.selectRole(.parent)
@@ -2673,6 +2681,8 @@ final class AppModelTests: XCTestCase {
         XCTAssertNil(fixture.model.resumeOnUnlock)
         let requests = await fixture.backend.resumeOnUnlockRequests
         XCTAssertEqual(requests, [true, false])
+        XCTAssertEqual(fixture.model.log.lines.filter { $0.contains("resume_on_unlock") }.map { String($0.split(separator: " ")[2]) },
+                       ["phase=resume_on_unlock_armed", "phase=resume_on_unlock_cancelled"])
     }
     @MainActor func testParentRequestRequiresMicrophoneConfirmationAndTimesOutProminently() async throws {
         let fixture = try Fixture(); fixture.model.selectRole(.parent)
@@ -2817,6 +2827,8 @@ final class AppModelTests: XCTestCase {
         XCTAssertTrue(stopped)
         let reported = await eventually { await fixture.backend.beats.last?.monitoring == false }
         XCTAssertTrue(reported)
+        XCTAssertTrue(fixture.model.log.lines.contains { $0.hasSuffix("monitoring_started source=local") })
+        XCTAssertTrue(fixture.model.log.lines.contains { $0.hasSuffix("monitoring_paused source=remote command_id=\(command.id.uuidString.lowercased())") })
     }
     @MainActor private func remoteCommand(_ enabled: Bool, fixture: Fixture) async throws {
         fixture.time.now = fixture.time.now.addingTimeInterval(3)
@@ -2955,6 +2967,12 @@ final class AppModelTests: XCTestCase {
         let started = await eventually { (await fixture.backend.monitoringResults).contains { $0.0 == command.id && $0.1 } }
         XCTAssertTrue(started); XCTAssertTrue(fixture.model.monitoring); XCTAssertEqual(fixture.audio.starts, 1)
         fixture.model.stop()
+        // The command UUID ties this Listener's lines to the Parent's request.
+        let id = "command_id=\(command.id.uuidString.lowercased())", lines = fixture.model.log.lines
+        XCTAssertTrue(lines.contains { $0.contains("monitoring_command phase=received role=listener enabled=true \(id)") })
+        XCTAssertTrue(lines.contains { $0.contains("monitoring_started source=remote \(id)") })
+        XCTAssertTrue(lines.contains { $0.contains("monitoring_command phase=applied role=listener enabled=true \(id)") })
+        XCTAssertTrue(lines.contains { $0.hasSuffix("monitoring_stopped source=local reason=user") })
     }
     @MainActor func testRemoteStartFailureIsReportedAndNotReplayed() async throws {
         let fixture = try Fixture(); fixture.audio.startFailure = URLError(.cannotOpenFile)
@@ -2966,6 +2984,9 @@ final class AppModelTests: XCTestCase {
         fixture.time.now = fixture.time.now.addingTimeInterval(4); await fixture.model.tick()
         let retried = await eventually { await fixture.backend.monitoringResults.count == 2 }
         XCTAssertTrue(retried); XCTAssertEqual(fixture.audio.starts, 1)
+        XCTAssertEqual(fixture.model.log.lines.filter { $0.contains("monitoring_command phase=not_applied role=listener enabled=true") }.count, 1,
+                       "A repeated report of the same command adds no line")
+        XCTAssertFalse(fixture.model.log.lines.contains { $0.contains("monitoring_started") })
     }
     @MainActor func testLocalStopInvalidatesSuspendedRemoteStartRead() async throws {
         let fixture = try Fixture(); let gate = RequestGate()
