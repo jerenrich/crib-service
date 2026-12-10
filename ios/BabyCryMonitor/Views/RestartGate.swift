@@ -1,0 +1,85 @@
+import SwiftUI
+
+/// The Parent's Start near the Listener's iOS inactivity restart
+/// (`AppModel.restartGateAt`): a notice says why, and Start becomes a
+/// deliberate 2-second hold that names when monitoring will stop. Unlocking the
+/// nursery iPhone first lifts the gate, and the ordinary Start comes back.
+enum RestartGate {
+    static let red = Color(red: 1, green: 0.48, blue: 0.48)
+
+    /// Rounded down to 5 minutes, so it never reads later than it is.
+    static func clock(_ date: Date) -> String {
+        let rounded = Date(timeIntervalSince1970: (date.timeIntervalSince1970 / 300).rounded(.down) * 300)
+        return rounded.formatted(date: .omitted, time: .shortened)
+    }
+    /// The predicted time can pass with the iPhone still running: a wrong
+    /// prediction is an early one, so the restart is still ahead.
+    static func holdTitle(restartAt: Date, now: Date) -> String {
+        restartAt <= now ? "Hold to start anyway" : "Hold to start now, until \(clock(restartAt))"
+    }
+}
+
+struct RestartGateNotice: View {
+    let restartAt: Date
+    let now: Date
+
+    var body: some View {
+        let overdue = restartAt <= now
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "lock.fill").font(.title3).foregroundStyle(RestartGate.red)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(overdue ? "The nursery iPhone needs unlocking. iOS may restart it at any time."
+                     : "The nursery iPhone needs unlocking. iOS restarts it around \(RestartGate.clock(restartAt)).")
+                    .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                Text("Unlock it first, then start monitoring here.")
+                    .font(.subheadline).foregroundStyle(Color(red: 1, green: 0.8, blue: 0.8))
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16).padding(.vertical, 12)
+        .background(RestartGate.red.opacity(0.14), in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(RestartGate.red.opacity(0.35)))
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("restartGateNotice")
+    }
+}
+
+/// A destructive action that runs only after a 2-second press. VoiceOver users
+/// get it as an ordinary action, which already needs a deliberate double tap.
+struct HoldToConfirmButton: View {
+    let title: String
+    var duration = 2.0
+    var accessibilityID = "holdToConfirm"
+    let action: () -> Void
+    @State private var progress: CGFloat = 0
+    @State private var holding = false
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        Text(holding ? "Keep holding…" : title)
+            .font(.headline).foregroundStyle(RestartGate.red)
+            .multilineTextAlignment(.center)
+            .lineLimit(typeSize.isAccessibilitySize ? nil : 1).minimumScaleFactor(0.8)
+            .padding(.horizontal, 12)
+            .frame(maxWidth: .infinity, minHeight: 54)
+            .background(alignment: .leading) {
+                GeometryReader { geometry in Rectangle().fill(RestartGate.red.opacity(0.22)).frame(width: geometry.size.width * progress) }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 18))
+            .overlay(RoundedRectangle(cornerRadius: 18).stroke(RestartGate.red.opacity(0.6)))
+            .contentShape(RoundedRectangle(cornerRadius: 18))
+            .onLongPressGesture(minimumDuration: duration, maximumDistance: 30) {
+                holding = false; progress = 0; if isEnabled { action() }
+            } onPressingChanged: { pressing in
+                holding = pressing
+                withAnimation(pressing ? .linear(duration: duration) : .easeOut(duration: 0.2)) { progress = pressing ? 1 : 0 }
+            }
+            .opacity(isEnabled ? 1 : 0.4)
+            .accessibilityElement().accessibilityLabel(title).accessibilityHint("Press and hold for 2 seconds.")
+            .accessibilityAddTraits(.isButton).accessibilityAction { if isEnabled { action() } }
+            .accessibilityIdentifier(accessibilityID)
+    }
+}

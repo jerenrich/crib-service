@@ -356,6 +356,26 @@ final class OnboardingUITests: XCTestCase {
         XCTAssertFalse(app.descendants(matching: .any)["nurseryMonitoringInstruction"].exists)
     }
 
+    @MainActor func testStandbyNearListenerRestartAsksForUnlockAndOffersOnlyTheHold() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--uitesting-reset", "--uitesting-offline", "--uitesting-live-sound", "--uitesting-standby", "--uitesting-restart-soon"]
+        app.launch()
+        let notice = app.descendants(matching: .any)["restartGateNotice"].firstMatch
+        XCTAssertTrue(notice.waitForExistence(timeout: 5))
+        XCTAssertTrue(notice.label.contains("The nursery iPhone needs unlocking. iOS restarts it around "))
+        XCTAssertTrue(notice.label.contains("Unlock it first, then start monitoring here."))
+        let controls = app.buttons.matching(identifier: "nightstandMonitoringControl")
+        XCTAssertEqual(controls.count, 1, "The hold replaces Start; there is no second Start")
+        let hold = controls.firstMatch
+        XCTAssertTrue(hold.label.hasPrefix("Hold to start now, until "))
+        XCTAssertTrue(hold.isHittable)
+        XCTAssertTrue(app.windows.firstMatch.frame.contains(hold.frame))
+        XCTAssertGreaterThan(hold.frame.minY, notice.frame.maxY)
+        XCTAssertEqual(app.sheets.count, 0)
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = "Standby near Listener restart"; shot.lifetime = .keepAlways; add(shot)
+    }
+
     @MainActor func testLiveReadingsOfferPauseBeforeListenerStatusRefreshes() {
         let app = XCUIApplication()
         for status in ["--uitesting-standby", "--uitesting-microphone-off", "--uitesting-listener-stale"] {
@@ -394,7 +414,7 @@ final class OnboardingUITests: XCTestCase {
                 XCTAssertFalse(app.buttons["nurseryMonitoringInstruction"].exists)
             }
             if state == "--uitesting-listener-stale" {
-                XCTAssertTrue(app.buttons["Pause Monitoring"].isEnabled, "Cancelling alerts must remain available")
+                XCTAssertTrue(app.buttons["nightstandPauseUnconfirmed"].isEnabled, "Cancelling alerts must remain available")
             }
             app.terminate()
         }

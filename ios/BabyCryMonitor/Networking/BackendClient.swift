@@ -1,12 +1,9 @@
 import Foundation
 
-/// A caregiver's pending "Resume when it's unlocked" request.
-struct ResumeOnUnlockState: Codable, Sendable, Equatable { let requestedAt: Date; let expiresAt: Date }
 struct ParentStatus: Codable, Sendable {
     var paired: Bool
     /// When the Listener's iOS inactivity restart is due (15-minute margin applied).
     var listenerRestartAt: Date? = nil
-    var resumeOnUnlock: ResumeOnUnlockState? = nil
     var pairingID: String?
     var caregiverDuty: CaregiverDuty? = nil
     var snoozedBy: UUID? = nil
@@ -173,7 +170,6 @@ protocol BackendServing: AlertSending {
     func timeline() async throws -> TimelineResponse
     func heartbeat(_ value: Heartbeat) async throws -> MonitoringConfiguration
     func setMonitoring(_ enabled: Bool, id: UUID) async throws -> MonitoringCommand
-    func resumeOnUnlock(_ enabled: Bool) async throws -> ResumeOnUnlockState?
     func completeMonitoring(_ id: UUID, succeeded: Bool) async throws
     func settings(_ configuration: MonitoringConfiguration) async throws
     /// `actedAt` is when the person tapped Snooze, for a queued/late delivery.
@@ -211,7 +207,6 @@ extension BackendServing {
     func sendWatchTest() async throws { throw BackendError.message("Watch test mode requires an updated connection service.") }
     func resumeAlerts(until: Date) async throws { throw BackendError.message("Resume alerts requires an updated connection service.") }
     func setMonitoring(_ enabled: Bool, id: UUID) async throws -> MonitoringCommand { throw BackendError.message("Monitoring controls require an updated connection service.") }
-    func resumeOnUnlock(_ enabled: Bool) async throws -> ResumeOnUnlockState? { throw BackendError.message("Resume on unlock requires an updated connection service.") }
     func completeMonitoring(_ id: UUID, succeeded: Bool) async throws { throw BackendError.message("Monitoring confirmation unavailable.") }
     func timeline() async throws -> TimelineResponse { throw BackendError.message("Timeline requires an updated connection service.") }
     func connectionAlerts(_ enabled: Bool) async throws { throw BackendError.message("Connection alerts unavailable.") }
@@ -248,12 +243,6 @@ struct BackendClient: BackendServing {
     func setMonitoring(_ enabled: Bool, id: UUID) async throws -> MonitoringCommand {
         struct Request: Encodable { let id: UUID; let enabled: Bool }
         return try await request("/v1/monitoring", body: Request(id: id, enabled: enabled))
-    }
-    func resumeOnUnlock(_ enabled: Bool) async throws -> ResumeOnUnlockState? {
-        struct Request: Encodable { let enabled: Bool }
-        struct Response: Decodable { let resumeOnUnlock: ResumeOnUnlockState? }
-        let response: Response = try await request("/v1/monitoring/resume-on-unlock", body: Request(enabled: enabled))
-        return response.resumeOnUnlock
     }
     func completeMonitoring(_ id: UUID, succeeded: Bool) async throws {
         struct Request: Encodable { let id: UUID; let succeeded: Bool }
