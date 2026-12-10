@@ -141,8 +141,7 @@ import Observation
     /// server's `monitoring_commands` row and the Listener.
     func monitoringCommand(phase: String, role: String, enabled: Bool? = nil, commandID: UUID? = nil, error: (any Error)? = nil) {
         guard ["parent", "listener"].contains(role),
-              ["requested", "accepted", "confirmed", "timed_out", "failed", "gated", "unpaired", "resume_on_unlock_armed",
-               "resume_on_unlock_cancelled", "resume_on_unlock_failed", "received", "applied", "not_applied"].contains(phase) else { return }
+              ["requested", "accepted", "confirmed", "timed_out", "failed", "gated", "unpaired", "received", "applied", "not_applied"].contains(phase) else { return }
         var entry = "monitoring_command phase=\(phase) role=\(role)"
         if let enabled { entry += " enabled=\(enabled)" }
         if let commandID { entry += " command_id=\(commandID.uuidString.lowercased())" }

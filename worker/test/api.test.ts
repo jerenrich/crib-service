@@ -370,36 +370,22 @@ describe('connection alerts, readiness and replacement',()=>{
    expect(content.aps.alert.title).toBe('Nursery iPhone restarted');
    expect(content.aps['interruption-level']).toBe('time-sensitive');
   });
-  it('reports the restart deadline and resumes from Standby once the Listener is unlocked',async()=>{
+  it('reports the restart deadline, moved by a fresh unlock, and never resumes by itself',async()=>{
    const {parent,listener}=await paired();
    const standby={...beat(listener,false),microphoneActive:true};
-   const status=async()=>await (await call('listener/status',parent,undefined,'GET')).json() as {listenerRestartAt:string|null;resumeOnUnlock:{requestedAt:string;expiresAt:string}|null;monitoringCommand:{enabled:boolean;status:string}|null};
+   const status=async()=>await (await call('listener/status',parent,undefined,'GET')).json() as {listenerRestartAt:string|null;resumeOnUnlock?:unknown;monitoringCommand:{enabled:boolean;status:string}|null};
    const old=unlockedAgo(5*hours);
    await call('listener/heartbeat',listener,{...standby,inactivityRestart:old});
    const before=await status();
    expect(before.listenerRestartAt).toBe(new Date(Date.parse(old.lastUnlockAt)+72*hours-15*60_000).toISOString());
-   expect(before.resumeOnUnlock).toBeNull();
-   expect((await call('monitoring/resume-on-unlock',listener,{enabled:true})).status).toBe(403);
-   expect((await call('monitoring/resume-on-unlock',parent,{enabled:'yes'})).status).toBe(400);
-   const armed=await (await call('monitoring/resume-on-unlock',parent,{enabled:true})).json() as {resumeOnUnlock:{requestedAt:string}};
-   expect((await status()).resumeOnUnlock?.requestedAt).toBe(armed.resumeOnUnlock.requestedAt);
-   // The same old unlock, or a boot placeholder, resumes nothing.
-   await call('listener/heartbeat',listener,{...standby,inactivityRestart:old});
-   await call('listener/heartbeat',listener,{...standby,inactivityRestart:{...old,lastUnlockAt:new Date(Date.now()+1000).toISOString(),lastUnlockSource:'boot'}});
-   expect((await status()).monitoringCommand).toBeNull();
-   // A fresh unlock in Standby queues an ordinary Resume and ends the request.
-   await new Promise(r=>setTimeout(r,5));
-   await call('listener/heartbeat',listener,{...standby,inactivityRestart:{lastUnlockAt:new Date().toISOString(),lastUnlockSource:'observed'}});
+   expect(before).not.toHaveProperty('resumeOnUnlock');
+   // The Parent starts monitoring itself once the gate lifts; the server keeps no request.
+   expect((await call('monitoring/resume-on-unlock',parent,{enabled:true})).status).toBe(404);
+   const unlockedAt=new Date().toISOString();
+   await call('listener/heartbeat',listener,{...standby,inactivityRestart:{lastUnlockAt:unlockedAt,lastUnlockSource:'observed'}});
    const after=await status();
-   expect(after.monitoringCommand).toMatchObject({enabled:true,status:'pending'});
-   expect(after.resumeOnUnlock).toBeNull();
-   // Monitoring started some other way also ends a request.
-   await call('monitoring/resume-on-unlock',parent,{enabled:true});
-   await call('listener/heartbeat',listener,{...beat(listener),inactivityRestart:old});
-   expect((await status()).resumeOnUnlock).toBeNull();
-   await call('monitoring/resume-on-unlock',parent,{enabled:true});
-   expect((await (await call('monitoring/resume-on-unlock',parent,{enabled:false})).json() as {resumeOnUnlock:null}).resumeOnUnlock).toBeNull();
-   expect((await status()).resumeOnUnlock).toBeNull();
+   expect(after.listenerRestartAt).toBe(new Date(Date.parse(unlockedAt)+72*hours-15*60_000).toISOString());
+   expect(after.monitoringCommand).toBeNull();
   });
   it('fingerprints IPv4 addresses and IPv6 /64 networks',()=>{
    expect(networkPrefix('203.0.113.5')).toEqual({family:'v4',prefix:'203.0.113.5'});
@@ -501,26 +487,6 @@ describe('connection alerts, readiness and replacement',()=>{
    await claim(Date.now()-3*60_000);mockPush();await flushRestartWarnings(testEnv);await flushRestartWarnings(testEnv);
    expect(pushRequests).toHaveLength(1);
    expect((await env.DB.prepare('SELECT status FROM restart_warnings WHERE listener_id=?').bind(listener.deviceId).first<{status:string}>())?.status).toBe('sent');
-  });
-  it('recognises the awaited unlock on the Listener clock, however far it is from the server clock',async()=>{
-   const {parent,listener}=await paired();
-   // The Listener's clock runs 10 minutes behind the server's.
-   const behind=(ms:number)=>new Date(Date.now()-10*60_000+ms).toISOString();
-   const standby=(ms:number,lastUnlockAt:string)=>({...beat(listener,false),microphoneActive:true,timestamp:behind(ms),inactivityRestart:{lastUnlockAt,lastUnlockSource:'observed'}});
-   const status=async()=>await (await call('listener/status',parent,undefined,'GET')).json() as {resumeOnUnlock:unknown;monitoringCommand:{enabled:boolean;status:string}|null};
-   // The restart test is running: the reported unlock is a simulated one, 71 h 40 min ago.
-   await call('listener/heartbeat',listener,standby(0,behind(-71*hours-40*60_000)));
-   await call('monitoring/resume-on-unlock',parent,{enabled:true});
-   // The test ends and the real unlock from yesterday is reported again: newer
-   // than the simulated one, but not an unlock since the request.
-   await call('listener/heartbeat',listener,standby(1000,behind(-20*hours)));
-   expect((await status()).monitoringCommand).toBeNull();
-   expect((await status()).resumeOnUnlock).not.toBeNull();
-   // Unlocked two seconds after the request: still "before" it by the server's clock.
-   await call('listener/heartbeat',listener,standby(3000,behind(2000)));
-   const after=await status();
-   expect(after.monitoringCommand).toMatchObject({enabled:true,status:'pending'});
-   expect(after.resumeOnUnlock).toBeNull();
   });
   it('keeps the chosen delay for an outage far from the predicted restart',async()=>{
    const {parent,listener}=await paired();
@@ -3485,7 +3451,7 @@ describe('status database pressure and journal isolation',()=>{
   expect(value).toMatchObject({paired:true,monitoring:true});
   const row=await env.DB.prepare('SELECT details FROM diagnostics WHERE request_id=?').bind(response.headers.get('x-request-id')).first<{details:string}>();
   const timing=JSON.parse(row!.details);expect(timing.db_calls).toBe(5);
-  expect(timing.db_stages.status_pair_ms).toMatchObject({calls:1,statements:1});expect(timing.db_stages.status_snapshot_ms).toMatchObject({calls:1,statements:6});
+  expect(timing.db_stages.status_pair_ms).toMatchObject({calls:1,statements:1});expect(timing.db_stages.status_snapshot_ms).toMatchObject({calls:1,statements:5});
   for(const key of ['ip_rate_limit_ms','device_rate_limit_ms','authentication_lookup_ms'])expect(timing.db_stages[key]).toMatchObject({calls:1,completed:1,statements:1});
  });
  it('does not return a stale nursery snapshot after pairing changes during lookup',async()=>{
@@ -3585,7 +3551,7 @@ describe('heartbeat binding wait recovery',()=>{
   expect(d.db_stages.heartbeat_admission_ms).toMatchObject({calls:1,statements:3});
   expect(d.db_stages.heartbeat_snapshot_ms).toMatchObject({calls:1,statements:1});
   // Includes the guarded Start a monitoring heartbeat records after an applied Stop.
-  expect(d.db_stages.heartbeat_storage_ms).toMatchObject({calls:1,statements:9});
+  expect(d.db_stages.heartbeat_storage_ms).toMatchObject({calls:1,statements:7});
  });
  it('recovers a stalled credential reply with one fresh SELECT and charges quotas once',async()=>{
   const {listener}=await paired();let reads=0,release!:()=>void,entered!:()=>void;
@@ -4973,7 +4939,6 @@ describe('two caregiver families',()=>{
   expect(fromPartner.actor).toBe('partner');
   expect((await actor(listener,'monitoring',pause())).actor).toBe('listener');
   expect((await actor(single.parent,'monitoring',pause())).actor).toBe('parent');
-  expect((await actor(partner,'monitoring/resume-on-unlock',{enabled:true})).actor).toBe('partner');
   // A label, never an identity, and only on people's control actions.
   for(const id of [parent.deviceId,partner.deviceId,listener.deviceId])expect(fromPartner.details).not.toContain(id);
   expect(fromPartner.details).not.toContain('Alex');

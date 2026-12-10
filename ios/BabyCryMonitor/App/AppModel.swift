@@ -455,7 +455,8 @@ import UIKit
             localMonitoringReportQueuedAt = currentTime()
         }
         if role == .parent { monitoringControlError = defaults.string(forKey: monitoringControlPendingKey + "|error") }
-        if role == .parent { restoreResumeOnUnlock() }
+        // Left by the removed "Resume when it's unlocked" request.
+        for key in ["armedResumeOnUnlock|\(backendURL)", "armedResumeOnUnlock|\(backendURL)|lapsed"] { defaults.removeObject(forKey: key) }
         if role == .parent, let data = defaults.data(forKey: monitoringControlPendingKey),
            let command = try? JSONDecoder().decode(MonitoringCommand.self, from: data) {
             pendingMonitoringCommand = command
@@ -528,6 +529,7 @@ import UIKit
                     isTest: ProcessInfo.processInfo.arguments.contains("--uitesting-test-alert"))]
             }
             if ProcessInfo.processInfo.arguments.contains("--uitesting-snoozed") { status.alertsMutedUntil = now.addingTimeInterval(60) }
+            if ProcessInfo.processInfo.arguments.contains("--uitesting-restart-soon") { status.listenerRestartAt = now.addingTimeInterval(15 * 3600) }
             if role == .parent { parentStatus = status }
             else { listenerPairStatus = status; listenerPairStatusReceivedAt = now }
             if paused && role == .parent {
@@ -1002,115 +1004,30 @@ import UIKit
         localMonitoringReport = nil; localMonitoringReportQueuedAt = nil; pendingMonitoringCommand = nil
         observedServerCommand = nil; monitoringHeartbeatAcceptedAt = nil
         monitoringControlDeadline = nil; monitoringControlError = nil; monitoringControlMessage = nil
-        setArmedResumeOnUnlock(nil, pairingID: nil); clearResumeOnUnlockLapse()
     }
-    /// The Parent's Resume gate: a remote Start or Resume while the Listener's
-    /// iOS inactivity restart is under 18 hours away asks first (RestartGateSheet).
-    struct RestartGatePrompt: Identifiable, Equatable { let id = UUID(); let restartAt: Date }
-    var restartGatePrompt: RestartGatePrompt?
+    /// The Parent's Start gate: while the Listener's iOS inactivity restart is
+    /// under 18 hours away, the Parent shows why and starts only from a
+    /// deliberate hold (`requestMonitoring(true, ignoringRestartGate: true)`).
+    /// Unlocking the nursery iPhone moves the restart days away and lifts it.
+    /// A deadline already past still gates: a wrong prediction is an early one,
+    /// so the restart is still ahead.
     static let restartGateWindow: TimeInterval = 18 * 3600
-    static let resumeOnUnlockMessage = "Monitoring resumes when the nursery iPhone is unlocked"
-    static let resumeOnUnlockLapsedMessage = "Monitoring is still off. The nursery iPhone wasn’t unlocked within the hour, so monitoring did not resume."
-    /// A "Resume when it's unlocked" request ran out with monitoring still off.
-    /// Kept apart from `monitoringControlError`, which the next status refresh
-    /// clears once the earlier Pause is confirmed. Stays until the caregiver
-    /// dismisses it or acts, or monitoring is on again.
-    private(set) var resumeOnUnlockLapsed = false
-    /// The armed request last seen and the pairing it belongs to, to notice
-    /// when it ends. Stored with `resumeOnUnlockLapsed`, so a lapse is still
-    /// noticed, and still shown, when iOS ended the app during the hour.
-    private struct ArmedResumeOnUnlock: Codable, Equatable { let request: ResumeOnUnlockState; let pairingID: String? }
-    @ObservationIgnored private var armedResumeOnUnlock: ArmedResumeOnUnlock?
-    /// Independent of the role, so a reset after a role change clears the same entry.
-    private var armedResumeOnUnlockKey: String { "armedResumeOnUnlock|\(backendURL)" }
-    private func setArmedResumeOnUnlock(_ request: ResumeOnUnlockState?, pairingID: String?) {
-        let value = request.map { ArmedResumeOnUnlock(request: $0, pairingID: pairingID) }
-        guard value != armedResumeOnUnlock else { return }
-        armedResumeOnUnlock = value
-        defaults.set(value.flatMap { try? JSONEncoder().encode($0) }, forKey: armedResumeOnUnlockKey)
-    }
-    private func setResumeOnUnlockLapsed(_ lapsed: Bool) {
-        guard lapsed != resumeOnUnlockLapsed else { return }
-        resumeOnUnlockLapsed = lapsed; defaults.set(lapsed, forKey: armedResumeOnUnlockKey + "|lapsed")
-    }
-    /// A lapse stored by an earlier launch. It is shown only once a status
-    /// confirms monitoring is still off: it may have been started since.
-    @ObservationIgnored private var restoredResumeOnUnlockLapse = false
-    private func restoreResumeOnUnlock() {
-        armedResumeOnUnlock = defaults.data(forKey: armedResumeOnUnlockKey).flatMap { try? JSONDecoder().decode(ArmedResumeOnUnlock.self, from: $0) }
-        restoredResumeOnUnlockLapse = defaults.bool(forKey: armedResumeOnUnlockKey + "|lapsed")
-    }
-    /// The caregiver has seen the alert; the line in the details sheet stays.
-    func dismissResumeOnUnlockLapse() { setResumeOnUnlockLapsed(false) }
-    private func clearResumeOnUnlockLapse() {
-        if restoredResumeOnUnlockLapse { restoredResumeOnUnlockLapse = false; defaults.set(false, forKey: armedResumeOnUnlockKey + "|lapsed") }
-        setResumeOnUnlockLapsed(false)
-        if monitoringControlMessage == Self.resumeOnUnlockLapsedMessage { monitoringControlMessage = nil }
-    }
-    /// The server keeps a request for an hour. Once it is gone, stop promising a
-    /// resume, and say so when the hour ran out with monitoring still off.
-    private func reconcileResumeOnUnlock(_ status: ParentStatus) {
-        if restoredResumeOnUnlockLapse {
-            restoredResumeOnUnlockLapse = false
-            if status.paired, status.monitoring != true, pendingMonitoringCommand == nil {
-                resumeOnUnlockLapsed = true
-                if monitoringControlMessage == nil { monitoringControlMessage = Self.resumeOnUnlockLapsedMessage }
-            } else { defaults.set(false, forKey: armedResumeOnUnlockKey + "|lapsed") }
-        }
-        if status.monitoring == true { clearResumeOnUnlockLapse() }
-        let armed = status.paired ? status.resumeOnUnlock : nil
-        guard armed == nil, let ended = armedResumeOnUnlock else {
-            setArmedResumeOnUnlock(armed, pairingID: status.pairingID)
-            // A request armed again (here or by the other caregiver) supersedes an earlier lapse.
-            if armed != nil { clearResumeOnUnlockLapse() }
-            // The line follows the request. A poll already in flight when it was armed
-            // can report it missing once, and the other caregiver may have armed it.
-            if armed != nil, monitoringControlMessage == nil, monitoringControlError == nil, pendingMonitoringCommand == nil {
-                monitoringControlMessage = Self.resumeOnUnlockMessage
-            }
-            return
-        }
-        setArmedResumeOnUnlock(nil, pairingID: nil)
-        if monitoringControlMessage == Self.resumeOnUnlockMessage { monitoringControlMessage = nil }
-        // Any monitoring command since the request means it was used or overtaken, not lapsed.
-        let overtaken = status.monitoringCommand.map { $0.createdAt >= ended.request.requestedAt } ?? false
-        if status.paired, status.pairingID == ended.pairingID, ended.request.expiresAt <= status.serverTime ?? currentTime(),
-           status.monitoring != true, !overtaken, pendingMonitoringCommand == nil {
-            setResumeOnUnlockLapsed(true); monitoringControlMessage = Self.resumeOnUnlockLapsedMessage
-        }
-    }
-    var resumeOnUnlock: ResumeOnUnlockState? {
-        guard role == .parent, let value = parentStatus?.resumeOnUnlock, value.expiresAt > currentTime() else { return nil }
-        return value
-    }
     var listenerRestartAt: Date? { role == .parent ? parentStatus?.listenerRestartAt : nil }
-    func armResumeOnUnlock() async { await setResumeOnUnlock(true) }
-    func cancelResumeOnUnlock() async { await setResumeOnUnlock(false) }
-    private func setResumeOnUnlock(_ enabled: Bool) async {
-        restartGatePrompt = nil
-        guard role == .parent, paired, !managingDevice else { return }
-        clearResumeOnUnlockLapse()
-        do {
-            let state = try await registeredClient().resumeOnUnlock(enabled)
-            parentStatus?.resumeOnUnlock = state; setArmedResumeOnUnlock(state, pairingID: parentStatus?.pairingID); monitoringControlError = nil
-            log.monitoringCommand(phase: enabled ? "resume_on_unlock_armed" : "resume_on_unlock_cancelled", role: "parent")
-            monitoringControlMessage = state == nil ? nil : Self.resumeOnUnlockMessage
-            nextParentRefreshAt = .distantPast
-        } catch {
-            monitoringControlError = enabled ? "Couldn't arrange resuming on unlock. Check your connection and try again." : "Couldn't stop waiting for the unlock. Try again."
-            log.monitoringCommand(phase: "resume_on_unlock_failed", role: "parent", enabled: enabled, error: error)
-        }
+    var restartGateAt: Date? { restartGate(at: currentTime()) }
+    /// Views pass the observed `now`, so the gate appears as time passes, not
+    /// only when a status arrives.
+    func restartGate(at date: Date) -> Date? {
+        guard let restart = listenerRestartAt, restart.timeIntervalSince(date) < Self.restartGateWindow else { return nil }
+        return restart
     }
     func requestMonitoring(_ enabled: Bool, ignoringRestartGate: Bool = false) async {
         guard role == .parent, paired, !requestingMonitoring, !managingDevice else { return }
-        if enabled, !ignoringRestartGate, let restart = listenerRestartAt,
-           restart.timeIntervalSince(currentTime()) < Self.restartGateWindow {
-            // A deadline already past still asks: a wrong prediction is an early
-            // one, so the restart is still ahead. The sheet words that case.
-            restartGatePrompt = RestartGatePrompt(restartAt: restart)
+        if enabled, !ignoringRestartGate, restartGateAt != nil {
+            // The screen offers only the hold near the restart; refuse anything else.
+            // A screen a second behind redraws now with the notice and the hold.
+            now = currentTime()
             log.monitoringCommand(phase: "gated", role: "parent", enabled: true); return
         }
-        clearResumeOnUnlockLapse()
         requestingMonitoring = true; defer { requestingMonitoring = false }
         if !enabled { remoteSound.disconnected(); parentMonitoringEvidence.pause(at: currentTime()) }
         let revision = environmentRevision, id = UUID()
@@ -1453,7 +1370,7 @@ import UIKit
                     self.recordInactivityRestart([self.inactivityRestart.unlocked(at: self.currentTime(), source: .observed)].compactMap { $0 })
                     // A real unlock resets the real timer, so the simulation is over: say so in Diagnostics too.
                     if self.inactivityRestartTestUntil != nil { self.stopInactivityRestartTest() }
-                    // A caregiver may be waiting for this unlock to resume monitoring.
+                    // Report it now: the Parent lifts its restart warning on its next status.
                     if self.role == .listener { self.queueHeartbeat() }
                 }
             },
@@ -2309,7 +2226,6 @@ import UIKit
             }
             synchronizeLiveSound()
             reconcileMonitoringControl(status)
-            reconcileResumeOnUnlock(status)
             // Only a successful server response renews the local warning. A failed
             // or suspended request leaves the previous OS notification untouched.
             let warn = localConnectionWarningEnabled && status.paired && status.monitoring == true

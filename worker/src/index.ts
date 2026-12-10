@@ -12,7 +12,7 @@ export {ProviderTokens} from './provider-token';
 import {providerTokens} from './provider-token';
 import {openLiveSound} from './live-sound';
 import {APIError,type Env,serverFeatures} from './types';
-import {flushRestartWarnings,validTimeZone,resumeOnUnlock} from './restart-warnings';
+import {flushRestartWarnings,validTimeZone} from './restart-warnings';
 import {observeNetwork} from './home-network';
 import {body,rateLimit} from './security';
 import {admitAlert,admitHeartbeat,authenticate,register,savePushToken,saveWatchPushToken,saveSilentWatchAlarms,removeDeviceData,pairFor,listenerSnoozeDevice} from './devices';
@@ -86,9 +86,9 @@ export default {
     const family=device.role==='parent'?await familyFor(env,device):null;
     // A fixed role label on people's control actions: which side paused, resumed,
     // snoozed or changed settings. `parent` means no second caregiver has joined.
-    if(['POST /v1/monitoring','POST /v1/monitoring/resume-on-unlock','POST /v1/settings','POST /v1/alert/resume','POST /v1/alert/stop','POST /v1/alert/acknowledge','POST /v1/connection-alerts'].includes(route))
+    if(['POST /v1/monitoring','POST /v1/settings','POST /v1/alert/resume','POST /v1/alert/stop','POST /v1/alert/acknowledge','POST /v1/connection-alerts'].includes(route))
      latency.details.actor=device.role==='listener'?'listener':!family?'parent':family.owner_id===device.id?'owner':'partner';
-    const sharedRoutes=['GET /v1/listener/status','GET /v1/timeline','GET /v1/live-sound','POST /v1/monitoring','POST /v1/settings','POST /v1/alert/resume','POST /v1/alert/stop','POST /v1/alert/acknowledge','POST /v1/connection-alerts','POST /v1/monitoring/resume-on-unlock'];
+    const sharedRoutes=['GET /v1/listener/status','GET /v1/timeline','GET /v1/live-sound','POST /v1/monitoring','POST /v1/settings','POST /v1/alert/resume','POST /v1/alert/stop','POST /v1/alert/acknowledge','POST /v1/connection-alerts'];
     const nurserySnooze=device.role==='listener'&&['POST /v1/alert/acknowledge','POST /v1/alert/resume','POST /v1/alert/stop'].includes(route);
     const shared=nurserySnooze?await listenerSnoozeDevice(env,device):sharedRoutes.includes(route)?await sharedDevice(env,device,family):device;
     const special=await latency.measure('handler_ms',async()=>{switch(route){
@@ -151,7 +151,6 @@ export default {
       if(family)result=await decorateFamilyStatus(env,device,family,result);break;
      case 'GET /v1/live-sound':return await openLiveSound(env,shared,request);
      case 'POST /v1/monitoring':result=await requestMonitoring(env,shared,await body(request));break;
-     case 'POST /v1/monitoring/resume-on-unlock':result=await resumeOnUnlock(env,shared,await body(request));break;
      case 'POST /v1/monitoring/complete':result=await completeMonitoring(env,device,await body(request));break;
      case 'POST /v1/settings':result=await saveSettings(env,shared,await body(request));break;
      case 'POST /v1/alert/stop':result=await stopAlerts(env,shared,await body(request));break;

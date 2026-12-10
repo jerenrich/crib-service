@@ -23,6 +23,8 @@ struct NightstandView: View {
     /// size, with room for two-line status text. An iPhone SE keeps the 84 pt panel.
     @ScaledMetric(relativeTo: .body) private var parentReservedHeight: CGFloat = 514
     @ScaledMetric(relativeTo: .body) private var parentReservedHeightTwoCaregivers: CGFloat = 590
+    /// The restart notice above Start (`RestartGateNotice`), with its spacing.
+    @ScaledMetric(relativeTo: .body) private var restartGateNoticeHeight: CGFloat = 104
     /// Everything on the Listener screen except the status ring, at standard text
     /// size, with an 84 pt sound panel and the regular 14 pt spacing.
     @ScaledMetric(relativeTo: .body) private var listenerReservedHeight: CGFloat = 443
@@ -65,6 +67,14 @@ struct NightstandView: View {
     }
     private var parentStartUnavailable: Bool { !listener && model.paired && !monitoringActive && !model.canStartMonitoringRemotely && model.pendingMonitoringCommand == nil }
     private var busy: Bool { listener ? model.starting : model.requestingMonitoring || model.pendingMonitoringCommand != nil }
+    /// Near the Listener's restart the Parent's Start is a hold, under a notice
+    /// saying why. Only where Start itself would be offered.
+    private var parentRestartGate: Date? {
+        guard !listener, model.paired, !monitoringActive, !busy, !parentStartUnavailable,
+              model.activeAlert == nil, snoozedUntil == nil,
+              ![.connectionLost, .unavailable].contains(model.parentMonitoringDisplayState) else { return nil }
+        return model.restartGate(at: model.now)
+    }
     private var currentState: CryState? { listener ? model.state : soundLive ? frame?.state : nil }
     private var listenerAlertFailed: Bool {
         model.snapshot.current.map { model.snapshot.alertStatus(for: $0) == .failed } == true
@@ -431,7 +441,7 @@ struct NightstandView: View {
     /// It follows the screen size rather than the content, so the chart keeps
     /// its place while the status text above it changes.
     private func parentSoundPanelHeight(available: CGFloat) -> CGFloat {
-        let reserved = hasTwoCaregivers ? parentReservedHeightTwoCaregivers : parentReservedHeight
+        let reserved = (hasTwoCaregivers ? parentReservedHeightTwoCaregivers : parentReservedHeight) + (parentRestartGate != nil ? restartGateNoticeHeight : 0)
         return min(260, max(hasTwoCaregivers ? 80 : 84, available - reserved))
     }
 
@@ -465,6 +475,7 @@ struct NightstandView: View {
             if hasTwoCaregivers { CaregiverDutyRow { caregiversPresented = true } }
             timingSummary
             NurserySoundButton { soundsPresented = true }
+            if let restart = parentRestartGate { RestartGateNotice(restartAt: restart, now: model.now) }
             actions
             if !hasTwoCaregivers { disclaimer }
         }
@@ -922,6 +933,11 @@ struct NightstandView: View {
             } else if parentStartUnavailable {
                 NurseryMonitoringInstruction()
                 secondaryMonitoringControl
+            } else if let restart = parentRestartGate {
+                HoldToConfirmButton(title: RestartGate.holdTitle(restartAt: restart, now: model.now), accessibilityID: "nightstandMonitoringControl") {
+                    Task { await model.requestMonitoring(true, ignoringRestartGate: true) }
+                }
+                .disabled(model.managingDevice)
             } else if !monitoringActive && !busy {
                 Button(action: toggleMonitoring) { actionLabel(controlTitle, icon: "play.fill", style: .primary) }
                     .disabled(model.managingDevice)
@@ -1132,15 +1148,12 @@ struct NightstandView: View {
     private var controlTitle: String {
         if listener && model.starting { return "Starting…" }
         if let command = model.pendingMonitoringCommand, !listener { return command.enabled ? "Starting…" : "Pausing…" }
-        if !listener, !monitoringActive, model.resumeOnUnlock != nil { return "Waiting for unlock…" }
         return monitoringActive ? "Pause Monitoring" : "Start Monitoring"
     }
 
     private func toggleMonitoring() {
         if listener {
             if monitoringActive { model.pauseMonitoring() } else { Task { await model.start() } }
-        } else if !monitoringActive, model.resumeOnUnlock != nil, let restart = model.listenerRestartAt {
-            model.restartGatePrompt = .init(restartAt: restart)
         } else { Task { await model.requestMonitoring(!monitoringActive) } }
     }
 
