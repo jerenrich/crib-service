@@ -70,7 +70,7 @@ A missed unlock makes the prediction early, never late. A `foreground` unlock ca
 
 **Start gate.** Status reports `listenerRestartAt`, which is the predicted restart minus the margin; boot placeholders count here. When that's under 18 hours away, the Parent's main screen (and the bedtime setup's last step) shows a red notice, "The nursery iPhone needs unlocking. iOS restarts it around HH:MM. Unlock it first, then start monitoring here.", and Start becomes **Hold to start now, until HH:MM**: a 2-second press-and-hold that sends the normal command. A deadline that has passed still gates, because a wrong prediction is an early one and the restart is still ahead; the notice then says the iPhone may restart at any time and the button reads **Hold to start anyway**. An ordinary Start request in the window is refused and logged as `phase=gated`. The Listener sends a heartbeat as soon as it sees an unlock, so after someone unlocks it the Parent's next status moves the restart days away and the ordinary Start comes back.
 
-An earlier build offered "Resume when it's unlocked" (`POST /v1/monitoring/resume-on-unlock`, table `resume_on_unlock`, migrations 0019 and 0022). It was removed in favor of unlocking first; the endpoint now answers 404 and the table is unused.
+An earlier build offered "Resume when it's unlocked" (`POST /v1/monitoring/resume-on-unlock`, table `resume_on_unlock`, migrations 0019 and 0022). It was removed in favor of unlocking first; the endpoint now answers 404, and migration 0023 dropped the table.
 
 Pausing is never gated. Starting on the Listener itself needs no gate, because doing so unlocks it.
 

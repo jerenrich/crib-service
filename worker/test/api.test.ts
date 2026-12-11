@@ -47,7 +47,7 @@ beforeAll(async()=>{
  testEnv={...env};
 });
 beforeEach(async()=>{
- await env.DB.batch(['resume_on_unlock','restart_warnings','resolved_episodes','monitoring_commands','alert_snoozes','timeline_events','diagnostics','connection_notices','connection_states','events','heartbeats','pairs','pairing_codes','devices','rate_limits'].map(table=>env.DB.prepare(`DELETE FROM ${table}`)));
+ await env.DB.batch(['restart_warnings','resolved_episodes','monitoring_commands','alert_snoozes','timeline_events','diagnostics','connection_notices','connection_states','events','heartbeats','pairs','pairing_codes','devices','rate_limits'].map(table=>env.DB.prepare(`DELETE FROM ${table}`)));
  pushResponses=[];pushRequests=[];
  vi.stubGlobal('fetch',vi.fn(async(input:string|URL|Request,init?:RequestInit)=>{
   // The configured (development) host, or production once after BadDeviceToken.
@@ -381,6 +381,7 @@ describe('connection alerts, readiness and replacement',()=>{
    expect(before).not.toHaveProperty('resumeOnUnlock');
    // The Parent starts monitoring itself once the gate lifts; the server keeps no request.
    expect((await call('monitoring/resume-on-unlock',parent,{enabled:true})).status).toBe(404);
+   expect(await env.DB.prepare("SELECT name FROM sqlite_master WHERE name='resume_on_unlock'").first()).toBeNull();
    const unlockedAt=new Date().toISOString();
    await call('listener/heartbeat',listener,{...standby,inactivityRestart:{lastUnlockAt:unlockedAt,lastUnlockSource:'observed'}});
    const after=await status();
