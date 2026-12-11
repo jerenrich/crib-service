@@ -652,7 +652,11 @@ describe('connection alerts, readiness and replacement',()=>{
   await call('listener/heartbeat',listener,beat(listener));await stale();mockPush(503);
   await flushConnections(testEnv);await env.DB.prepare('UPDATE events SET next_attempt=0').run();mockPush();
   await Promise.all([flushPending(testEnv),flushPending(testEnv)]);expect(pushRequests).toHaveLength(2);
-  expect(pushRequests[0].init?.headers).toEqual(pushRequests[1].init?.headers);
+  // The retry reuses the original identity. Its expiry is computed per send in
+  // whole seconds, so the two sends may straddle a second boundary.
+  const [{'apns-expiration':firstExpiry,...first},{'apns-expiration':retryExpiry,...retry}]=pushRequests.map(r=>r.init?.headers as Record<string,string>);
+  expect(retry).toEqual(first);
+  expect(Math.abs(Number(retryExpiry)-Number(firstExpiry))).toBeLessThanOrEqual(1);
  });
  it('invalidates only the rejected connection destination and never replays the accepted phone warning',async()=>{
   const {parent,listener}=await paired();
