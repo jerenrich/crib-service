@@ -67,13 +67,20 @@ struct NightstandView: View {
     }
     private var parentStartUnavailable: Bool { !listener && model.paired && !monitoringActive && !model.canStartMonitoringRemotely && model.pendingMonitoringCommand == nil }
     private var busy: Bool { listener ? model.starting : model.requestingMonitoring || model.pendingMonitoringCommand != nil }
-    /// Near the Listener's restart the Parent's Start is a hold, under a notice
-    /// saying why. Only where Start itself would be offered.
+    /// The restart notice shows whenever the Listener's restart is inside the
+    /// gate window, monitoring or not, so Start, Pause and a pending command
+    /// never move the chart. Only an unlock, or the window opening, does.
+    private var parentRestartNotice: Date? {
+        guard !listener, model.paired else { return nil }
+        return model.restartGate(at: model.now)
+    }
+    /// Near the Listener's restart the Parent's Start is a hold. Only where
+    /// Start itself would be offered.
     private var parentRestartGate: Date? {
-        guard !listener, model.paired, !monitoringActive, !busy, !parentStartUnavailable,
+        guard !monitoringActive, !busy, !parentStartUnavailable,
               model.activeAlert == nil, snoozedUntil == nil,
               ![.connectionLost, .unavailable].contains(model.parentMonitoringDisplayState) else { return nil }
-        return model.restartGate(at: model.now)
+        return parentRestartNotice
     }
     private var currentState: CryState? { listener ? model.state : soundLive ? frame?.state : nil }
     private var listenerAlertFailed: Bool {
@@ -441,7 +448,7 @@ struct NightstandView: View {
     /// It follows the screen size rather than the content, so the chart keeps
     /// its place while the status text above it changes.
     private func parentSoundPanelHeight(available: CGFloat) -> CGFloat {
-        let reserved = (hasTwoCaregivers ? parentReservedHeightTwoCaregivers : parentReservedHeight) + (parentRestartGate != nil ? restartGateNoticeHeight : 0)
+        let reserved = (hasTwoCaregivers ? parentReservedHeightTwoCaregivers : parentReservedHeight) + (parentRestartNotice != nil ? restartGateNoticeHeight : 0)
         return min(260, max(hasTwoCaregivers ? 80 : 84, available - reserved))
     }
 
@@ -472,10 +479,11 @@ struct NightstandView: View {
             registrationWarning
             timedHero
             soundPanel().frame(height: soundPanelHeight)
+                .accessibilityElement(children: .contain).accessibilityIdentifier("nightstandSoundPanel")
             if hasTwoCaregivers { CaregiverDutyRow { caregiversPresented = true } }
             timingSummary
             NurserySoundButton { soundsPresented = true }
-            if let restart = parentRestartGate { RestartGateNotice(restartAt: restart, now: model.now) }
+            if let restart = parentRestartNotice { RestartGateNotice(restartAt: restart, now: model.now, monitoring: monitoringActive) }
             actions
             if !hasTwoCaregivers { disclaimer }
         }
