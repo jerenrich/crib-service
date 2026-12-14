@@ -62,7 +62,7 @@ struct OnboardingView: View {
             Text("Get an alert when loud sound continues beyond the time you choose. Give settling a moment, and stay informed.").foregroundStyle(Palette.muted)
             Panel {
                 Label("Private by design", systemImage: "lock.shield").font(.headline)
-                Text("Audio never leaves the Listener iPhone. Sound-level readings are shared for the live chart, alongside episode timestamps and monitoring status.").font(.subheadline).foregroundStyle(Palette.muted)
+                Text("Audio never leaves the Listener iPhone. Sound-level readings and baby-cry scores are shared for the live chart, alongside episode timestamps and monitoring status.").font(.subheadline).foregroundStyle(Palette.muted)
             }
             Text("Crib Service detects sound only.").font(.headline)
             Text("It cannot detect breathing problems, movement problems, silent distress, medical emergencies, or unsafe sleep conditions.\n\nDo not rely on this app as a substitute for appropriate adult supervision or a medical monitoring device.").font(.subheadline).foregroundStyle(Palette.muted)

@@ -17,12 +17,13 @@ export interface SoundFrame {
  requestID?:string;
  requestIDs?:string[];
  notificationTimes?:number[];
+ cryScores?:(number|null)[];
 }
 
 export function soundFrame(value:unknown):SoundFrame {
  if(!value||typeof value!=='object'||Array.isArray(value))throw new APIError(400,'Invalid sound levels.');
  const v=value as Record<string,unknown>;
- if(Object.keys(v).some(k=>!['type','sampledAt','levels','threshold','state','episodeStartedAt','alertDuration','requestID','requestIDs','notificationTimes'].includes(k))
+ if(Object.keys(v).some(k=>!['type','sampledAt','levels','threshold','state','episodeStartedAt','alertDuration','requestID','requestIDs','notificationTimes','cryScores'].includes(k))
   ||v.type!=='levels'||typeof v.sampledAt!=='number'||!Number.isFinite(v.sampledAt)||v.sampledAt<0||v.sampledAt>32503680000
   ||!Array.isArray(v.levels)||![32,120].includes(v.levels.length)||v.levels.some(n=>typeof n!=='number'||!Number.isFinite(n)||n < -100||n > 0)
   ||typeof v.threshold!=='number'||!Number.isFinite(v.threshold)||v.threshold < -60||v.threshold > -10
@@ -33,6 +34,10 @@ export function soundFrame(value:unknown):SoundFrame {
  if(v.notificationTimes!==undefined&&(!Array.isArray(v.notificationTimes)||v.notificationTimes.length>32
   ||v.notificationTimes.some(n=>typeof n!=='number'||!Number.isFinite(n)||n < (v.sampledAt as number)-30||n > (v.sampledAt as number))))
   throw new APIError(400,'Invalid notification markers.');
+ // One baby-cry score (0…1) or null per reading in levels.
+ if(v.cryScores!==undefined&&(!Array.isArray(v.cryScores)||v.cryScores.length!==(v.levels as unknown[]).length
+  ||v.cryScores.some(n=>n!==null&&(typeof n!=='number'||!Number.isFinite(n)||n<0||n>1))))
+  throw new APIError(400,'Invalid cry scores.');
  if(v.requestID!==undefined)uuid(v.requestID);
  if(v.requestIDs!==undefined){
   if(!Array.isArray(v.requestIDs)||v.requestIDs.length>16)throw new APIError(400,'Invalid sound challenges.');

@@ -100,6 +100,8 @@ import UIKit
     @ObservationIgnored private var timelineRefreshQueued = false
     var currentDBFS: Double = -100
     var meter: [Double] = Array(repeating: -100, count: SoundLevelFrame.barCount)
+    /// The baby-cry score beside each reading in `meter`, for the chart's cry lane.
+    var cryTrack = CryScoreTrack()
     var chartNotificationTimes: [Date] = []
     var chartSampledAt: Date?
     private(set) var remoteSound = RemoteSoundState()
@@ -503,6 +505,7 @@ import UIKit
             configuration.absoluteThreshold = -45
             meter = (0..<SoundLevelFrame.barCount).map { -80 + Double(($0 * 17) % 65) }
             currentDBFS = meter.last ?? -100
+            cryTrack = Self.uiTestCryTrack
             let paused = ProcessInfo.processInfo.arguments.contains("--uitesting-standby")
             microphoneActive = role == .listener
             detectionPaused = paused && role == .listener
@@ -911,7 +914,7 @@ import UIKit
         monitoringGeneration += 1; lastHeartbeatAt = .distantPast
         engine.suspend()
         if wasMonitoring { engine.recordTimeline("monitoring_paused", at: currentTime()) }
-        meter = Array(repeating: -100, count: SoundLevelFrame.barCount); currentDBFS = -100
+        meter = Array(repeating: -100, count: SoundLevelFrame.barCount); currentDBFS = -100; cryTrack.reset()
         chartNotificationTimes.removeAll(); chartSampledAt = nil
         if standby { audioStatus = "Standby · Microphone on · Cry alerts off" }
         persist(); synchronizeLiveSound(); queueHeartbeat(); recordBatterySample()
@@ -1209,7 +1212,7 @@ import UIKit
         case .active:
             log.record("audio_active")
             recoveringSince = nil; clearMonitoringFailure()
-            meter = Array(repeating: -100, count: SoundLevelFrame.barCount); currentDBFS = -100
+            meter = Array(repeating: -100, count: SoundLevelFrame.barCount); currentDBFS = -100; cryTrack.reset()
             chartNotificationTimes.removeAll(); chartSampledAt = nil
             microphoneActive = true; monitoring = !detectionPaused
             detectionStartedAt = monitoring ? currentTime() : nil
@@ -1249,7 +1252,7 @@ import UIKit
             recoveringSince = nil
             microphoneActive = true; otherAudioPaused = true
             if !wasOtherAudio { otherAudioSince = currentTime() }
-            meter = Array(repeating: -100, count: SoundLevelFrame.barCount); currentDBFS = -100
+            meter = Array(repeating: -100, count: SoundLevelFrame.barCount); currentDBFS = -100; cryTrack.reset()
             chartNotificationTimes.removeAll(); chartSampledAt = nil
             audioStatus = standby ? "Standby · Microphone on · Cry alerts off" : AudioLevelMonitor.otherAudioMessage
             lastSampleAt = currentTime(); needsRestart = false
@@ -1276,6 +1279,7 @@ import UIKit
         let sample = AudioLevelSample(timestamp: sample.timestamp, dbFS: min(0, max(-100, sample.dbFS)), window: sample.window)
         currentDBFS = sample.dbFS
         meter.append(sample.dbFS); meter = Array(meter.suffix(SoundLevelFrame.barCount))
+        cryTrack.append(readingAt: sample.timestamp)
         chartSampledAt = sample.timestamp
         let before = state; let quietBefore = engine.quietSince
         let events = engine.consume(sample, listenerId: credential.deviceId)
@@ -1290,7 +1294,8 @@ import UIKit
                 threshold: threshold, state: state,
                 episodeStartedAt: snapshot.current?.startedAt.timeIntervalSince1970,
                 alertDuration: configuration.alertDuration,
-                notificationTimes: chartNotificationTimes.filter { $0 <= sample.timestamp }.map(\.timeIntervalSince1970)))
+                notificationTimes: chartNotificationTimes.filter { $0 <= sample.timestamp }.map(\.timeIntervalSince1970),
+                cryScores: cryTrack.scores))
         }
     }
     private func consumeClassification(_ event: SoundClassificationEvent) {
@@ -1298,6 +1303,7 @@ import UIKit
         if case .result(let score) = event {
             guard let start = detectionStartedAt, score.windowStart >= start else { return }
         }
+        cryTrack.receive(event, at: currentTime())
         let before = state; let quietBefore = engine.quietSince
         let events: [CryAlert]
         if role == .listener, let credential, storageHealthy, !calibrationActive {
@@ -1715,12 +1721,15 @@ import UIKit
         }
     }
     #if DEBUG
+    /// The same cry lane on both phones, rising into the alert range at the end.
+    static let uiTestCryTrack = CryScoreTrack(scores: (0..<SoundLevelFrame.barCount).map { $0 < 8 ? nil : min(0.92, Double($0 / 4) * 0.035) })
     private func seedLiveSoundFrameForUITest() {
         if role == .parent,
            ProcessInfo.processInfo.arguments.contains("--uitesting-listener-started") ||
            (parentStatus?.monitoring == true && !ProcessInfo.processInfo.arguments.contains("--uitesting-listener-stale")) {
             remoteSound.receive(SoundLevelFrame(sampledAt: now.timeIntervalSince1970, levels: meter,
-                threshold: threshold, state: .quiet, alertDuration: configuration.alertDuration), at: now)
+                threshold: threshold, state: .quiet, alertDuration: configuration.alertDuration,
+                cryScores: Self.uiTestCryTrack.scores), at: now)
             parentMonitoringEvidence.receiveLive(at: now)
         }
     }

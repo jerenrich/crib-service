@@ -254,7 +254,8 @@ import Observation
         if let connectionID { entry += " connection_id=\(connectionID.uuidString.lowercased())" }
         if let commandID { entry += " command_id=\(commandID.uuidString.lowercased())" }
         let safeReason = reason.flatMap { ["transport", "decoding", "invalid_message", "keepalive_timeout", "keepalive_send",
-            "send_timeout", "levels_send", "sound_state_send", "command_send", "requested", "connection_closed"].contains($0) ? $0 : nil }
+            "send_timeout", "levels_send", "sound_state_send", "command_send", "requested", "connection_closed",
+            "frame_too_large"].contains($0) ? $0 : nil }
         if let safeReason { entry += " reason=\(safeReason)" }
         if let closeCode, (1000...4999).contains(closeCode) { entry += " close_code=\(closeCode)" }
         if let httpStatus, (100...599).contains(httpStatus) { entry += " http_status=\(httpStatus)" }

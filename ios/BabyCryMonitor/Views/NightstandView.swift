@@ -807,6 +807,15 @@ struct NightstandView: View {
     // MARK: Sound
 
     private var currentLevel: Double { listener ? model.currentDBFS : levels.last ?? -100 }
+    /// Nil when the Listener sends no cry scores (an older build): no cry lane.
+    /// Before the first frame the Parent keeps an empty lane, so the bars don't
+    /// shrink when it arrives.
+    private var cryScores: [Double?]? {
+        if listener { return model.cryTrack.scores }
+        guard let frame else { return CryScoreTrack().scores }
+        return frame.cryScores
+    }
+    private var currentCryScore: Double? { cryScores?.last ?? nil }
 
     /// A fixed `chartHeight` sizes the panel to its content (large text);
     /// otherwise the chart fills whatever height the panel is given. A short
@@ -831,7 +840,7 @@ struct NightstandView: View {
 
     private func soundPanelContents(compact: Bool, @ViewBuilder chart: () -> some View) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            let legend = HStack(spacing: 6) {
+            let alertLegend = HStack(spacing: 6) {
                 Path { path in
                     path.move(to: CGPoint(x: 0, y: 1))
                     path.addLine(to: CGPoint(x: 14, y: 1))
@@ -840,15 +849,36 @@ struct NightstandView: View {
                 .frame(width: 14, height: 2)
                 Text("Alert level").font(.caption).foregroundStyle(Palette.amber).fixedSize()
             }.accessibilityHidden(true)
+            let cryLegend = HStack(spacing: 5) {
+                RoundedRectangle(cornerRadius: 2).fill(Palette.rose).frame(width: 8, height: 8)
+                Text("Cry score").font(.caption).foregroundStyle(Palette.rose).fixedSize()
+            }
+            let legend = HStack(spacing: 12) {
+                alertLegend
+                if cryScores != nil { cryLegend }
+            }.accessibilityHidden(true)
             if typeSize.isAccessibilitySize {
                 liveStatus(compact: false)
                 levelReadout(compact: false)
             } else if compact {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                let header = HStack(alignment: .firstTextBaseline, spacing: 8) {
                     liveStatus(compact: true)
                     Spacer(minLength: 4)
-                    legend
+                    alertLegend
                     levelReadout(compact: true)
+                }
+                if cryScores == nil {
+                    header
+                } else {
+                    // With the cry readout, a narrow phone has no room left for the legend.
+                    ViewThatFits(in: .horizontal) {
+                        header
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            liveStatus(compact: true)
+                            Spacer(minLength: 4)
+                            levelReadout(compact: true)
+                        }
+                    }
                 }
             } else {
                 HStack(alignment: .center) {
@@ -859,14 +889,25 @@ struct NightstandView: View {
             }
             chart()
             if typeSize.isAccessibilitySize {
-                legend
-            } else if !compact {
-                HStack(spacing: 8) {
-                    Text("30 s ago")
-                    Spacer(minLength: 8)
+                // Accessibility text on a narrow phone stacks the two entries.
+                ViewThatFits(in: .horizontal) {
                     legend
-                    Spacer(minLength: 8)
-                    Text(soundLive ? "Now" : "Last reading")
+                    VStack(alignment: .leading, spacing: 6) {
+                        alertLegend
+                        if cryScores != nil { cryLegend }
+                    }.accessibilityHidden(true)
+                }
+            } else if !compact {
+                // Larger text keeps the legend whole rather than truncating the times.
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        Text("30 s ago").fixedSize()
+                        Spacer(minLength: 8)
+                        legend
+                        Spacer(minLength: 8)
+                        Text(soundLive ? "Now" : "Last reading").fixedSize()
+                    }
+                    legend
                 }
                 .font(.caption2).foregroundStyle(Palette.muted).lineLimit(1)
                 .accessibilityHidden(true)
@@ -877,20 +918,43 @@ struct NightstandView: View {
     private func chart(height: CGFloat) -> some View {
         SoundLevelChart(levels: levels, trigger: threshold, currentLevel: currentLevel,
             monitoring: soundLive, height: height, color: Palette.lavender,
-            notificationPositions: notificationPositions)
+            notificationPositions: notificationPositions, cryScores: cryScores)
     }
 
     /// The newest reading as a number. VoiceOver reads it from the chart's value instead.
     private func levelReadout(compact: Bool) -> some View {
         let loud = soundLive && currentLevel >= threshold
-        return HStack(alignment: .firstTextBaseline, spacing: 3) {
+        let crying = soundLive && (currentCryScore.map { $0 >= CryConfidenceDetector.threshold } ?? false)
+        let number = Font.system(compact ? .subheadline : .title3, design: .rounded).weight(.semibold)
+        let level = HStack(alignment: .firstTextBaseline, spacing: 3) {
             Text(soundLive ? "\u{2212}\(Int(abs(currentLevel.rounded())))" : "\u{2014}")
-                .font(.system(compact ? .subheadline : .title3, design: .rounded).weight(.semibold)).monospacedDigit()
+                .font(number).monospacedDigit()
                 .foregroundStyle(loud ? Palette.amber : soundLive ? Palette.lavender : Palette.muted)
                 .contentTransition(.numericText())
             Text("dB").font(.caption).foregroundStyle(Palette.muted)
+        }.fixedSize()
+        let cry = HStack(alignment: .firstTextBaseline, spacing: 3) {
+            Text(soundLive ? currentCryScore.map { "\(Int(($0 * 100).rounded()))%" } ?? "\u{2014}" : "\u{2014}")
+                .font(number).monospacedDigit()
+                .foregroundStyle(crying ? Palette.amber : soundLive ? Palette.rose : Palette.muted)
+                .contentTransition(.numericText())
+            Text("cry").font(.caption).foregroundStyle(Palette.muted)
+        }.fixedSize()
+        let row = HStack(alignment: .firstTextBaseline, spacing: compact ? 8 : 10) {
+            level
+            if cryScores != nil { cry }
         }
-        .fixedSize()
+        return Group {
+            if compact || cryScores == nil || !typeSize.isAccessibilitySize {
+                row.fixedSize()
+            } else {
+                // Accessibility text on a narrow phone stacks the two readouts.
+                ViewThatFits(in: .horizontal) {
+                    row.fixedSize()
+                    VStack(alignment: .leading, spacing: 2) { level; cry }
+                }
+            }
+        }
         .accessibilityHidden(true)
     }
 
