@@ -95,7 +95,7 @@ import Foundation
                         guard !Task.isCancelled else { break }
                         guard self?.generation == generation else { break }
                         self?.lastMessageAt = Date()
-                        guard case .string(let string) = message, string.utf8.count <= 4096,
+                        guard case .string(let string) = message, string.utf8.count <= SoundLevelFrame.maximumRelayBytes,
                               let data = string.data(using: .utf8) else { throw URLError(.cannotParseResponse) }
                         let control = try JSONDecoder().decode(Control.self, from: data)
                         switch control.type {
@@ -178,7 +178,14 @@ import Foundation
         guard viewing, !ids.isEmpty, let socket, sendTask == nil, frame.isValid,
               Date().timeIntervalSince(lastSentAt) >= 1 else { return }
         var frame = frame; frame.requestID = ids.last; frame.requestIDs = ids
-        guard let data = try? JSONEncoder().encode(frame), let text = String(data: data, encoding: .utf8) else { return }
+        // Skip a frame that cannot fit the Worker's limit rather than lose the socket.
+        guard let data = frame.relayData() else {
+            if let diagnosticRole {
+                log?.liveSound(phase: "send_failed", role: diagnosticRole, connectionID: connectionID, reason: "frame_too_large")
+            }
+            return
+        }
+        guard let text = String(data: data, encoding: .utf8) else { return }
         lastSentAt = Date()
         let connectionID = self.connectionID
         sendTask = Task { [weak self] in

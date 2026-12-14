@@ -7,6 +7,8 @@ enum Palette {
     static let mint = Color(red: 0.55, green: 0.86, blue: 0.76)
     static let muted = Color(red: 0.64, green: 0.73, blue: 0.79)
     static let amber = Color(red: 1, green: 0.75, blue: 0.44)
+    /// The classifier's baby-cry score, apart from the lavender sound level.
+    static let rose = Color(red: 0.933, green: 0.561, blue: 0.69)
 }
 func durationText(_ seconds: Double) -> String {
     let value = max(0, Int(seconds)); return String(format: "%02d:%02d", value / 60, value % 60)
