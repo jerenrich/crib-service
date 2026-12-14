@@ -376,6 +376,27 @@ final class OnboardingUITests: XCTestCase {
         shot.name = "Standby near Listener restart"; shot.lifetime = .keepAlways; add(shot)
     }
 
+    @MainActor func testRestartNoticeKeepsTheChartHeightWhetherMonitoringOrNot() {
+        let app = XCUIApplication()
+        var heights: [String: CGFloat] = [:]
+        for (name, extra) in [("standby", ["--uitesting-standby"]), ("monitoring", [])] {
+            app.launchArguments = ["--uitesting-reset", "--uitesting-offline", "--uitesting-live-sound", "--uitesting-restart-soon"] + extra
+            app.launch()
+            let notice = app.descendants(matching: .any)["restartGateNotice"].firstMatch
+            XCTAssertTrue(notice.waitForExistence(timeout: 5), "\(name): the restart notice shows")
+            XCTAssertTrue(notice.label.contains(name == "monitoring" ? "Unlock it so monitoring doesn't stop then." : "Unlock it first, then start monitoring here."), name)
+            let panel = app.descendants(matching: .any)["nightstandSoundPanel"].firstMatch
+            XCTAssertTrue(panel.waitForExistence(timeout: 5))
+            heights[name] = panel.frame.height
+            let control = app.buttons.matching(identifier: "nightstandMonitoringControl").firstMatch
+            XCTAssertTrue(name == "monitoring" ? control.label.hasPrefix("Pause") : control.label.hasPrefix("Hold to start now, until "), "\(name): \(control.label)")
+            let shot = XCTAttachment(screenshot: app.screenshot())
+            shot.name = "Restart notice, \(name)"; shot.lifetime = .keepAlways; add(shot)
+            app.terminate()
+        }
+        XCTAssertEqual(heights["standby"], heights["monitoring"], "Starting or pausing near the restart must not resize the chart")
+    }
+
     @MainActor func testLiveReadingsOfferPauseBeforeListenerStatusRefreshes() {
         let app = XCUIApplication()
         for status in ["--uitesting-standby", "--uitesting-microphone-off", "--uitesting-listener-stale"] {
