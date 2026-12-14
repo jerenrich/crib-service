@@ -94,6 +94,13 @@ struct NightstandView: View {
               ![.connectionLost, .unavailable].contains(model.parentMonitoringDisplayState) else { return nil }
         return parentRestartNotice
     }
+    /// Like the restart notice, the Parent's battery notice shows whenever the
+    /// Listener is short of battery, monitoring or not, so Start and Pause
+    /// never move the chart. Plugging in, or a charge that will last, lifts it.
+    private var parentPowerNotice: ListenerPowerReadiness? {
+        guard !listener, model.paired else { return nil }
+        return model.powerGate(at: model.now)
+    }
     /// The battery gate, on both phones, wherever Start itself would be offered.
     private var powerGate: ListenerPowerReadiness? {
         guard model.paired, !monitoringActive, !busy, !parentStartUnavailable,
@@ -468,7 +475,7 @@ struct NightstandView: View {
     /// It follows the screen size rather than the content, so the chart keeps
     /// its place while the status text above it changes.
     private func parentSoundPanelHeight(available: CGFloat) -> CGFloat {
-        let reserved = (hasTwoCaregivers ? parentReservedHeightTwoCaregivers : parentReservedHeight) + (parentRestartNotice != nil ? restartGateNoticeHeight : 0) + (powerGate != nil ? powerGateNoticeHeight : 0)
+        let reserved = (hasTwoCaregivers ? parentReservedHeightTwoCaregivers : parentReservedHeight) + (parentRestartNotice != nil ? restartGateNoticeHeight : 0) + (parentPowerNotice != nil ? powerGateNoticeHeight : 0)
         return min(260, max(hasTwoCaregivers ? 80 : 84, available - reserved))
     }
 
@@ -508,7 +515,7 @@ struct NightstandView: View {
             timingSummary
             NurserySoundButton { soundsPresented = true }
             if let restart = parentRestartNotice { RestartGateNotice(restartAt: restart, now: model.now, monitoring: monitoringActive) }
-            if let power = powerGate { PowerGateNotice(readiness: power, listener: false) }
+            if let power = parentPowerNotice { PowerGateNotice(readiness: power, listener: false, monitoring: monitoringActive) }
             actions
             if !hasTwoCaregivers { disclaimer }
         }

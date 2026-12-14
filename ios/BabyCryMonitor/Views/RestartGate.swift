@@ -62,13 +62,15 @@ struct PowerGateNotice: View {
     let readiness: ListenerPowerReadiness
     /// True on the Listener itself, which names "this iPhone".
     let listener: Bool
+    /// Already monitoring on battery: plug in now, not before starting.
+    var monitoring = false
 
     /// One paragraph, so the notice stays short enough for Start to fit on an iPhone SE.
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "battery.25percent").font(.body).foregroundStyle(Palette.amber)
                 .accessibilityHidden(true)
-            let title = Text(listener ? "Plug in this iPhone first." : "Plug in the nursery iPhone first.")
+            let title = Text((listener ? "Plug in this iPhone" : "Plug in the nursery iPhone") + (monitoring ? "." : " first."))
                 .fontWeight(.semibold).foregroundStyle(.white)
             let detail = Text(readiness.gateDetail()).foregroundStyle(Color(red: 1, green: 0.87, blue: 0.69))
             Text("\(title) \(detail)")

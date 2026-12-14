@@ -397,6 +397,27 @@ final class OnboardingUITests: XCTestCase {
         shot.name = "Parent Standby with low Listener battery"; shot.lifetime = .keepAlways; add(shot)
     }
 
+    @MainActor func testBatteryNoticeKeepsTheChartHeightWhetherMonitoringOrNot() {
+        let app = XCUIApplication()
+        var heights: [String: CGFloat] = [:]
+        for (name, extra) in [("standby", ["--uitesting-standby"]), ("monitoring", [])] {
+            app.launchArguments = ["--uitesting-reset", "--uitesting-offline", "--uitesting-live-sound", "--uitesting-low-battery"] + extra
+            app.launch()
+            let notice = app.descendants(matching: .any)["powerGateNotice"].firstMatch
+            XCTAssertTrue(notice.waitForExistence(timeout: 5), "\(name): the battery notice shows")
+            XCTAssertTrue(notice.label.contains(name == "monitoring" ? "Plug in the nursery iPhone." : "Plug in the nursery iPhone first."), "\(name): \(notice.label)")
+            let panel = app.descendants(matching: .any)["nightstandSoundPanel"].firstMatch
+            XCTAssertTrue(panel.waitForExistence(timeout: 5))
+            heights[name] = panel.frame.height
+            let control = app.buttons.matching(identifier: "nightstandMonitoringControl").firstMatch
+            XCTAssertTrue(name == "monitoring" ? control.label.hasPrefix("Pause") : control.label == "Hold to start on battery", "\(name): \(control.label)")
+            let shot = XCTAttachment(screenshot: app.screenshot())
+            shot.name = "Battery notice, \(name)"; shot.lifetime = .keepAlways; add(shot)
+            app.terminate()
+        }
+        XCTAssertEqual(heights["standby"], heights["monitoring"], "Starting or pausing on a low battery must not resize the chart")
+    }
+
     @MainActor func testListenerStartOnALowBatteryOffersTheHoldBesideStopMicrophone() {
         let app = XCUIApplication()
         app.launchArguments = ["--uitesting-reset", "--uitesting-offline", "--uitesting-live-sound", "--uitesting-listener",
