@@ -48,10 +48,68 @@ struct RestartGateNotice: View {
     }
 }
 
+/// The battery Start gate (`AppModel.powerGate(at:)`): a notice says the
+/// Listener may not last the sleep, and Start becomes a 2-second hold.
+enum PowerGate {
+    static let holdTitle = "Hold to start on battery"
+    /// The hold names the more serious gate when both apply.
+    static func holdTitle(restartAt: Date?, now: Date) -> String {
+        restartAt.map { RestartGate.holdTitle(restartAt: $0, now: now) } ?? holdTitle
+    }
+}
+
+struct PowerGateNotice: View {
+    let readiness: ListenerPowerReadiness
+    /// True on the Listener itself, which names "this iPhone".
+    let listener: Bool
+    /// Already monitoring on battery: plug in now, not before starting.
+    var monitoring = false
+
+    /// One paragraph, so the notice stays short enough for Start to fit on an iPhone SE.
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "battery.25percent").font(.body).foregroundStyle(Palette.amber)
+                .accessibilityHidden(true)
+            let title = Text((listener ? "Plug in this iPhone" : "Plug in the nursery iPhone") + (monitoring ? "." : " first."))
+                .fontWeight(.semibold).foregroundStyle(.white)
+            let detail = Text(readiness.gateDetail()).foregroundStyle(Color(red: 1, green: 0.87, blue: 0.69))
+            Text("\(title) \(detail)")
+                .font(.subheadline)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+        .background(Palette.amber.opacity(0.14), in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Palette.amber.opacity(0.4)))
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("powerGateNotice")
+    }
+}
+
+/// The Listener's battery notice on a short screen, in the activity summary's
+/// one line. VoiceOver reads the full notice.
+struct PowerGateLine: View {
+    let readiness: ListenerPowerReadiness
+
+    var body: some View {
+        let percent = Int(((readiness.batteryLevel ?? 0) * 100).rounded())
+        let empty = readiness.typicalEmptyAt.flatMap { $0 < readiness.wakeup ? ListenerPowerReadiness.clock($0) : nil }
+        Label(empty.map { "Plug in first · \(percent)% · runs out ~\($0)" } ?? "Plug in first · on battery at \(percent)%",
+              systemImage: "battery.25percent")
+            .font(.footnote.weight(.semibold)).foregroundStyle(Palette.amber)
+            .lineLimit(1).minimumScaleFactor(0.8)
+            .frame(maxWidth: .infinity, minHeight: 28)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Plug in this iPhone first. " + readiness.gateDetail())
+            .accessibilityIdentifier("powerGateNotice")
+    }
+}
+
 /// A destructive action that runs only after a 2-second press. VoiceOver users
 /// get it as an ordinary action, which already needs a deliberate double tap.
 struct HoldToConfirmButton: View {
     let title: String
+    var tint = RestartGate.red
     var duration = 2.0
     var accessibilityID = "holdToConfirm"
     let action: () -> Void
@@ -62,16 +120,16 @@ struct HoldToConfirmButton: View {
 
     var body: some View {
         Text(holding ? "Keep holding…" : title)
-            .font(.headline).foregroundStyle(RestartGate.red)
+            .font(.headline).foregroundStyle(tint)
             .multilineTextAlignment(.center)
             .lineLimit(typeSize.isAccessibilitySize ? nil : 1).minimumScaleFactor(0.8)
             .padding(.horizontal, 12)
             .frame(maxWidth: .infinity, minHeight: 54)
             .background(alignment: .leading) {
-                GeometryReader { geometry in Rectangle().fill(RestartGate.red.opacity(0.22)).frame(width: geometry.size.width * progress) }
+                GeometryReader { geometry in Rectangle().fill(tint.opacity(0.22)).frame(width: geometry.size.width * progress) }
             }
             .clipShape(RoundedRectangle(cornerRadius: 18))
-            .overlay(RoundedRectangle(cornerRadius: 18).stroke(RestartGate.red.opacity(0.6)))
+            .overlay(RoundedRectangle(cornerRadius: 18).stroke(tint.opacity(0.6)))
             .contentShape(RoundedRectangle(cornerRadius: 18))
             .onLongPressGesture(minimumDuration: duration, maximumDistance: 30) {
                 holding = false; progress = 0; if isEnabled { action() }

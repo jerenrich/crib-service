@@ -2694,6 +2694,66 @@ final class AppModelTests: XCTestCase {
         await fixture.model.requestMonitoring(true)
         XCTAssertNotNil(fixture.model.pendingMonitoringCommand)
     }
+    @MainActor func testParentStartOnALowListenerBatteryNeedsTheHold() async throws {
+        let fixture = try Fixture(); fixture.model.selectRole(.parent)
+        var status = ParentStatus(paired: true, configuration: MonitoringConfiguration())
+        // Standby: heartbeats arrive but monitoring is off, so `parentOnline` is false.
+        status.lastHeartbeat = fixture.time.now; status.monitoring = false
+        status.batteryLevel = 0.05; status.powerConnected = false
+        await fixture.backend.setStatus(status); await fixture.model.refreshParent()
+        // 5% is short of 20% at the end of any sleep, night or nap.
+        XCTAssertNotNil(fixture.model.powerGate(at: fixture.time.now))
+        let before = await fixture.backend.monitoringRequests.count
+        await fixture.model.requestMonitoring(true)
+        XCTAssertNil(fixture.model.pendingMonitoringCommand)
+        let gated = await fixture.backend.monitoringRequests.count
+        XCTAssertEqual(gated, before, "Nothing is sent without the hold")
+        XCTAssertTrue(fixture.model.log.lines.contains { $0.contains("monitoring_command phase=gated role=parent enabled=true") })
+        // The restart hold alone does not pass the battery gate.
+        await fixture.model.requestMonitoring(true, ignoringRestartGate: true)
+        XCTAssertNil(fixture.model.pendingMonitoringCommand)
+        await fixture.model.requestMonitoring(true, ignoringPowerGate: true)
+        let sent = await fixture.backend.monitoringRequests
+        XCTAssertEqual(sent.dropFirst(before).map(\.0), [true])
+    }
+    @MainActor func testParentPowerGateLiftsWhenTheListenerIsPluggedInOrItsStatusIsStale() async throws {
+        let fixture = try Fixture(); fixture.model.selectRole(.parent)
+        var status = ParentStatus(paired: true, configuration: MonitoringConfiguration())
+        status.lastHeartbeat = fixture.time.now; status.monitoring = false
+        status.batteryLevel = 0.05; status.powerConnected = true
+        await fixture.backend.setStatus(status); await fixture.model.refreshParent()
+        XCTAssertNil(fixture.model.powerGate(at: fixture.time.now), "Plugged in never gates")
+        status.powerConnected = false; status.lastHeartbeat = fixture.time.now.addingTimeInterval(-600)
+        await fixture.backend.setStatus(status); await fixture.model.refreshParent()
+        XCTAssertNil(fixture.model.powerGate(at: fixture.time.now), "An old report is not a current battery level")
+        await fixture.model.requestMonitoring(true)
+        XCTAssertNotNil(fixture.model.pendingMonitoringCommand)
+    }
+    @MainActor func testListenerStartOnALowBatteryNeedsTheHoldButARemoteStartDoesNot() async throws {
+        let fixture = try Fixture()
+        fixture.model.batteryLevel = 0.05; fixture.model.powerConnected = false; fixture.model.powerObserved = true
+        XCTAssertNotNil(fixture.model.powerGate(at: fixture.time.now))
+        await fixture.model.start()
+        XCTAssertFalse(fixture.model.monitoring)
+        XCTAssertTrue(fixture.model.log.lines.contains { $0.contains("monitoring_command phase=gated role=listener enabled=true") })
+        await fixture.model.start(ignoringPowerGate: true)
+        XCTAssertTrue(fixture.model.monitoring)
+        fixture.model.stop()
+
+        // The Parent's command already passed the Parent's gate.
+        let remote = try Fixture()
+        remote.model.batteryLevel = 0.05; remote.model.powerConnected = false; remote.model.powerObserved = true
+        await remote.model.start(remote: true)
+        XCTAssertTrue(remote.model.monitoring)
+        remote.model.stop()
+    }
+    @MainActor func testListenerWithUnknownPowerIsNotGated() async throws {
+        let fixture = try Fixture()
+        fixture.model.batteryLevel = nil; fixture.model.powerObserved = false
+        XCTAssertNil(fixture.model.powerGate(at: fixture.time.now))
+        fixture.model.batteryLevel = 0.05; fixture.model.powerConnected = true; fixture.model.powerObserved = true
+        XCTAssertNil(fixture.model.powerGate(at: fixture.time.now))
+    }
     @MainActor func testCribOpenOnAListenerWithoutAPasscodeCountsAsUnlocked() async throws {
         let fixture = try Fixture(automaticallyStart: true)
         fixture.model.passcodeSetOverride = false; fixture.model.applicationActiveOverride = true
