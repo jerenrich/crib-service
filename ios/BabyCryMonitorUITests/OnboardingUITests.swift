@@ -252,7 +252,8 @@ final class OnboardingUITests: XCTestCase {
         for _ in 0..<4 { if timing.isHittable { break }; app.swipeUp() }
         timing.tap()
         XCTAssertTrue(app.navigationBars["Alert timing"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["The timer counts from the start of sustained loud sound, including the initial sound check. Brief noises are filtered out."].exists)
+        // The observation-window footer explains both detectors; match its stable opening so threshold wording can change.
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label BEGINSWITH %@", "After a full observation window, either detector can alert")).firstMatch.exists)
         let window = app.sliders["quickAlertDuration"]
         XCTAssertTrue(window.waitForExistence(timeout: 5))
         setSlider(window, stop: 2, in: ["5 sec", "10 sec", "30 sec", "1 min", "2 min", "3 min", "5 min", "10 min"])
@@ -418,6 +419,27 @@ final class OnboardingUITests: XCTestCase {
         hold.press(forDuration: 2.5)
         XCTAssertTrue(app.buttons["Pause Monitoring"].waitForExistence(timeout: 5) || app.buttons["nightstandMonitoringControl"].label.contains("Pause"))
         XCTAssertFalse(app.descendants(matching: .any)["powerGateNotice"].exists)
+    }
+
+    @MainActor func testRestartNoticeKeepsTheChartHeightWhetherMonitoringOrNot() {
+        let app = XCUIApplication()
+        var heights: [String: CGFloat] = [:]
+        for (name, extra) in [("standby", ["--uitesting-standby"]), ("monitoring", [])] {
+            app.launchArguments = ["--uitesting-reset", "--uitesting-offline", "--uitesting-live-sound", "--uitesting-restart-soon"] + extra
+            app.launch()
+            let notice = app.descendants(matching: .any)["restartGateNotice"].firstMatch
+            XCTAssertTrue(notice.waitForExistence(timeout: 5), "\(name): the restart notice shows")
+            XCTAssertTrue(notice.label.contains(name == "monitoring" ? "Unlock it so monitoring doesn't stop then." : "Unlock it first, then start monitoring here."), name)
+            let panel = app.descendants(matching: .any)["nightstandSoundPanel"].firstMatch
+            XCTAssertTrue(panel.waitForExistence(timeout: 5))
+            heights[name] = panel.frame.height
+            let control = app.buttons.matching(identifier: "nightstandMonitoringControl").firstMatch
+            XCTAssertTrue(name == "monitoring" ? control.label.hasPrefix("Pause") : control.label.hasPrefix("Hold to start now, until "), "\(name): \(control.label)")
+            let shot = XCTAttachment(screenshot: app.screenshot())
+            shot.name = "Restart notice, \(name)"; shot.lifetime = .keepAlways; add(shot)
+            app.terminate()
+        }
+        XCTAssertEqual(heights["standby"], heights["monitoring"], "Starting or pausing near the restart must not resize the chart")
     }
 
     @MainActor func testLiveReadingsOfferPauseBeforeListenerStatusRefreshes() {
@@ -664,7 +686,8 @@ final class OnboardingUITests: XCTestCase {
         screenshot.name = "Parent monitoring failure"; screenshot.lifetime = .keepAlways; add(screenshot)
         warning.buttons["OK"].tap()
         XCTAssertTrue(app.staticTexts["Monitoring not confirmed"].exists)
-        XCTAssertTrue(app.buttons["Pause Monitoring"].isEnabled)
+        // Unconfirmed status offers "Pause (unconfirmed)" so alerts can still be cancelled.
+        XCTAssertTrue(app.buttons["nightstandPauseUnconfirmed"].isEnabled, "Cancelling alerts must remain available")
         XCTAssertEqual(chart.frame.minY, initialChartFrame.minY, accuracy: 1)
         XCTAssertEqual(chart.frame.height, initialChartFrame.height, accuracy: 1)
         let instruction = app.descendants(matching: .any)["nurseryMonitoringInstruction"].firstMatch
@@ -682,7 +705,7 @@ final class OnboardingUITests: XCTestCase {
         XCTAssertTrue(app.navigationBars["Monitoring details"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "could not be started or verified")).firstMatch.exists)
         app.buttons["Done"].tap()
-        XCTAssertTrue(app.buttons["Pause Monitoring"].isEnabled)
+        XCTAssertTrue(app.buttons["nightstandPauseUnconfirmed"].isEnabled, "Cancelling alerts must remain available")
         let stableScreen = XCTAttachment(screenshot: app.screenshot())
         stableScreen.name = "Compact monitoring warning"; stableScreen.lifetime = .keepAlways; add(stableScreen)
     }
@@ -770,14 +793,14 @@ final class OnboardingUITests: XCTestCase {
         let listener = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Listen to Baby")).firstMatch
         XCTAssertTrue(listener.waitForExistence(timeout: 5)); listener.tap()
         XCTAssertTrue(app.buttons["Pair with Parent"].waitForExistence(timeout: 5))
-        XCTAssertFalse(app.alerts["Attention needed"].exists)
+        assertNoAttentionAlert(app)
         XCTAssertFalse(app.buttons["Start Monitoring"].exists)
         XCTAssertFalse(app.buttons["Send test push"].exists)
         app.launchArguments = ["--uitesting-offline"]; app.terminate(); app.launch()
         XCTAssertTrue(app.staticTexts["nightstandState"].waitForExistence(timeout: 5))
         XCTAssertEqual(app.staticTexts["nightstandState"].label, "Not paired")
         XCTAssertTrue(app.buttons["Pair with Parent"].exists)
-        XCTAssertFalse(app.alerts["Attention needed"].exists)
+        assertNoAttentionAlert(app)
         XCTAssertFalse(app.buttons["Check room sound"].exists)
         app.buttons["Settings"].tap()
         XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
@@ -865,6 +888,14 @@ final class OnboardingUITests: XCTestCase {
                        withVelocity: 150, thenHoldForDuration: 0.3)
         }
         XCTAssertEqual(slider.value as? String, labels[stop], slider.debugDescription)
+    }
+    /// Names the app error. An unsigned build (CODE_SIGNING_ALLOWED=NO) cannot use the
+    /// Keychain, so the app reports missing device credentials here.
+    @MainActor private func assertNoAttentionAlert(_ app: XCUIApplication, file: StaticString = #filePath, line: UInt = #line) {
+        let alert = app.alerts["Attention needed"]
+        guard alert.exists else { return }
+        let message = alert.staticTexts.allElementsBoundByIndex.map(\.label).joined(separator: " | ")
+        XCTFail("Unexpected \"Attention needed\" alert: \(message). If it reports a missing Keychain entitlement, run UI tests with simulator signing on (no CODE_SIGNING_ALLOWED=NO).", file: file, line: line)
     }
     @MainActor private func scrollDown(in element: XCUIElement) {
         element.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8))

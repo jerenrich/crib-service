@@ -22,6 +22,8 @@ enum RestartGate {
 struct RestartGateNotice: View {
     let restartAt: Date
     let now: Date
+    /// Already monitoring: the restart would stop it, and an unlock postpones the restart.
+    var monitoring = false
 
     var body: some View {
         let overdue = restartAt <= now
@@ -32,7 +34,7 @@ struct RestartGateNotice: View {
                 Text(overdue ? "The nursery iPhone needs unlocking. iOS may restart it at any time."
                      : "The nursery iPhone needs unlocking. iOS restarts it around \(RestartGate.clock(restartAt)).")
                     .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
-                Text("Unlock it first, then start monitoring here.")
+                Text(monitoring ? "Unlock it so monitoring doesn't stop then." : "Unlock it first, then start monitoring here.")
                     .font(.subheadline).foregroundStyle(Color(red: 1, green: 0.8, blue: 0.8))
             }
             .fixedSize(horizontal: false, vertical: true)
