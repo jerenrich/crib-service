@@ -205,7 +205,7 @@ import UIKit
     @ObservationIgnored private let tracksInactivityRestart: Bool
     @ObservationIgnored private var protectedDataObservers: [NSObjectProtocol] = []
     @ObservationIgnored private var deviceConditionObservers: [NSObjectProtocol] = []
-    @ObservationIgnored private var powerObserved = false
+    @ObservationIgnored var powerObserved = false
     @ObservationIgnored private var reportedMonitoringCommand: UUID?
     private static let inactivityRestartKey = "inactivityRestart"
     private struct HeartbeatRequest {
@@ -533,6 +533,11 @@ import UIKit
             }
             if ProcessInfo.processInfo.arguments.contains("--uitesting-snoozed") { status.alertsMutedUntil = now.addingTimeInterval(60) }
             if ProcessInfo.processInfo.arguments.contains("--uitesting-restart-soon") { status.listenerRestartAt = now.addingTimeInterval(15 * 3600) }
+            if ProcessInfo.processInfo.arguments.contains("--uitesting-low-battery") {
+                // 10% is short of 20% at the end of any sleep, night or nap.
+                status.batteryLevel = 0.1; status.powerConnected = false
+                if role == .listener { batteryLevel = 0.1; powerConnected = false; powerObserved = true }
+            }
             if role == .parent { parentStatus = status }
             else { listenerPairStatus = status; listenerPairStatusReceivedAt = now }
             if paused && role == .parent {
@@ -611,7 +616,13 @@ import UIKit
     }
     var listenerPowerReadiness: ListenerPowerReadiness {
         ListenerPowerReadiness(batteryLevel: parentStatus?.batteryLevel, powerConnected: parentStatus?.powerConnected,
-                               fresh: parentOnline, now: now)
+                               fresh: listenerPowerFresh(at: now), now: now)
+    }
+    /// The Listener sends heartbeats in Standby too, so its power report is
+    /// current before monitoring starts (`parentOnline` needs monitoring).
+    private func listenerPowerFresh(at date: Date) -> Bool {
+        guard let last = parentStatus?.lastHeartbeat else { return false }
+        return (-5...150).contains(date.timeIntervalSince(last))
     }
     var recentConfirmedTest: RemoteAlert? {
         parentStatus?.alerts?.first {
@@ -828,8 +839,13 @@ import UIKit
         }
     }
     static let listenerAlreadyPairedMessage = "This nursery iPhone is already paired with a Parent iPhone. To add another parent, open Caregivers & duty on that Parent iPhone and create a partner invitation."
-    func start(remote: Bool = false, deadline: Date? = nil, commandID: UUID? = nil) async {
+    func start(remote: Bool = false, deadline: Date? = nil, commandID: UUID? = nil, ignoringPowerGate: Bool = false) async {
         guard !starting, !monitoring, !recoveringAudio, !calibrationActive, !managingDevice, role == .listener else { return }
+        // A Parent's command passed its own gate; here the screen offers only the hold.
+        if !remote, !ignoringPowerGate, paired, powerGate(at: currentTime()) != nil {
+            now = currentTime()
+            log.monitoringCommand(phase: "gated", role: "listener", enabled: true); return
+        }
         if !remote { controlGeneration += 1 }
         let control = controlGeneration
         let revision = environmentRevision, generation = settingsGeneration
@@ -1023,11 +1039,24 @@ import UIKit
         guard let restart = listenerRestartAt, restart.timeIntervalSince(date) < Self.restartGateWindow else { return nil }
         return restart
     }
-    func requestMonitoring(_ enabled: Bool, ignoringRestartGate: Bool = false) async {
+    /// The battery Start gate, on both phones: while the Listener is on battery
+    /// and estimated below 20% by the end of the sleep (07:00, or a 2-hour
+    /// daytime nap), Start becomes a deliberate hold
+    /// (`start(ignoringPowerGate: true)`, `requestMonitoring(true, ignoringPowerGate: true)`).
+    /// Unknown power status does not gate: the Parent then has no fresh status
+    /// to start from, and a real iPhone always reports its battery.
+    func powerGate(at date: Date) -> ListenerPowerReadiness? {
+        let readiness = role == .listener
+            ? ListenerPowerReadiness(batteryLevel: batteryLevel, powerConnected: powerObserved ? powerConnected : nil, fresh: true, now: date)
+            : ListenerPowerReadiness(batteryLevel: parentStatus?.batteryLevel, powerConnected: parentStatus?.powerConnected, fresh: listenerPowerFresh(at: date), now: date)
+        return readiness.needsPower ? readiness : nil
+    }
+    func requestMonitoring(_ enabled: Bool, ignoringRestartGate: Bool = false, ignoringPowerGate: Bool = false) async {
         guard role == .parent, paired, !requestingMonitoring, !managingDevice else { return }
-        if enabled, !ignoringRestartGate, restartGateAt != nil {
-            // The screen offers only the hold near the restart; refuse anything else.
-            // A screen a second behind redraws now with the notice and the hold.
+        if enabled, (!ignoringRestartGate && restartGateAt != nil) || (!ignoringPowerGate && powerGate(at: currentTime()) != nil) {
+            // The screen offers only the hold near the restart or on a low battery;
+            // refuse anything else. A screen a second behind redraws now with the
+            // notice and the hold.
             now = currentTime()
             log.monitoringCommand(phase: "gated", role: "parent", enabled: true); return
         }
@@ -1682,7 +1711,10 @@ import UIKit
         if ProcessInfo.processInfo.arguments.contains("--uitesting-live-sound") && !ProcessInfo.processInfo.arguments.contains("--uitesting-chart-paused") && !ProcessInfo.processInfo.arguments.contains("--uitesting-live-once") { seedLiveSoundFrameForUITest() }
         #endif
         batteryLevel = device.batteryLevel >= 0 ? Double(device.batteryLevel) : nil
-        let powered = device.batteryState == .charging || device.batteryState == .full
+        var powered = device.batteryState == .charging || device.batteryState == .full
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--uitesting-low-battery") { batteryLevel = 0.1; powered = false; powerObserved = true }
+        #endif
         // The first reading after launch is the starting state, not a change: a
         // relaunch on the charger must not add "connected to power" to the timeline.
         if powerObserved, powerConnected != powered, role == .listener, paired {

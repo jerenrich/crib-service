@@ -25,6 +25,9 @@ struct NightstandView: View {
     @ScaledMetric(relativeTo: .body) private var parentReservedHeightTwoCaregivers: CGFloat = 590
     /// The restart notice above Start (`RestartGateNotice`), with its spacing.
     @ScaledMetric(relativeTo: .body) private var restartGateNoticeHeight: CGFloat = 104
+    /// The battery notice above Start (`PowerGateNotice`), with its spacing:
+    /// up to three lines of text.
+    @ScaledMetric(relativeTo: .body) private var powerGateNoticeHeight: CGFloat = 96
     /// Everything on the Listener screen except the status ring, at standard text
     /// size, with an 84 pt sound panel and the regular 14 pt spacing.
     @ScaledMetric(relativeTo: .body) private var listenerReservedHeight: CGFloat = 443
@@ -33,11 +36,20 @@ struct NightstandView: View {
     /// A short screen, such as an iPhone SE, tightens the spacing and then shrinks
     /// the ring so the live chart keeps its room. Like the Parent's panel, this
     /// follows the screen size, not the content.
-    private var listenerShort: Bool { listenerHeight < listenerReservedHeight + 200 }
+    /// The battery notice takes room from the ring, so Start stays on screen.
+    /// Where even the smallest ring leaves no room for it, as on an iPhone SE,
+    /// a one-line notice takes the activity summary's place instead.
+    private var listenerCompactPowerNotice: Bool {
+        powerGate != nil && listenerHeight < listenerReservedHeight + powerGateNoticeHeight + 140 - 7 * 4
+    }
+    private var listenerReserved: CGFloat {
+        listenerReservedHeight + (powerGate != nil && !listenerCompactPowerNotice ? powerGateNoticeHeight : 0)
+    }
+    private var listenerShort: Bool { listenerHeight < listenerReserved + 200 }
     private var listenerSpacing: CGFloat { listenerShort ? 10 : 14 }
     private var listenerRingSize: CGFloat {
         guard listenerShort else { return 200 }
-        return min(200, max(140, listenerHeight - listenerReservedHeight + 7 * 4))
+        return min(200, max(140, listenerHeight - listenerReserved + 7 * 4))
     }
     private var hasTwoCaregivers: Bool { model.caregiverDuty?.caregivers.count == 2 }
 
@@ -74,6 +86,13 @@ struct NightstandView: View {
               model.activeAlert == nil, snoozedUntil == nil,
               ![.connectionLost, .unavailable].contains(model.parentMonitoringDisplayState) else { return nil }
         return model.restartGate(at: model.now)
+    }
+    /// The battery gate, on both phones, wherever Start itself would be offered.
+    private var powerGate: ListenerPowerReadiness? {
+        guard model.paired, !monitoringActive, !busy, !parentStartUnavailable,
+              model.activeAlert == nil, snoozedUntil == nil,
+              listener || ![.connectionLost, .unavailable].contains(model.parentMonitoringDisplayState) else { return nil }
+        return model.powerGate(at: model.now)
     }
     private var currentState: CryState? { listener ? model.state : soundLive ? frame?.state : nil }
     private var listenerAlertFailed: Bool {
@@ -358,6 +377,7 @@ struct NightstandView: View {
                         chips
                         soundPanel(chartHeight: 100)
                         NurserySoundButton { soundsPresented = true }
+                        if let power = powerGate { PowerGateNotice(readiness: power, listener: true) }
                         actions
                         disclaimer
                     }
@@ -441,7 +461,7 @@ struct NightstandView: View {
     /// It follows the screen size rather than the content, so the chart keeps
     /// its place while the status text above it changes.
     private func parentSoundPanelHeight(available: CGFloat) -> CGFloat {
-        let reserved = (hasTwoCaregivers ? parentReservedHeightTwoCaregivers : parentReservedHeight) + (parentRestartGate != nil ? restartGateNoticeHeight : 0)
+        let reserved = (hasTwoCaregivers ? parentReservedHeightTwoCaregivers : parentReservedHeight) + (parentRestartGate != nil ? restartGateNoticeHeight : 0) + (powerGate != nil ? powerGateNoticeHeight : 0)
         return min(260, max(hasTwoCaregivers ? 80 : 84, available - reserved))
     }
 
@@ -450,10 +470,14 @@ struct NightstandView: View {
             header
             registrationWarning
             timedHero.padding(.top, listenerShort ? 0 : 4)
-            activitySummary.padding(.top, -listenerSpacing + 4)
+            Group {
+                if listenerCompactPowerNotice, let power = powerGate { PowerGateLine(readiness: power) } else { activitySummary }
+            }
+            .padding(.top, -listenerSpacing + 4)
             chips
             soundPanel().frame(minHeight: 60, maxHeight: .infinity)
             NurserySoundButton { soundsPresented = true }
+            if let power = powerGate, !listenerCompactPowerNotice { PowerGateNotice(readiness: power, listener: true) }
             actions
             disclaimer
         }
@@ -476,6 +500,7 @@ struct NightstandView: View {
             timingSummary
             NurserySoundButton { soundsPresented = true }
             if let restart = parentRestartGate { RestartGateNotice(restartAt: restart, now: model.now) }
+            if let power = powerGate { PowerGateNotice(readiness: power, listener: false) }
             actions
             if !hasTwoCaregivers { disclaimer }
         }
@@ -997,23 +1022,20 @@ struct NightstandView: View {
             } else if parentStartUnavailable {
                 NurseryMonitoringInstruction()
                 secondaryMonitoringControl
-            } else if let restart = parentRestartGate {
-                HoldToConfirmButton(title: RestartGate.holdTitle(restartAt: restart, now: model.now), accessibilityID: "nightstandMonitoringControl") {
-                    Task { await model.requestMonitoring(true, ignoringRestartGate: true) }
+            } else if parentRestartGate != nil || powerGate != nil {
+                HoldToConfirmButton(title: PowerGate.holdTitle(restartAt: parentRestartGate, now: model.now),
+                                    tint: parentRestartGate != nil ? RestartGate.red : Palette.amber,
+                                    accessibilityID: "nightstandMonitoringControl") {
+                    if listener { Task { await model.start(ignoringPowerGate: true) } }
+                    else { Task { await model.requestMonitoring(true, ignoringRestartGate: true, ignoringPowerGate: true) } }
                 }
                 .disabled(model.managingDevice)
+                if listener && (standby || model.recoveringAudio) { stopMicrophoneButton }
             } else if !monitoringActive && !busy {
                 Button(action: toggleMonitoring) { actionLabel(controlTitle, icon: "play.fill", style: .primary) }
                     .disabled(model.managingDevice)
                     .accessibilityIdentifier("nightstandMonitoringControl")
-                if listener && (standby || model.recoveringAudio) {
-                    Button { confirmStopMicrophone = true } label: {
-                        actionLabel("Stop microphone", icon: "mic.slash", style: .secondary, compact: !typeSize.isAccessibilitySize)
-                    }
-                    .disabled(model.starting || model.managingDevice)
-                    .accessibilityLabel("Stop microphone")
-                    .accessibilityIdentifier("nightstandStopMicrophone")
-                }
+                if listener && (standby || model.recoveringAudio) { stopMicrophoneButton }
             } else {
                 Button { testConfigurationPresented = true } label: {
                     actionLabel(model.sendingTestPush ? "Sending…" : "Test alert", icon: "testtube.2", style: .secondary)
@@ -1032,6 +1054,15 @@ struct NightstandView: View {
         .frame(minHeight: 56)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("nightstandActions")
+    }
+
+    private var stopMicrophoneButton: some View {
+        Button { confirmStopMicrophone = true } label: {
+            actionLabel("Stop microphone", icon: "mic.slash", style: .secondary, compact: !typeSize.isAccessibilitySize)
+        }
+        .disabled(model.starting || model.managingDevice)
+        .accessibilityLabel("Stop microphone")
+        .accessibilityIdentifier("nightstandStopMicrophone")
     }
 
     /// Pausing must stay available beside other actions, including in unknown states, to cancel repeating alerts.

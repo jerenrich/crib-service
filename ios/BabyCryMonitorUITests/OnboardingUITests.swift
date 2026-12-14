@@ -376,6 +376,50 @@ final class OnboardingUITests: XCTestCase {
         shot.name = "Standby near Listener restart"; shot.lifetime = .keepAlways; add(shot)
     }
 
+    @MainActor func testParentStartOnALowListenerBatteryOffersOnlyTheHold() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--uitesting-reset", "--uitesting-offline", "--uitesting-live-sound", "--uitesting-standby", "--uitesting-low-battery"]
+        app.launch()
+        let notice = app.descendants(matching: .any)["powerGateNotice"].firstMatch
+        XCTAssertTrue(notice.waitForExistence(timeout: 5))
+        XCTAssertTrue(notice.label.contains("Plug in the nursery iPhone first."))
+        XCTAssertTrue(notice.label.contains("On battery at 10%."))
+        let controls = app.buttons.matching(identifier: "nightstandMonitoringControl")
+        XCTAssertEqual(controls.count, 1, "The hold replaces Start; there is no second Start")
+        let hold = controls.firstMatch
+        XCTAssertEqual(hold.label, "Hold to start on battery")
+        XCTAssertTrue(hold.isHittable)
+        XCTAssertTrue(app.windows.firstMatch.frame.contains(hold.frame))
+        XCTAssertGreaterThan(hold.frame.minY, notice.frame.maxY)
+        XCTAssertFalse(app.descendants(matching: .any)["restartGateNotice"].exists)
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = "Parent Standby with low Listener battery"; shot.lifetime = .keepAlways; add(shot)
+    }
+
+    @MainActor func testListenerStartOnALowBatteryOffersTheHoldBesideStopMicrophone() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--uitesting-reset", "--uitesting-offline", "--uitesting-live-sound", "--uitesting-listener",
+            "--uitesting-standby", "--uitesting-low-battery"]
+        app.launch()
+        let notice = app.descendants(matching: .any)["powerGateNotice"].firstMatch
+        XCTAssertTrue(notice.waitForExistence(timeout: 5))
+        XCTAssertTrue(notice.label.contains("Plug in this iPhone first."))
+        let hold = app.buttons["nightstandMonitoringControl"]
+        XCTAssertEqual(hold.label, "Hold to start on battery")
+        XCTAssertTrue(hold.isHittable)
+        XCTAssertTrue(app.windows.firstMatch.frame.contains(hold.frame), "The notice must not push the hold off screen")
+        XCTAssertTrue(app.buttons["nightstandStopMicrophone"].exists)
+        // A tap is not a hold.
+        hold.tap()
+        XCTAssertTrue(notice.exists)
+        XCTAssertEqual(hold.label, "Hold to start on battery")
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = "Listener Standby with low battery"; shot.lifetime = .keepAlways; add(shot)
+        hold.press(forDuration: 2.5)
+        XCTAssertTrue(app.buttons["Pause Monitoring"].waitForExistence(timeout: 5) || app.buttons["nightstandMonitoringControl"].label.contains("Pause"))
+        XCTAssertFalse(app.descendants(matching: .any)["powerGateNotice"].exists)
+    }
+
     @MainActor func testLiveReadingsOfferPauseBeforeListenerStatusRefreshes() {
         let app = XCUIApplication()
         for status in ["--uitesting-standby", "--uitesting-microphone-off", "--uitesting-listener-stale"] {
