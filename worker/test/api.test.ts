@@ -109,12 +109,19 @@ describe('APNs readiness diagnostics',()=>{
  });
 });
 
+// A stopped notice is held for its grace period (stoppedNoticeGraceMs). Record it,
+// then let the grace period pass, so the next flush may send it.
+async function stoppedNoticeDue(){
+ await flushConnections(testEnv);
+ await env.DB.prepare("UPDATE connection_notices SET next_attempt=0 WHERE state='stopped' AND attempts=0").run();
+}
 describe('connection alerts, readiness and replacement',()=>{
  const beat=(listener:TestDevice,monitoring=true,appliedConfiguration=defaultConfiguration)=>({listenerId:listener.deviceId,timestamp:new Date().toISOString(),monitoring,powerConnected:true,state:'quiet',episodes:[],appliedConfiguration});
  async function stale(){await env.DB.prepare('UPDATE heartbeats SET received_at=?').bind(new Date(Date.now()-240000).toISOString()).run();}
  it('does not let a stale concurrent candidate bypass a newer retry backoff',async()=>{
   const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
   await call('listener/heartbeat',listener,beat(listener));await call('listener/heartbeat',listener,beat(listener,false));
+  await stoppedNoticeDue();
   let entered!:()=>void,release!:()=>void;
   const ready=new Promise<void>(r=>{entered=r;}),gate=new Promise<void>(r=>{release=r;});
   const db=interceptDB(async(sql,_args,method,execute)=>{
@@ -134,6 +141,7 @@ describe('connection alerts, readiness and replacement',()=>{
    await call('listener/heartbeat',listener,beat(listener));
    await call('listener/heartbeat',listener,beat(listener,false));
   }
+  await stoppedNoticeDue();
   const start=Date.now();vi.spyOn(Date,'now').mockReturnValue(start);
   vi.mocked(fetch).mockImplementation(async(input,init)=>{
    pushRequests.push({url:String(input),init});
@@ -151,6 +159,7 @@ describe('connection alerts, readiness and replacement',()=>{
  it('does not send a connection warning after a claim reply arrives past its lease',async()=>{
   const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
   await call('listener/heartbeat',listener,beat(listener));await call('listener/heartbeat',listener,beat(listener,false));
+  await stoppedNoticeDue();
   const start=Date.now();vi.spyOn(Date,'now').mockReturnValue(start);
   const db=interceptDB(async(sql,_args,method,execute)=>{
    const result=await execute();
@@ -188,7 +197,7 @@ describe('connection alerts, readiness and replacement',()=>{
   await call('device/push-token',parent,{token:'ab'.repeat(32)});
   await call('listener/heartbeat',listener,beat(listener,false));await flushConnections(testEnv);expect(pushRequests).toHaveLength(0);
   await call('listener/heartbeat',listener,beat(listener));
-  await call('listener/heartbeat',listener,beat(listener,false));mockPush();await flushConnections(testEnv);await flushConnections(testEnv);
+  await call('listener/heartbeat',listener,beat(listener,false));await stoppedNoticeDue();mockPush();await flushConnections(testEnv);await flushConnections(testEnv);
   expect(pushRequests).toHaveLength(1);expect(JSON.parse(String(pushRequests[0].init?.body)).connectionState).toBe('stopped');
  });
  it.each(['parent','listener'] as const)('keeps a deliberate Stop/Pause from the %s quiet and warns again after a new Start',async(role)=>{
@@ -199,7 +208,7 @@ describe('connection alerts, readiness and replacement',()=>{
   expect((await call('monitoring',pair[role],{id:crypto.randomUUID(),enabled:false})).status).toBe(200);
   // Even a stale active heartbeat must not generate an outage after Stop.
   await stale();await flushConnections(testEnv);
-  await call('listener/heartbeat',listener,beat(listener,false));
+  await call('listener/heartbeat',listener,beat(listener,false));await stoppedNoticeDue();
   await flushConnections(testEnv);await flushConnections(testEnv);
   expect(pushRequests).toHaveLength(0);
   expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM connection_notices WHERE status<>'cancelled'").first()).toEqual({n:0});
@@ -207,7 +216,7 @@ describe('connection alerts, readiness and replacement',()=>{
   // A later Start supersedes the Stop; an unexpected stop must still warn.
   await call('monitoring',listener,{id:crypto.randomUUID(),enabled:true});
   await call('listener/heartbeat',listener,beat(listener));await flushConnections(testEnv);
-  await call('listener/heartbeat',listener,beat(listener,false));
+  await call('listener/heartbeat',listener,beat(listener,false));await stoppedNoticeDue();
   mockPush(200,2);await flushConnections(testEnv);
   expect(pushRequests).toHaveLength(2);
   expect(JSON.parse(String(pushRequests[0].init?.body)).connectionState).toBe('stopped');
@@ -215,7 +224,7 @@ describe('connection alerts, readiness and replacement',()=>{
  it.each(['parent','listener'] as const)('cancels queued stopped notices after a deliberate Stop/Pause from the %s',async(role)=>{
   const pair=await paired(),{parent,listener}=pair;
   await call('listener/heartbeat',listener,beat(listener));
-  await call('listener/heartbeat',listener,beat(listener,false));
+  await call('listener/heartbeat',listener,beat(listener,false));await stoppedNoticeDue();
   await flushConnections(testEnv);
   expect(await env.DB.prepare('SELECT status FROM connection_notices').first()).toEqual({status:'blocked'});
   await call('monitoring',pair[role],{id:crypto.randomUUID(),enabled:false});
@@ -230,7 +239,7 @@ describe('connection alerts, readiness and replacement',()=>{
  it('rechecks a deliberate Stop before sending a previously selected stopped notice',async()=>{
   const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
   await call('listener/heartbeat',listener,beat(listener));
-  await call('listener/heartbeat',listener,beat(listener,false));
+  await call('listener/heartbeat',listener,beat(listener,false));await stoppedNoticeDue();
   const db=interceptDB(async(sql,_args,method,execute)=>{
    const result=await execute();
    if(sql.startsWith('SELECT n.id FROM connection_notices')&&method==='all'){
@@ -241,6 +250,28 @@ describe('connection alerts, readiness and replacement',()=>{
   await flushConnections({...testEnv,DB:db});
   expect(await env.DB.prepare('SELECT status FROM connection_notices').first()).toEqual({status:'cancelled'});
   expect(pushRequests).toHaveLength(0);
+ });
+ it('keeps a nursery Pause quiet when its heartbeat reaches the server before the Pause report',async()=>{
+  const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
+  await call('listener/heartbeat',listener,beat(listener));await flushConnections(testEnv);
+  // As seen in production (Dec 2026): the stopped heartbeat lands ~0.4 s before the Pause report.
+  await call('listener/heartbeat',listener,beat(listener,false));await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(0);
+  expect(await env.DB.prepare("SELECT status FROM connection_notices WHERE state='stopped'").first()).toEqual({status:'pending'});
+  expect((await call('monitoring',listener,{id:crypto.randomUUID(),enabled:false})).status).toBe(200);
+  vi.spyOn(Date,'now').mockReturnValue(Date.now()+16000);
+  await flushConnections(testEnv);await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(0);
+  expect(await env.DB.prepare("SELECT status FROM connection_notices WHERE state='stopped'").first()).toEqual({status:'cancelled'});
+ });
+ it('sends the stopped notice once its grace period passes without a Pause',async()=>{
+  const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
+  await call('listener/heartbeat',listener,beat(listener));await flushConnections(testEnv);
+  await call('listener/heartbeat',listener,beat(listener,false));mockPush();await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(0);
+  vi.spyOn(Date,'now').mockReturnValue(Date.now()+16000);
+  await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(1);expect(JSON.parse(String(pushRequests[0].init?.body)).connectionState).toBe('stopped');
  });
  it('uses scheduled checks to warn both devices after three minutes and shares the crying snooze',async()=>{
   const {parent,listener}=await paired();
@@ -572,8 +603,9 @@ describe('connection alerts, readiness and replacement',()=>{
   expect(JSON.parse(String(pushRequests[0].init?.body))).toMatchObject({type:'listener_disconnected',connectionState:'offline'});
   // A real stop still sends the stopped notice.
   await call('listener/heartbeat',listener,beat(listener));await flushConnections(testEnv);
-  await call('listener/heartbeat',listener,beat(listener,false));mockPush();await flushConnections(testEnv);await flushConnections(testEnv);
+  await call('listener/heartbeat',listener,beat(listener,false));await stoppedNoticeDue();mockPush();await flushConnections(testEnv);await flushConnections(testEnv);
   expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM connection_notices WHERE state='stopped'").first()).toEqual({n:1});
+  expect(pushRequests).toHaveLength(2);
  });
  it('stores the Listener unlock report used to predict its inactivity restart',async()=>{
   const {listener}=await paired();
@@ -633,7 +665,7 @@ describe('connection alerts, readiness and replacement',()=>{
   await call('device/push-token',parent,{token:'ab'.repeat(32)});
   await call('device/watch-push-token',parent,{token:'cd'.repeat(32)});
   await call('listener/heartbeat',listener,beat(listener));
-  if(state==='offline')await stale();else await call('listener/heartbeat',listener,beat(listener,false));
+  if(state==='offline')await stale();else{await call('listener/heartbeat',listener,beat(listener,false));await stoppedNoticeDue();}
   mockPush(200,2);await flushConnections(testEnv);
   expect(pushRequests).toHaveLength(2);
   expect(JSON.parse(String(pushRequests[0].init?.body)).connectionState).toBe(state);
@@ -1996,7 +2028,7 @@ describe('configurable reminders and acknowledgement mute',()=>{
   const {parent,listener,event}=await ready();await heartbeat(listener,event);
   await call('alert/acknowledge',parent,{eventId:event.eventId});
   await call('listener/heartbeat',listener,{listenerId:listener.deviceId,timestamp:new Date().toISOString(),monitoring:false,powerConnected:true,state:'quiet',episodes:[]});
-  mockPush();await flushConnections(testEnv);expect(pushRequests).toHaveLength(2);
+  await stoppedNoticeDue();mockPush();await flushConnections(testEnv);expect(pushRequests).toHaveLength(2);
   expect(JSON.parse(String(pushRequests[1].init?.body)).connectionState).toBe('stopped');
  });
 
@@ -4387,7 +4419,7 @@ describe('unexpected Listener monitoring stops',()=>{
   await call('listener/heartbeat',listener,beat(listener,true));await flushConnections(testEnv);
   mockPush();await call('listener/event',listener,failure(listener));
   await call('listener/heartbeat',listener,beat(listener,false));
-  await flushConnections(testEnv);expect(pushRequests).toHaveLength(1);
+  await stoppedNoticeDue();await flushConnections(testEnv);expect(pushRequests).toHaveLength(1);
   expect((await call('monitoring',listener,{id:crypto.randomUUID(),enabled:false})).status).toBe(200);
   vi.spyOn(Date,'now').mockReturnValue(Date.now()+6000);
   expect(await runReminder(testEnv,parent.deviceId)).toBe(false);expect(pushRequests).toHaveLength(1);
