@@ -116,6 +116,12 @@ struct NightstandView: View {
         guard let until = model.alertStatus?.alertsMutedUntil, until > model.now else { return nil }
         return until
     }
+    /// No alert asks for the restart, so the Stopped hero must stay on the main screen.
+    private var listenerNeedsRestart: Bool { listener && model.needsRestart && !model.monitoring }
+    /// The status circle offers Resume only while a restart isn't needed: there
+    /// it would read "Stopped · Resume" and resume alerts, not monitoring.
+    /// Resume alerts stays in the Details sheet.
+    private var circleSnoozedUntil: Date? { listenerNeedsRestart ? nil : snoozedUntil }
 
     // MARK: Status
 
@@ -241,6 +247,10 @@ struct NightstandView: View {
         if !model.paired && !model.monitoring {
             return Hero(title: "Not paired", detail: "Pair with the Parent iPhone to begin.", tone: .inactive, icon: "link")
         }
+        // A snooze must not hide that monitoring stopped.
+        if listenerNeedsRestart {
+            return Hero(title: "Stopped", detail: "Check the microphone before relying on alerts.", tone: .caution, icon: "mic.slash")
+        }
         if let until = snoozedUntil {
             let remaining = max(0, until.timeIntervalSince(date)) / max(1, model.configuration.snoozeDuration)
             return Hero(title: "Alerts snoozed", detail: "Resumes in", tone: .caution,
@@ -250,9 +260,7 @@ struct NightstandView: View {
             return Hero(title: "Standby", detail: "Microphone on · Cry alerts off", tone: .inactive, icon: "pause.circle")
         }
         if !model.monitoring {
-            return model.needsRestart
-                ? Hero(title: "Stopped", detail: "Check the microphone before relying on alerts.", tone: .caution, icon: "mic.slash")
-                : Hero(title: "Stopped", detail: "Ready when you are", tone: .inactive, icon: "mic.slash")
+            return Hero(title: "Stopped", detail: "Ready when you are", tone: .inactive, icon: "mic.slash")
         }
         if model.paired, model.connectivity.checked, !model.connectivity.available {
             return Hero(title: "Internet unavailable", detail: "Alerts can't be delivered right now.", tone: .caution, ring: .dashed, icon: "wifi.slash")
@@ -600,7 +608,7 @@ struct NightstandView: View {
                 VStack(spacing: 10) {
                     heroText(value)
                     if !listener { parentHeroControl(value) }
-                    else if snoozedUntil != nil || model.activeAlert != nil { listenerHeroRing(value) }
+                    else if circleSnoozedUntil != nil || model.activeAlert != nil { listenerHeroRing(value) }
                 }
             } else {
                 heroRing(value)
@@ -665,7 +673,7 @@ struct NightstandView: View {
     }
 
     @ViewBuilder private func listenerHeroRing(_ hero: Hero) -> some View {
-        if let until = snoozedUntil {
+        if let until = circleSnoozedUntil {
             Button { Task { await model.resumeAlerts(until: until) } } label: {
                 listenerAlertCircle(hero, title: model.resumingAlerts ? "Resuming…" : "Resume", icon: "play.fill")
             }
@@ -688,12 +696,12 @@ struct NightstandView: View {
 
     private func listenerAlertCircle(_ hero: Hero, title: String, icon: String) -> some View {
         ZStack {
-            StatusRing(fill: snoozedUntil == nil ? .full : hero.ring, color: Palette.amber, glow: snoozedUntil == nil)
+            StatusRing(fill: circleSnoozedUntil == nil ? .full : hero.ring, color: Palette.amber, glow: circleSnoozedUntil == nil)
             VStack(spacing: ringSize >= 200 ? 6 : 3) {
                 Image(systemName: icon).font(ringSize >= 200 ? .title2 : .title3).accessibilityHidden(true)
                 heroTitle(hero).font(.subheadline.weight(.medium)).lineLimit(2).minimumScaleFactor(0.85)
                 Text(title).font(.system(ringSize >= 200 ? .title : .title2, design: .rounded).weight(.semibold))
-                if snoozedUntil != nil {
+                if circleSnoozedUntil != nil {
                     heroDetail(hero).font(.footnote).foregroundStyle(Palette.muted)
                 } else {
                     Text(spokenDuration(model.configuration.snoozeDuration)).font(.subheadline)

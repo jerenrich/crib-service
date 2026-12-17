@@ -52,6 +52,29 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(fixture.model.snapshot.timelineEvents.first { $0.kind == "monitoring_unverified" }?.occurredAt, saved.lastDetectionAt)
     }
 
+    /// The Stopped hero already asks for a restart, so opening the app shows no alert.
+    @MainActor func testRelaunchNeedingRestartShowsNoAlertOnForeground() async throws {
+        var saved = SessionSnapshot()
+        saved.wasMonitoring = true
+        saved.lastObservedAt = Date().addingTimeInterval(-60)
+        let fixture = try Fixture(snapshotData: JSONEncoder().encode(saved))
+        XCTAssertEqual(fixture.model.role, .listener)
+        fixture.model.setAppActive(true); await fixture.model.foreground()
+        XCTAssertTrue(fixture.model.needsRestart)
+        XCTAssertNil(fixture.model.error)
+    }
+
+    /// Opening the app keeps the reason monitoring stopped instead of a generic message.
+    @MainActor func testForegroundKeepsTheSpecificFailureMessage() async throws {
+        let fixture = try Fixture()
+        await fixture.model.start()
+        let message = "Microphone unavailable. Open the app to restart monitoring."
+        fixture.audio.onStatus?(.failed(message))
+        fixture.model.setAppActive(true); await fixture.model.foreground()
+        XCTAssertTrue(fixture.model.needsRestart)
+        XCTAssertEqual(fixture.model.error, message)
+    }
+
     @MainActor func testVolumeLossAllowsANewClassifierAlertAndPersistsItsSuspensionTime() async throws {
         let fixture = try Fixture()
         await fixture.model.start()

@@ -2745,7 +2745,6 @@ import UIKit
         if credential == nil { loadCredential() }
         // Polling is foreground work. The app can leave the foreground while registration is pending.
         if role == .parent { await notifications.register(); if appActive { await refreshParent() } }
-        if role == .listener && needsRestart && !monitoring && !starting && !recoveringAudio { error = "Monitoring needs to be restarted. Check the microphone and tap Start Monitoring." }
     }
 
     private var watchAcknowledgementsKey: String { "watchAcknowledgements|\(backendURL)|\(credential?.deviceId.uuidString ?? "none")" }
