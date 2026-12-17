@@ -10,3 +10,8 @@ export const connectionAlertDelays=Array.from({length:20},(_,i)=>(i+1)*60);
 export const outageAlertCutoffSQL=(device='d')=>`strftime('%Y-%m-%dT%H:%M:%fZ',(?-${device}.connection_alert_delay*1000)/1000.0,'unixepoch')`;
 /** Milliseconds of silence before a Listener counts as offline for this Parent. */
 export const offlineAfterMs=(delaySeconds:number)=>Math.min(offlineDetectionMs,delaySeconds*1000);
+/** A stopped notice waits this long before its first send. A Pause on the nursery
+ * iPhone uploads its heartbeat and its Pause report separately, and the heartbeat
+ * often lands first (by ~0.4 s in Dec 2026); dispatch rechecks for a person's Stop
+ * or Pause, so the wait keeps a deliberate Pause quiet. */
+export const stoppedNoticeGraceMs=15000;
