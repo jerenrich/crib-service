@@ -64,6 +64,17 @@ final class AppModelTests: XCTestCase {
         XCTAssertNil(fixture.model.error)
     }
 
+    /// Opening the app keeps the reason monitoring stopped instead of a generic message.
+    @MainActor func testForegroundKeepsTheSpecificFailureMessage() async throws {
+        let fixture = try Fixture()
+        await fixture.model.start()
+        let message = "Microphone unavailable. Open the app to restart monitoring."
+        fixture.audio.onStatus?(.failed(message))
+        fixture.model.setAppActive(true); await fixture.model.foreground()
+        XCTAssertTrue(fixture.model.needsRestart)
+        XCTAssertEqual(fixture.model.error, message)
+    }
+
     @MainActor func testVolumeLossAllowsANewClassifierAlertAndPersistsItsSuspensionTime() async throws {
         let fixture = try Fixture()
         await fixture.model.start()

@@ -241,6 +241,10 @@ struct NightstandView: View {
         if !model.paired && !model.monitoring {
             return Hero(title: "Not paired", detail: "Pair with the Parent iPhone to begin.", tone: .inactive, icon: "link")
         }
+        // No alert asks for the restart, so a snooze must not hide that monitoring stopped.
+        if model.needsRestart && !model.monitoring {
+            return Hero(title: "Stopped", detail: "Check the microphone before relying on alerts.", tone: .caution, icon: "mic.slash")
+        }
         if let until = snoozedUntil {
             let remaining = max(0, until.timeIntervalSince(date)) / max(1, model.configuration.snoozeDuration)
             return Hero(title: "Alerts snoozed", detail: "Resumes in", tone: .caution,
@@ -250,9 +254,7 @@ struct NightstandView: View {
             return Hero(title: "Standby", detail: "Microphone on · Cry alerts off", tone: .inactive, icon: "pause.circle")
         }
         if !model.monitoring {
-            return model.needsRestart
-                ? Hero(title: "Stopped", detail: "Check the microphone before relying on alerts.", tone: .caution, icon: "mic.slash")
-                : Hero(title: "Stopped", detail: "Ready when you are", tone: .inactive, icon: "mic.slash")
+            return Hero(title: "Stopped", detail: "Ready when you are", tone: .inactive, icon: "mic.slash")
         }
         if model.paired, model.connectivity.checked, !model.connectivity.available {
             return Hero(title: "Internet unavailable", detail: "Alerts can't be delivered right now.", tone: .caution, ring: .dashed, icon: "wifi.slash")
