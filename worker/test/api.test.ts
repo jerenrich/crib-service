@@ -258,6 +258,9 @@ describe('connection alerts, readiness and replacement',()=>{
   await call('listener/heartbeat',listener,beat(listener,false));await flushConnections(testEnv);
   expect(pushRequests).toHaveLength(0);
   expect(await env.DB.prepare("SELECT status FROM connection_notices WHERE state='stopped'").first()).toEqual({status:'pending'});
+  // The held notice is not shown as a queued alert on the Parent's timeline.
+  const timeline=await (await call('timeline',parent,undefined,'GET')).json() as {events:{kind:string}[]};
+  expect(timeline.events.filter(e=>e.kind==='connection_alert')).toEqual([]);
   expect((await call('monitoring',listener,{id:crypto.randomUUID(),enabled:false})).status).toBe(200);
   vi.spyOn(Date,'now').mockReturnValue(Date.now()+16000);
   await flushConnections(testEnv);await flushConnections(testEnv);
