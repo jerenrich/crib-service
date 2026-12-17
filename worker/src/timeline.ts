@@ -94,8 +94,10 @@ export async function timeline(env:Env,device:Device) {
    GROUP BY episode_id,CASE WHEN delivery_state IS NOT NULL THEN 'both' ELSE push_target END,${silencedStatusSQL},test,disconnected ORDER BY first_at DESC LIMIT 401`)
    .bind(pair.parent_id,pair.listener_id,pair.created_at,new Date(cutoff).toISOString(),new Date(now).toISOString())
    .all<{episode_id:string;push_target:string|null;status:string;test:number;disconnected:number;count:number;first_at:string;last_at:string}>(),
-  env.DB.prepare(`SELECT id,state,status,sent_at,created_at FROM connection_notices WHERE parent_id=? AND listener_id=? AND created_at>=? ORDER BY created_at DESC LIMIT 201`)
-   .bind(pair.parent_id,pair.listener_id,Math.max(pair.created_at,cutoff)).all<{id:string;state:string;status:string;sent_at:string|null;created_at:number}>(),
+  // A notice still in its first hold (stoppedNoticeGraceMs) is not an alert yet: a Pause may cancel it.
+  env.DB.prepare(`SELECT id,state,status,sent_at,created_at FROM connection_notices WHERE parent_id=? AND listener_id=? AND created_at>=?
+   AND NOT (status='pending' AND attempts=0 AND next_attempt>?) ORDER BY created_at DESC LIMIT 201`)
+   .bind(pair.parent_id,pair.listener_id,Math.max(pair.created_at,cutoff),now).all<{id:string;state:string;status:string;sent_at:string|null;created_at:number}>(),
   env.DB.prepare('SELECT received_at,metadata FROM heartbeats WHERE listener_id=?').bind(pair.listener_id).first<{received_at:string;metadata:string}>()
  ]);
  const events:TimelineEvent[]=journal.results.slice(0,1000).map(row=>JSON.parse(row.payload) as TimelineEvent);
