@@ -5,6 +5,7 @@ struct RootView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.scenePhase) private var phase
     @State private var tab = HomeTab.monitor
+    @State private var returnedFromBackground = false
     private enum HomeTab { case monitor, activity, devices }
 
     var body: some View {
@@ -39,9 +40,11 @@ struct RootView: View {
             model.setAppActive(value == .active)
             if value == .active {
                 // Only the Monitor tab says monitoring stopped; no alert asks for the restart.
-                if model.role == .listener, model.needsRestart, !model.monitoring { tab = .monitor }
+                // Control Center, banners and the app switcher only make the app inactive: stay put.
+                if returnedFromBackground, model.role == .listener, model.needsRestart, !model.monitoring { tab = .monitor }
+                returnedFromBackground = false
                 Task { await model.foreground() }
-            } else if value == .background { model.log.record("background") }
+            } else if value == .background { returnedFromBackground = true; model.log.record("background") }
         }
     }
 
