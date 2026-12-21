@@ -559,6 +559,45 @@ describe('connection alerts, readiness and replacement',()=>{
   await call('listener/heartbeat',listener,beat(listener));
   expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM timeline_events WHERE kind='connection_restored'").first()).toEqual({n:1});
  });
+ it('records resumed coverage state after a short recorded connection gap in the same hour',async()=>{
+  vi.useFakeTimers({toFake:['Date']});
+  try {
+   const t0=Date.UTC(2026,11,21,10,10,0);
+   vi.setSystemTime(t0);
+   const {parent,listener}=await paired();
+   await call('connection-alerts',parent,{enabled:true,delaySeconds:60});
+   await call('listener/heartbeat',listener,beat(listener));await flushConnections(testEnv);
+   vi.setSystemTime(t0+75_000);
+   await flushConnections(testEnv);
+   vi.setSystemTime(t0+100_000);
+   await call('listener/heartbeat',listener,beat(listener));
+   vi.setSystemTime(t0+120_000);
+   const page=await (await call('timeline',parent,undefined,'GET')).json() as {events:import('../src/timeline').TimelineEvent[]};
+   const t0ISO=new Date(t0).toISOString(),recoveredISO=new Date(t0+100_000).toISOString();
+   expect(page.events.find(e=>e.kind==='heartbeat_missing')).toMatchObject({occurredAt:new Date(t0+60_000).toISOString(),endAt:t0ISO});
+   expect(page.events.find(e=>e.kind==='connection_restored')).toMatchObject({occurredAt:recoveredISO,endAt:t0ISO});
+   expect(page.events.find(e=>e.kind==='monitoring_observed'&&e.occurredAt===recoveredISO)).toBeDefined();
+   // Detection-paused same-state short gap also records detection_paused_observed on recovery.
+   vi.setSystemTime(t0+200_000);
+   await call('listener/heartbeat',listener,{...beat(listener,false),microphoneActive:true,detectionPaused:'other_audio'});await flushConnections(testEnv);
+   vi.setSystemTime(t0+275_000);
+   await flushConnections(testEnv);
+   vi.setSystemTime(t0+300_000);
+   await call('listener/heartbeat',listener,{...beat(listener,false),microphoneActive:true,detectionPaused:'other_audio'});
+   const pausedPage=await (await call('timeline',parent,undefined,'GET')).json() as {events:import('../src/timeline').TimelineEvent[]};
+   expect(pausedPage.events.find(e=>e.kind==='detection_paused_observed'&&e.occurredAt===new Date(t0+300_000).toISOString())).toBeDefined();
+   // Without a recorded heartbeat_missing (default 3-minute delay), a 100s gap emits neither recovery row nor extra state observation.
+   await call('connection-alerts',parent,{enabled:true,delaySeconds:180});
+   vi.setSystemTime(t0+400_000);
+   await call('listener/heartbeat',listener,beat(listener));await flushConnections(testEnv);
+   vi.setSystemTime(t0+500_000);
+   await call('listener/heartbeat',listener,beat(listener));
+   const quietPage=await (await call('timeline',parent,undefined,'GET')).json() as {events:import('../src/timeline').TimelineEvent[]};
+   expect(quietPage.events.filter(e=>e.occurredAt===new Date(t0+500_000).toISOString())).toHaveLength(0);
+  } finally {
+   vi.useRealTimers();
+  }
+ });
  it('looks for a restored-connection row only after a gap of at least a minute',async()=>{
   const {listener}=await paired();
   await call('listener/heartbeat',listener,beat(listener));
