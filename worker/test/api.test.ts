@@ -324,8 +324,8 @@ describe('connection alerts, readiness and replacement',()=>{
  describe('iOS inactivity restart',()=>{
   const hours=3600_000,utc=(iso:string)=>Date.parse(iso);
   // A zone where the real current time is in waking hours, for end-to-end flushes.
-  const awakeZone=()=>['UTC','Asia/Tokyo','America/New_York','Asia/Kolkata','Pacific/Auckland','America/Los_Angeles','Europe/Berlin']
-   .find(zone=>{const [h,m]=new Intl.DateTimeFormat('en-GB',{timeZone:zone,hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(new Date()).split(':').map(Number);const t=h*60+m;return t>=7*60+40&&t<21*60+20;})!;
+  const awakeZone=(end=21*60+20)=>['UTC','Asia/Tokyo','America/New_York','Asia/Kolkata','Pacific/Auckland','America/Los_Angeles','Europe/Berlin']
+   .find(zone=>{const [h,m]=new Intl.DateTimeFormat('en-GB',{timeZone:zone,hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(new Date()).split(':').map(Number);const t=h*60+m;return t>=7*60+40&&t<end;})!;
   const unlockedAgo=(restartInMs:number,source='observed')=>({lastUnlockAt:new Date(Date.now()-72*hours+restartInMs).toISOString(),lastUnlockSource:source});
   it('schedules warnings in waking hours with a 15-minute margin',()=>{
    const london='Europe/London';
@@ -452,6 +452,7 @@ describe('connection alerts, readiness and replacement',()=>{
    expect(plan('2026-12-01T07:40:00Z',true,true)).toBe('home:1'); // arrival, within 18 h
    expect(plan('2026-12-01T08:40:00Z',true,true,[sent('home:1','2026-12-01T07:40:00Z')])).toBeNull();
    expect(plan('2026-12-01T09:41:00Z',true,true,[sent('home:1','2026-12-01T07:40:00Z')])).toBe('home:2');
+   expect(plan('2026-12-01T11:42:00Z',true,true,[sent('home:2','2026-12-01T09:41:00Z')])).toBe('home:3');
    const three=[sent('home:1','2026-12-01T07:40:00Z'),sent('home:2','2026-12-01T09:41:00Z'),sent('home:3','2026-12-01T11:42:00Z')];
    expect(plan('2026-12-01T18:00:00Z',true,true,three)).toBeNull();
    expect(plan('2026-11-30T21:00:00Z',true,true)).toBeNull(); // more than 18 h ahead
@@ -505,6 +506,54 @@ describe('connection alerts, readiness and replacement',()=>{
    const alert=JSON.parse(String(pushRequests[0].init?.body)).aps.alert;
    expect(alert.title).toMatch(/^Unlock the nursery iPhone before \d\d:\d\d$/);
    expect(alert.body).not.toContain('home Wi-Fi');
+  });
+  async function restartWarningCaregivers(){
+   const {parent,listener}=await paired(),partner=device('parent');await register(partner);
+   const invitation=await (await call('caregivers/invite',parent,{name:'Sam'})).json() as {code:string};
+   expect((await call('caregivers/join',partner,{code:invitation.code,name:'Alex'})).status).toBe(200);
+   const from=(ip:string,path:string,d:TestDevice,body:unknown)=>worker.fetch(new Request(`https://monitor.test/v1/${path}`,{method:'POST',headers:{'content-type':'application/json','CF-Connecting-IP':ip,authorization:`Bearer ${d.deviceId}.${d.secret}`},body:JSON.stringify(body)}),testEnv);
+   const awayToken='ab'.repeat(32),homeToken='cd'.repeat(32),homeIp='203.0.113.5';
+   const registerHomeToken=(token:string)=>from(homeIp,'device/push-token',partner,{token});
+   expect((await from('198.51.100.7','device/push-token',parent,{token:awayToken})).status).toBe(200);
+   expect((await registerHomeToken(homeToken)).status).toBe(200);
+   await env.DB.prepare('UPDATE devices SET time_zone=? WHERE id IN (?,?)').bind(awakeZone(21*60),parent.deviceId,partner.deviceId).run();
+   const unlock=unlockedAgo(2*hours+15*60_000);
+   expect((await from(homeIp,'listener/heartbeat',listener,{...beat(listener),inactivityRestart:unlock})).status).toBe(200);
+   return {listener,partner,awayToken,homeToken,registerHomeToken,restart:new Date(Date.parse(unlock.lastUnlockAt)+72*hours).toISOString(),now:Date.now()};
+  }
+  it.each(['at-home warning','network check-in'])('gives the away caregiver a heads-up after APNs rejects the home token during %s',async(kind)=>{
+   const {partner,awayToken,homeToken,now}=await restartWarningCaregivers();
+   if(kind==='network check-in'){
+    // Past the 15-minute at-home cutoff, but still recent enough to hold back the away warning.
+    await env.DB.prepare('UPDATE devices SET network_v4_at=? WHERE id=?').bind(now-16*60_000,partner.deviceId).run();
+   }
+   pushResponses.push({body:JSON.stringify({reason:'Unregistered'}),status:410});
+   await flushRestartWarnings(testEnv,undefined,now);
+   expect(pushRequests.map(({url})=>url.split('/').at(-1))).toEqual([homeToken]);
+   expect(new Headers(pushRequests[0].init?.headers).get('apns-push-type')).toBe(kind==='at-home warning'?'alert':'background');
+   mockPush();await flushRestartWarnings(testEnv,undefined,now+60_000);
+   expect(pushRequests.map(({url})=>url.split('/').at(-1))).toEqual([homeToken,awayToken]);
+   expect(JSON.parse(String(pushRequests[1].init?.body))).toMatchObject({type:'listener_restart_warning'});
+   expect(JSON.parse(String(pushRequests[1].init?.body)).aps.alert.body).not.toContain('home Wi-Fi');
+  });
+  it.each(['rejected this tick','blocked by an earlier version'])('sends the same at-home warning to a replacement token when %s',async(previous)=>{
+   const {listener,partner,homeToken,registerHomeToken,restart,now}=await restartWarningCaregivers();
+   if(previous==='rejected this tick'){
+    pushResponses.push({body:JSON.stringify({reason:'Unregistered'}),status:410});
+    await flushRestartWarnings(testEnv,undefined,now);
+    expect(pushRequests.map(({url})=>url.split('/').at(-1))).toEqual([homeToken]);
+    expect(JSON.parse(String(pushRequests[0].init?.body)).aps.alert.body).toContain('home Wi-Fi');
+   }else{
+    await env.DB.prepare("INSERT INTO restart_warnings(listener_id,recipient_id,predicted_restart_at,kind,status,created_at) VALUES(?,?,?,'home:1','blocked',?)")
+     .bind(listener.deviceId,partner.deviceId,restart,now).run();
+   }
+   const replacement='ef'.repeat(32);
+   expect((await registerHomeToken(replacement)).status).toBe(200);
+   mockPush();await flushRestartWarnings(testEnv,undefined,now+60_000);
+   expect(pushRequests.at(-1)?.url.split('/').at(-1)).toBe(replacement);
+   expect(JSON.parse(String(pushRequests.at(-1)?.init?.body)).aps.alert.body).toContain('home Wi-Fi');
+   expect((await env.DB.prepare('SELECT kind,status FROM restart_warnings WHERE listener_id=? AND recipient_id=?').bind(listener.deviceId,partner.deviceId).all()).results)
+    .toEqual([{kind:'home:1',status:'sent'}]);
   });
   it('sends a warning again when its claim was abandoned mid-send',async()=>{
    const {parent,listener}=await paired();

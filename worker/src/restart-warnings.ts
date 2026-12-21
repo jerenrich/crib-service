@@ -109,9 +109,10 @@ export function planRestartWarning(input:{now:number;restart:number;timeZone:str
  if(now>=deadline-reminderLeadMs)return has('reminder')?null:'reminder';
  const homeSent=sent.filter(row=>row.kind.startsWith('home:'));
  if(home){
-  if(now<deadline-homeWindowMs||homeSent.length>=maxHomeReminders)return null;
+  const lastSlot=Math.max(0,...homeSent.map(row=>Number(row.kind.slice('home:'.length))));
+  if(now<deadline-homeWindowMs||lastSlot>=maxHomeReminders)return null;
   const last=Math.max(0,...homeSent.map(row=>row.created_at));
-  return now-last>=homeRepeatMs?`home:${homeSent.length+1}` as RestartWarningKind:null;
+  return now-last>=homeRepeatMs?`home:${lastSlot+1}` as RestartWarningKind:null;
  }
  if(someoneHome||homeSent.length||has('heads_up'))return null;
  return dueRestartWarning(now,restart,timeZone)==='heads_up'?'heads_up':null;
@@ -149,7 +150,7 @@ export async function flushRestartWarnings(env:Env,requestId=crypto.randomUUID()
   for(const row of recipients){
    const timeZone=validTimeZone(row.time_zone);if(!timeZone||!row.push_token)continue;
    const sent=(await env.DB.prepare(`SELECT kind,created_at FROM restart_warnings WHERE listener_id=? AND recipient_id=? AND predicted_restart_at=?
-    AND NOT (status='sending' AND created_at<?)`)
+    AND status<>'blocked' AND NOT (status='sending' AND created_at<?)`)
     .bind(listenerId,row.recipient_id,predicted,clock()-staleClaimMs).all<{kind:string;created_at:number}>()).results;
    const kind=planRestartWarning({now,restart,timeZone,home:home.get(row.recipient_id)===true,someoneHome:heldBackByPresence(someoneHome,someoneProbablyHome,now,timeZone),sent});
    // The claim carries the time it is made, not the run's start, so a long run's claims are not born stale.
@@ -162,23 +163,31 @@ export async function flushRestartWarnings(env:Env,requestId=crypto.randomUUID()
     let result:PushResult;
     try{result=await sendNetworkCheckIn(env,row.push_token,latency);}
     catch(error){latency.failure(error);result={status:'retry',reason:error instanceof PushPreparationError?error.code:'apns_configuration'};}
+    if(result.reason==='invalid_device_token')await clearPhoneTokenStatement(env,row.recipient_id,row.push_token).run();
     await recordDiagnostic(env,{requestId,started,operation:'restart_warning',stage:'push',outcome:result.reason??result.status,target:'phone',httpStatus:result.httpStatus,details:latency.details});
    }
   }
  }
  await env.DB.prepare('DELETE FROM restart_warnings WHERE created_at<?').bind(now-7*86400_000).run();
 }
+function clearPhoneTokenStatement(env:Env,recipientId:string,token:string) {
+ return env.DB.prepare('UPDATE devices SET push_token=NULL WHERE id=? AND push_token=?').bind(recipientId,token);
+}
 async function sendWarning(env:Env,requestId:string,row:Row,listenerId:string,predicted:string,kind:RestartWarningKind,restart:number,timeZone:string,now:number) {
+ const claimArgs=[listenerId,row.recipient_id,predicted,kind,now];
  const claimed=await env.DB.prepare(`INSERT INTO restart_warnings(listener_id,recipient_id,predicted_restart_at,kind,status,created_at)
-  VALUES(?,?,?,?,'sending',?) ON CONFLICT(listener_id,recipient_id,predicted_restart_at,kind) DO UPDATE SET created_at=excluded.created_at
-  WHERE restart_warnings.status='sending' AND restart_warnings.created_at<? RETURNING kind`).bind(listenerId,row.recipient_id,predicted,kind,now,now-staleClaimMs).first();
+  VALUES(?,?,?,?,'sending',?) ON CONFLICT(listener_id,recipient_id,predicted_restart_at,kind) DO UPDATE SET status='sending',created_at=excluded.created_at
+  WHERE restart_warnings.status='blocked' OR (restart_warnings.status='sending' AND restart_warnings.created_at<?) RETURNING kind`).bind(...claimArgs,now-staleClaimMs).first();
  if(!claimed||!row.push_token)return;
  const started=Date.now(),latency=new Latency();latency.details.dispatch_source='restart_warning';latency.details.restart_warning=kind.startsWith('home:')?'home':kind as 'heads_up'|'reminder';
  let result:PushResult;
  try{result=await sendRestartWarning(env,row.push_token,kind,restartClock(restart,timeZone),restart,latency);}
  catch(error){latency.failure(error);result={status:'retry',reason:error instanceof PushPreparationError?error.code:'apns_configuration'};}
- // A retryable failure frees the slot for the next minute; anything else is final.
- if(result.status==='retry')await env.DB.prepare('DELETE FROM restart_warnings WHERE listener_id=? AND recipient_id=? AND predicted_restart_at=? AND kind=?').bind(listenerId,row.recipient_id,predicted,kind).run();
- else await env.DB.prepare('UPDATE restart_warnings SET status=? WHERE listener_id=? AND recipient_id=? AND predicted_restart_at=? AND kind=?').bind(result.status,listenerId,row.recipient_id,predicted,kind).run();
+ const claimKey="listener_id=? AND recipient_id=? AND predicted_restart_at=? AND kind=? AND created_at=? AND status='sending'";
+ if(result.reason==='invalid_device_token'||result.status==='retry'){
+  const release=env.DB.prepare(`DELETE FROM restart_warnings WHERE ${claimKey}`).bind(...claimArgs);
+  if(result.reason==='invalid_device_token')await env.DB.batch([clearPhoneTokenStatement(env,row.recipient_id,row.push_token),release]);
+  else await release.run();
+ }else await env.DB.prepare(`UPDATE restart_warnings SET status=? WHERE ${claimKey}`).bind(result.status,...claimArgs).run();
  await recordDiagnostic(env,{requestId,started,operation:'restart_warning',stage:'push',outcome:result.reason??result.status,target:'phone',httpStatus:result.httpStatus,details:latency.details});
 }
