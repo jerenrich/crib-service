@@ -4679,6 +4679,43 @@ describe('two caregiver families',()=>{
   expect((await call('device/push-token',d,{token:letter.repeat(64)})).status).toBe(200);
   expect((await call('device/watch-push-token',d,{token:(letter==='a'?'b':'d').repeat(64)})).status).toBe(200);
  }
+ it.each(['APNs 503','no phone token'])('retries only the original family iPhone alert after %s and Watch acceptance',async(failure)=>{
+  const {parent,listener}=await family(),event=alert(listener),phone='a'.repeat(64),watch='b'.repeat(64);
+  if(failure==='APNs 503'){await tokens(parent,'a');mockPush(503);}
+  else expect((await call('device/watch-push-token',parent,{token:watch})).status).toBe(200);
+  mockPush();
+  expect((await call('listener/event',listener,event)).status).toBe(200);
+  const targets=()=>pushRequests.map(push=>push.url.split('/').at(-1));
+  const firstTargets=failure==='APNs 503'?[phone,watch]:[watch];
+  expect(targets()).toEqual(firstTargets);
+  const retryAt=await env.DB.prepare('SELECT next_attempt FROM events WHERE event_id=?').bind(event.eventId).first<number>('next_attempt');
+  expect(retryAt).not.toBeNull();
+  vi.spyOn(Date,'now').mockReturnValue(retryAt!+1);
+  if(failure==='no phone token')expect((await call('device/push-token',parent,{token:phone})).status).toBe(200);
+  mockPush();
+  await flushPending(testEnv);
+  expect(targets()).toEqual([...firstTargets,phone]);
+  expect(JSON.parse(String(pushRequests.at(-1)?.init?.body))).toMatchObject({eventId:event.eventId,aps:{alert:{title:'Baby is crying'}}});
+  expect(await env.DB.prepare('SELECT status FROM events WHERE event_id=?').bind(event.eventId).first('status')).toBe('sent');
+ });
+ it('keeps family reminders independent of the original iPhone retry after Watch acceptance',async()=>{
+  const {parent,listener}=await family(),event=alert(listener),watch='b'.repeat(64),now=Date.now();
+  vi.spyOn(Date,'now').mockReturnValue(now);
+  expect((await call('device/watch-push-token',parent,{token:watch})).status).toBe(200);
+  mockPush();expect((await call('listener/event',listener,event)).status).toBe(200);
+  vi.mocked(Date.now).mockReturnValue(now+6000);
+  mockPush();expect(await runReminder(testEnv,parent.deviceId)).toBe(true);
+  expect(pushRequests.map(push=>push.url.split('/').at(-1))).toEqual([watch,watch]);
+  const reminder=JSON.parse(String(pushRequests.at(-1)?.init?.body));
+  expect(reminder).toMatchObject({episodeId:event.episodeId,aps:{alert:{title:'Repeat alert · Check on baby'}}});expect(reminder.eventId).not.toBe(event.eventId);
+  expect(await env.DB.prepare('SELECT status FROM events WHERE event_id=?').bind(event.eventId).first('status')).toBe('pending');
+ });
+ it('completes family delivery when the iPhone accepts and no Watch is registered',async()=>{
+  const {parent,listener}=await family();
+  expect((await call('device/push-token',parent,{token:'a'.repeat(64)})).status).toBe(200);
+  mockPush();expect(await (await call('listener/event',listener,alert(listener))).json()).toEqual({status:'sent'});
+  expect(pushRequests).toHaveLength(1);
+ });
  it('joins once, shares nursery configuration, and keeps per-person opt-outs through exclusive role swaps',async()=>{
   const {parent,partner,listener,invitation}=await family();
   const owner=await status(parent),member=await status(partner);

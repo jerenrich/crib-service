@@ -196,10 +196,16 @@ export async function dispatchFamilyEvent(env:Env,eventId:string,requestId=crypt
   }
   for(const target of ['phone','watch'] as const){
    const token=target==='phone'?recipient.push_token:recipient.watch_push_token;
-   if(!token){retry=true;routing({phase:'skipped',reason:'no_push_token',...recipientDetails},'no_push_token',target,claimed.attempts);continue;}
+   const readState=()=>env.DB.prepare('SELECT state FROM caregiver_deliveries WHERE event_id=? AND device_id=? AND target=?').bind(eventId,id,target).first<string>('state');
+   if(!token){
+    const state=claimed.attempts>1?await readState():null;
+    accepted ||= state==='sent';uncertain ||= state==='uncertain';
+    retry ||= state==='pending'||state==='blocked'||(state===null&&target==='phone');
+    routing({phase:'skipped',reason:'no_push_token',...recipientDetails},'no_push_token',target,claimed.attempts);continue;
+   }
    await env.DB.prepare(`INSERT INTO caregiver_deliveries(event_id,device_id,target) VALUES(?,?,?) ON CONFLICT DO NOTHING`).bind(eventId,id,target).run();
    const receipt=await env.DB.prepare(`UPDATE caregiver_deliveries SET state='sending',claim_id=?,lease_until=? WHERE event_id=? AND device_id=? AND target=? AND state IN ('pending','blocked') RETURNING *`).bind(claim,now+30000,eventId,id,target).first();
-   if(!receipt){const old=await env.DB.prepare('SELECT state FROM caregiver_deliveries WHERE event_id=? AND device_id=? AND target=?').bind(eventId,id,target).first<{state:string}>();accepted ||= old?.state==='sent';uncertain ||= old?.state==='uncertain';routing({phase:'skipped',reason:'receipt_retained',...recipientDetails},'claim_skipped',target,claimed.attempts);continue;}
+   if(!receipt){const state=await readState();accepted ||= state==='sent';uncertain ||= state==='uncertain';routing({phase:'skipped',reason:'receipt_retained',...recipientDetails},'claim_skipped',target,claimed.attempts);continue;}
    // Recheck revocation, episode resolution, mute and Stop immediately before APNs.
    const eligible=await env.DB.prepare(`SELECT 1 FROM events e JOIN pairs p ON p.parent_id=e.parent_id AND p.listener_id=e.listener_id JOIN caregiver_families f ON f.owner_id=p.parent_id AND f.pair_created_at=p.created_at JOIN devices d ON d.id=f.owner_id JOIN devices recipient ON recipient.id=? WHERE e.event_id=? AND e.claim_id=? AND e.status='sending' AND e.lease_until>? AND e.acknowledged_at IS NULL AND e.resolved_at IS NULL AND d.alerts_muted_until<=? AND (f.owner_id=? OR f.partner_id=?) AND (?=0 OR recipient.secondary_enabled=1) AND NOT (${stoppedMonitoringSQL.replaceAll('events.','e.')})`).bind(id,eventId,claim,Date.now(),Date.now(),id,id,Number(id===plan.secondary),Date.now()).first();
    if(!eligible){await env.DB.prepare("UPDATE caregiver_deliveries SET state='cancelled' WHERE event_id=? AND device_id=? AND target=? AND claim_id=?").bind(eventId,id,target,claim).run();routing({phase:'skipped',reason:'not_eligible',...recipientDetails},'claim_skipped',target,claimed.attempts);continue;}
@@ -228,8 +234,8 @@ export async function dispatchFamilyEvent(env:Env,eventId:string,requestId=crypt
    accepted ||= status==='sent';retry ||= status==='pending'||status==='blocked';uncertain ||= status==='uncertain';
   }
  }
- await env.DB.prepare("UPDATE events SET status=?,sent_at=CASE WHEN ? THEN ? ELSE sent_at END,next_attempt=?,lease_until=NULL WHERE event_id=? AND claim_id=? AND status='sending'")
-  .bind(accepted?'sent':uncertain?'uncertain':retry?'pending':'blocked',Number(accepted),new Date(now).toISOString(),now+5000,eventId,claim).run();
+ await env.DB.prepare("UPDATE events SET status=?,sent_at=CASE WHEN ? THEN COALESCE(sent_at,?) ELSE sent_at END,next_attempt=?,lease_until=NULL WHERE event_id=? AND claim_id=? AND status='sending'")
+  .bind(retry?'pending':accepted?'sent':uncertain?'uncertain':'blocked',Number(accepted),new Date(now).toISOString(),now+5000,eventId,claim).run();
  return true;
  }catch(error){
   const timing=new Latency();timing.failure(error);

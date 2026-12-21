@@ -186,6 +186,7 @@ export class AlertReminders implements DurableObject {
 }
 
 function partiallyAccepted(event:StoredEvent):boolean {
+ if(event.sent_at)return true;
  if(!event.delivery_state)return false;
  try{return Object.values(JSON.parse(event.delivery_state) as Record<string,string>).includes('sent');}catch{return false;}
 }
