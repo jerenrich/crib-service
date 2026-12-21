@@ -67,17 +67,21 @@ import Observation
 
     func receivedToken(_ token: String) {
         guard notificationsAllowed else { return }
+        let alreadyRegistered = phase == .registered && registrationCommand?.token == token
         registrationCommand = WatchCommand(kind: .registerToken, token: token)
         awaitingPushToken = false
-        phase = .syncing
-        detail = "Open Crib Service in Parent Mode on your paired iPhone to finish registration."
+        if !alreadyRegistered {
+            phase = .syncing
+            detail = "Open Crib Service in Parent Mode on your paired iPhone to finish registration."
+        }
         retryRegistration()
     }
 
     func retryRegistration() {
         guard let command = registrationCommand else { return }
         awaitingConnection = sendRegistration?(command) != true
-        if notificationsAllowed, phase != .requestingPermission, phase != .registeringPush, phase != .blocked {
+        if notificationsAllowed, phase != .requestingPermission, phase != .registeringPush,
+           phase != .registered, phase != .blocked {
             phase = .syncing
         }
     }
