@@ -4710,6 +4710,20 @@ describe('two caregiver families',()=>{
   expect(reminder).toMatchObject({episodeId:event.episodeId,aps:{alert:{title:'Repeat alert · Check on baby'}}});expect(reminder.eventId).not.toBe(event.eventId);
   expect(await env.DB.prepare('SELECT status FROM events WHERE event_id=?').bind(event.eventId).first('status')).toBe('pending');
  });
+ it('sends a fresh family reminder after an uncertain Watch push with no iPhone token',async()=>{
+  const {parent,listener}=await family(),event=alert(listener),now=Date.now();
+  vi.spyOn(Date,'now').mockReturnValue(now);
+  expect((await call('device/watch-push-token',parent,{token:'b'.repeat(64)})).status).toBe(200);
+  pushResponses.push(new Error('Watch APNs transport timed out'));
+  expect((await call('listener/event',listener,event)).status).toBe(200);
+  expect(await env.DB.prepare("SELECT state FROM caregiver_deliveries WHERE event_id=? AND target='watch'").bind(event.eventId).first('state')).toBe('uncertain');
+  vi.mocked(Date.now).mockReturnValue(now+6000);
+  mockPush();expect(await runReminder(testEnv,parent.deviceId)).toBe(true);
+  expect(pushRequests).toHaveLength(2);
+  const reminder=await env.DB.prepare('SELECT event_id,status FROM events WHERE reminder_of=?').bind(event.eventId).first<{event_id:string;status:string}>();
+  expect(reminder?.status).toBe('sent');
+  expect(JSON.parse(String(pushRequests[1].init?.body))).toMatchObject({eventId:reminder?.event_id,episodeId:event.episodeId});
+ });
  it('completes family delivery when the iPhone accepts and no Watch is registered',async()=>{
   const {parent,listener}=await family();
   expect((await call('device/push-token',parent,{token:'a'.repeat(64)})).status).toBe(200);

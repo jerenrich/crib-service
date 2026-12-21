@@ -243,7 +243,7 @@ export async function dispatchFamilyEvent(env:Env,eventId:string,requestId=crypt
    if(status==='blocked'){missingToken=true;recoverableToken ||= withinTokenGrace;}
   }
  }
- retry ||= accepted?recoverableToken:missingToken;
+ retry ||= accepted?recoverableToken:missingToken&&!uncertain;
  await env.DB.prepare("UPDATE events SET status=?,sent_at=CASE WHEN ? THEN COALESCE(sent_at,?) ELSE sent_at END,next_attempt=?,lease_until=NULL WHERE event_id=? AND claim_id=? AND status='sending'")
   .bind(retry?'pending':accepted?'sent':uncertain?'uncertain':'blocked',Number(accepted),new Date(now).toISOString(),now+5000,eventId,claim).run();
  return true;
