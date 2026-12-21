@@ -4724,6 +4724,36 @@ describe('two caregiver families',()=>{
   expect(reminder?.status).toBe('sent');
   expect(JSON.parse(String(pushRequests[1].init?.body))).toMatchObject({eventId:reminder?.event_id,episodeId:event.episodeId});
  });
+ it('keeps an original family retry from adding the secondary after escalation',async()=>{
+  const {parent,partner,listener}=await family();await tokens(parent,'a');await tokens(partner,'c');
+  const now=Date.now(),event=alert(listener);
+  vi.spyOn(Date,'now').mockReturnValue(now);
+  mockPush(503);mockPush();expect(await (await call('listener/event',listener,event)).json()).toEqual({status:'pending'});
+  vi.mocked(Date.now).mockReturnValue(now+121000);
+  vi.mocked(fetch).mockImplementation(async(input,init)=>{pushRequests.push({url:String(input),init});return new Response(null,{status:200});});
+  expect(await runReminder(testEnv,parent.deviceId)).toBe(true);
+  const reminder=await env.DB.prepare('SELECT event_id FROM events WHERE reminder_of=?').bind(event.eventId).first('event_id');
+  expect(reminder).not.toBeNull();
+  await flushPending(testEnv);
+  const sends=pushRequests.slice(2).map(push=>({eventId:JSON.parse(String(push.init?.body)).eventId,target:push.url.split('/').at(-1)}));
+  expect(sends).toEqual([
+   ...['a','b','c','d'].map(letter=>({eventId:reminder,target:letter.repeat(64)})),
+   {eventId:event.eventId,target:'a'.repeat(64)}
+  ]);
+ });
+ it('escalates a never-accepted family alert through a fresh reminder',async()=>{
+  const {parent,partner,listener}=await family();await tokens(partner,'c');
+  const now=Date.now(),event=alert(listener);
+  vi.spyOn(Date,'now').mockReturnValue(now);
+  expect(await (await call('listener/event',listener,event)).json()).toEqual({status:'pending'});
+  expect(pushRequests).toHaveLength(0);
+  vi.mocked(Date.now).mockReturnValue(now+121000);
+  mockPush(200,2);expect(await runReminder(testEnv,parent.deviceId)).toBe(true);
+  const reminder=await env.DB.prepare('SELECT event_id FROM events WHERE reminder_of=?').bind(event.eventId).first('event_id');
+  expect(reminder).not.toBeNull();
+  expect(pushRequests.map(push=>[push.url.split('/').at(-1),JSON.parse(String(push.init?.body)).eventId]))
+   .toEqual([['c'.repeat(64),reminder],['d'.repeat(64),reminder]]);
+ });
  it('completes family delivery when the iPhone accepts and no Watch is registered',async()=>{
   const {parent,listener}=await family();
   expect((await call('device/push-token',parent,{token:'a'.repeat(64)})).status).toBe(200);

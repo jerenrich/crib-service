@@ -1,6 +1,7 @@
 import type {Alert,Env,Heartbeat,StoredEvent} from './types';
 import {configuration} from './security';
 import {dispatchEvent} from './alerts';
+import {familyEscalationDue} from './caregivers';
 import {recordDiagnostic,eventReference} from './diagnostics';
 import {Latency,type Span} from './latency';
 import {persistAcceptedDelivery,type AcceptedDelivery} from './accepted-delivery';
@@ -270,7 +271,7 @@ export async function runReminder(env:Env,parentId:string,latency=new Latency(),
  // like 'uncertain', it must not hold back repeats until the cron sweeps it.
  const abandoned=previous.status==='sending'&&previous.lease_until!=null&&previous.lease_until<now;
  if(previous.acknowledged_at===null&&(previous.status==='sending'&&!abandoned
-  ||['pending','blocked'].includes(previous.status)&&!partiallyAccepted(previous))) {
+  ||['pending','blocked'].includes(previous.status)&&!partiallyAccepted(previous)&&!familyEscalationDue(previous,now))) {
   await send(previous.event_id);
   return true;
  }
