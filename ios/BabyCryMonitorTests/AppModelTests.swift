@@ -2875,6 +2875,30 @@ final class AppModelTests: XCTestCase {
             XCTAssertEqual(fixture.model.monitoringControlMessage, "Monitoring confirmed on nursery phone", receipt)
         }
     }
+    @MainActor func testRemotePauseWaitsForStandbyHeartbeatDuringOtherAudio() async throws {
+        let fixture = try Fixture(); fixture.model.selectRole(.parent)
+        var status = ParentStatus(paired: true, lastHeartbeat: fixture.time.now,
+            serverTime: fixture.time.now, monitoring: false, detectionPaused: CryAlert.otherAudioReason,
+            configuration: MonitoringConfiguration(), microphoneActive: true)
+        await fixture.backend.setStatus(status); await fixture.model.refreshParent()
+        await fixture.model.requestMonitoring(false)
+        let pending = try XCTUnwrap(fixture.model.pendingMonitoringCommand)
+        let temporaryPauseHeartbeat = pending.createdAt.addingTimeInterval(1)
+        status.monitoringCommand = pending
+        status.lastHeartbeat = temporaryPauseHeartbeat
+        status.serverTime = temporaryPauseHeartbeat
+        await fixture.backend.setStatus(status); await fixture.model.refreshParent()
+        XCTAssertEqual(fixture.model.pendingMonitoringCommand?.id, pending.id)
+        XCTAssertEqual(fixture.model.monitoringControlMessage, "Pause requested · Waiting for nursery confirmation…")
+
+        let standbyHeartbeat = temporaryPauseHeartbeat.addingTimeInterval(1)
+        status.lastHeartbeat = standbyHeartbeat
+        status.serverTime = standbyHeartbeat
+        status.detectionPaused = nil
+        await fixture.backend.setStatus(status); await fixture.model.refreshParent()
+        XCTAssertNil(fixture.model.pendingMonitoringCommand)
+        XCTAssertEqual(fixture.model.monitoringControlMessage, "Standby confirmed · Nursery microphone remains active")
+    }
     @MainActor func testLateMicrophoneConfirmationClearsPersistedFailure() async throws {
         let fixture = try Fixture(); fixture.model.selectRole(.parent)
         await fixture.model.refreshParent(); await fixture.model.requestMonitoring(true)
