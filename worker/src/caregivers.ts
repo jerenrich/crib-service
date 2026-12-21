@@ -8,6 +8,8 @@ import {stoppedMonitoringSQL,lateUploadSuppressedSQL} from './monitoring';
 import {scheduleReminders} from './reminders';
 import {revokeLiveSound} from './live-sound';
 
+const missingTokenGraceMs=120000;
+
 export interface Family {owner_id:string;partner_id:string|null;pair_created_at:number;primary_id:string;escalation_seconds:number;revision:number}
 interface Caregiver {id:string;caregiver_name:string;secondary_enabled:number;push_token:string|null;watch_push_token:string|null;silent_watch_alarms:number;alarm_app_wake:number;alarm_extension:number;alarm_receipts_version?:number}
 interface Plan {primary:string;secondary:string|null;after:number;started:number}
@@ -146,7 +148,9 @@ export async function dispatchFamilyEvent(env:Env,eventId:string,requestId=crypt
   // Same late-upload rules as the single-parent path: judge by recorded createdAt.
   env.DB.prepare(`UPDATE events SET acknowledged_at=? WHERE event_id=? AND acknowledged_at IS NULL AND ${lateUploadSuppressedSQL}`).bind(new Date(now).toISOString(),eventId,now,now),
   // Judge age by the Listener's createdAt too: a long-retried upload is inserted late.
-  env.DB.prepare("UPDATE events SET status='failed',last_error='expired_event' WHERE event_id=? AND (created_at<? OR json_extract(payload,'$.createdAt')<?)").bind(eventId,now-86400000,new Date(now-86400000).toISOString()),
+  env.DB.prepare(`UPDATE events SET status=CASE WHEN sent_at IS NULL THEN 'failed' ELSE 'sent' END,
+   last_error=CASE WHEN sent_at IS NULL THEN 'expired_event' ELSE NULL END WHERE event_id=? AND status IN ('pending','blocked')
+   AND (created_at<? OR json_extract(payload,'$.createdAt')<?)`).bind(eventId,now-86400000,new Date(now-86400000).toISOString()),
   env.DB.prepare("UPDATE caregiver_deliveries SET state='uncertain',lease_until=NULL WHERE event_id=? AND state='sending' AND lease_until<=?").bind(eventId,now)
  ]);
  const claimed=await env.DB.prepare(`UPDATE events SET status='sending',claim_id=?,lease_until=?,attempts=attempts+1 WHERE event_id=?
@@ -187,7 +191,8 @@ export async function dispatchFamilyEvent(env:Env,eventId:string,requestId=crypt
  const normalized=currentPlan(plan,f);
  if(normalized!==plan)routing({phase:'plan_repaired',reason:normalized.primary!==plan.primary?'primary_departed':'secondary_departed',revision:f.revision,primary:normalized.primary===f.owner_id?'owner':'partner'},'ok',undefined,claimed.attempts);
  plan=normalized;
- let accepted=false,retry=false,uncertain=false;
+ const withinTokenGrace=!alert.isRepeat&&now<claimed.created_at+missingTokenGraceMs;
+ let accepted=!!claimed.sent_at,retry=false,missingToken=false,recoverableToken=false,uncertain=false;
  for(const id of planRecipients(plan,now)){
   const recipient=caregivers.find(d=>d.id===id);
   const recipientDetails={member:id===f.owner_id?'owner' as const:'partner' as const,duty:id===plan.primary?'primary' as const:'secondary' as const,revision:f.revision};
@@ -200,7 +205,10 @@ export async function dispatchFamilyEvent(env:Env,eventId:string,requestId=crypt
    if(!token){
     const state=claimed.attempts>1?await readState():null;
     accepted ||= state==='sent';uncertain ||= state==='uncertain';
-    retry ||= state==='pending'||state==='blocked'||(state===null&&target==='phone');
+    if(state==='pending'||state==='blocked'||(state===null&&target==='phone')){
+     missingToken=true;
+     recoverableToken ||= withinTokenGrace&&(state!==null||!!recipient.watch_push_token);
+    }
     routing({phase:'skipped',reason:'no_push_token',...recipientDetails},'no_push_token',target,claimed.attempts);continue;
    }
    await env.DB.prepare(`INSERT INTO caregiver_deliveries(event_id,device_id,target) VALUES(?,?,?) ON CONFLICT DO NOTHING`).bind(eventId,id,target).run();
@@ -231,9 +239,11 @@ export async function dispatchFamilyEvent(env:Env,eventId:string,requestId=crypt
     throw error;
    }
    record({started,operation:'dispatch',stage:'push',outcome:result.reason??result.status,target,attempt:claimed.attempts,httpStatus:result.httpStatus,details:timing.progressDetails()},pushStarted);
-   accepted ||= status==='sent';retry ||= status==='pending'||status==='blocked';uncertain ||= status==='uncertain';
+   accepted ||= status==='sent';retry ||= status==='pending';uncertain ||= status==='uncertain';
+   if(status==='blocked'){missingToken=true;recoverableToken ||= withinTokenGrace;}
   }
  }
+ retry ||= accepted?recoverableToken:missingToken;
  await env.DB.prepare("UPDATE events SET status=?,sent_at=CASE WHEN ? THEN COALESCE(sent_at,?) ELSE sent_at END,next_attempt=?,lease_until=NULL WHERE event_id=? AND claim_id=? AND status='sending'")
   .bind(retry?'pending':accepted?'sent':uncertain?'uncertain':'blocked',Number(accepted),new Date(now).toISOString(),now+5000,eventId,claim).run();
  return true;

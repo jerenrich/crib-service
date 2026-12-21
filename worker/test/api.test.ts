@@ -4716,6 +4716,32 @@ describe('two caregiver families',()=>{
   mockPush();expect(await (await call('listener/event',listener,alert(listener))).json()).toEqual({status:'sent'});
   expect(pushRequests).toHaveLength(1);
  });
+ it.each([false,true])('does not requeue accepted family reminders for a secondary with no iPhone (Watch registered: %s)',async(hasWatch)=>{
+  const {parent,partner,listener}=await family();await tokens(parent,'a');
+  if(hasWatch)expect((await call('device/watch-push-token',partner,{token:'d'.repeat(64)})).status).toBe(200);
+  const now=Date.now(),event=alert(listener);
+  vi.spyOn(Date,'now').mockReturnValue(now);
+  mockPush(200,2);expect((await call('listener/event',listener,event)).status).toBe(200);
+  vi.mocked(Date.now).mockReturnValue(now+121000);
+  mockPush(200,hasWatch?3:2);expect(await runReminder(testEnv,parent.deviceId)).toBe(true);
+  const reminder=env.DB.prepare('SELECT status,attempts FROM events WHERE reminder_of=?').bind(event.eventId);
+  expect(await reminder.first()).toEqual({status:'sent',attempts:1});
+  vi.mocked(Date.now).mockReturnValue(now+181000);await flushPending(testEnv);
+  expect(await reminder.first()).toEqual({status:'sent',attempts:1});
+  expect(pushRequests).toHaveLength(hasWatch?5:4);
+ });
+ it.each(['missing phone token','APNs 503'])('keeps Watch acceptance when the family retry for %s expires',async(failure)=>{
+  const {parent,listener}=await family(),now=Date.now(),event=alert(listener);
+  vi.spyOn(Date,'now').mockReturnValue(now);
+  if(failure==='APNs 503'){await tokens(parent,'a');mockPush(503);}
+  else expect((await call('device/watch-push-token',parent,{token:'b'.repeat(64)})).status).toBe(200);
+  mockPush();expect(await (await call('listener/event',listener,event)).json()).toEqual({status:'pending'});
+  vi.mocked(Date.now).mockReturnValue(now+(failure==='APNs 503'?86400000:120000)+1);
+  await flushPending(testEnv);
+  expect(await env.DB.prepare('SELECT status,sent_at,last_error FROM events WHERE event_id=?').bind(event.eventId).first())
+   .toEqual({status:'sent',sent_at:new Date(now).toISOString(),last_error:null});
+  expect(pushRequests).toHaveLength(failure==='APNs 503'?2:1);
+ });
  it('joins once, shares nursery configuration, and keeps per-person opt-outs through exclusive role swaps',async()=>{
   const {parent,partner,listener,invitation}=await family();
   const owner=await status(parent),member=await status(partner);
