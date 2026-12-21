@@ -12,7 +12,7 @@ const missingTokenGraceMs=120000;
 
 export interface Family {owner_id:string;partner_id:string|null;pair_created_at:number;primary_id:string;escalation_seconds:number;revision:number}
 interface Caregiver {id:string;caregiver_name:string;secondary_enabled:number;push_token:string|null;watch_push_token:string|null;silent_watch_alarms:number;alarm_app_wake:number;alarm_extension:number;alarm_receipts_version?:number}
-interface Plan {primary:string;secondary:string|null;after:number;started:number;routedAt?:number}
+interface Plan {primary:string;secondary:string|null;after:number;started:number}
 function currentPlan(plan:Plan,family:Family):Plan {
  // Duty swaps affect future episodes, but a departed primary cannot keep an
  // ongoing episode addressed to a phone that no longer belongs to the family.
@@ -121,13 +121,6 @@ export async function detachCaregiver(env:Env,device:Device,f:Family,deleteDevic
 }
 
 export function planRecipients(plan:Plan,now:number):string[] {return [plan.primary,...(plan.secondary&&now>=plan.started+plan.after*1000?[plan.secondary]:[])];}
-function routedAt(plan:Plan,event:StoredEvent):number {return plan.routedAt??Math.max(plan.started,event.created_at);}
-export function familyEscalationDue(event:StoredEvent,now:number):boolean {
- if(!event.caregiver_plan)return false;
- const plan=JSON.parse(event.caregiver_plan) as Plan;
- const due=plan.started+plan.after*1000;
- return !!plan.secondary&&routedAt(plan,event)<due&&now>=due;
-}
 // Family events keep their own per-caregiver/per-destination receipts. They never
 // reuse the legacy two-target receipt for a different phone after a duty swap.
 export async function dispatchFamilyEvent(env:Env,eventId:string,requestId=crypto.randomUUID(),trace=new Latency(),background?:Pick<ExecutionContext,'waitUntil'>):Promise<boolean> {
@@ -180,7 +173,6 @@ export async function dispatchFamilyEvent(env:Env,eventId:string,requestId=crypt
   const first=await env.DB.prepare('SELECT caregiver_plan,created_at FROM events WHERE parent_id=? AND episode_id=? AND caregiver_plan IS NOT NULL ORDER BY created_at ASC,event_id ASC LIMIT 1').bind(event.parent_id,event.episode_id).first<{caregiver_plan:string|null;created_at:number}>();
   const secondary=caregivers.find(d=>d.id!==f.primary_id);
   plan=first?.caregiver_plan?JSON.parse(first.caregiver_plan) as Plan:{primary:f.primary_id,secondary:secondary?.secondary_enabled===1?secondary.id:null,after:f.escalation_seconds,started:now};
-  plan={...plan,routedAt:now};
   // A disconnect can repair the episode while this read is in flight. Never
   // overwrite that repair with a plan from an earlier family revision.
   const saved=await env.DB.prepare(`UPDATE events SET caregiver_plan=? WHERE event_id=? AND claim_id=?
@@ -201,7 +193,8 @@ export async function dispatchFamilyEvent(env:Env,eventId:string,requestId=crypt
  plan=normalized;
  const withinTokenGrace=!alert.isRepeat&&now<claimed.created_at+missingTokenGraceMs;
  let accepted=!!claimed.sent_at,retry=false,missingToken=false,recoverableToken=false,uncertain=false;
- for(const id of planRecipients(plan,routedAt(plan,claimed))){
+ const routeAt=claimed.sent_at?Date.parse(claimed.sent_at):now;
+ for(const id of planRecipients(plan,routeAt)){
   const recipient=caregivers.find(d=>d.id===id);
   const recipientDetails={member:id===f.owner_id?'owner' as const:'partner' as const,duty:id===plan.primary?'primary' as const:'secondary' as const,revision:f.revision};
   if(!recipient||(id===plan.secondary&&recipient.secondary_enabled!==1)){
