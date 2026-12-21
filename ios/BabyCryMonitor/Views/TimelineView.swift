@@ -150,7 +150,7 @@ struct TimelineView: View {
                             if let lastUpdate = missingHeartbeat(for: segment)?.endAt {
                                 Text("Last Listener update: \(lastUpdate.formatted(date: .abbreviated, time: .standard)).")
                             }
-                            if events.contains(where: { $0.occurredAt == segment.end && ($0.coverageState == .monitoring || $0.coverageState == .standby || $0.coverageState == .stopped) }) {
+                            if events.contains(where: { $0.occurredAt == segment.end && ["monitoring_observed", "standby_observed", "stopped_observed", "detection_paused_observed", "coverage_active", "coverage_standby", "coverage_stopped", "connection_restored"].contains($0.kind) }) {
                                 Text("Updates resumed: \(segment.end.formatted(date: .abbreviated, time: .standard)).")
                             } else {
                                 Text("No resumed updates are recorded in this interval.")
