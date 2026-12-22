@@ -2811,9 +2811,7 @@ import UIKit
                     SilentCryAlarmSnooze(defaults: defaults).markHandled(id)
                 }
                 if #available(iOS 26.0, *), defaults === UserDefaults.standard {
-                    if command.isTest == false { SilentCryAlarmService.shared.snoozeLocally(eventID: id, duration: configuration.snoozeDuration) }
-                    else if command.isTest == true { SilentCryAlarmService.shared.cancelTestAlarms() }
-                    else { SilentCryAlarmService.shared.acknowledgeKnownEvent(id) }
+                    SilentCryAlarmService.shared.receiveWatchSnooze(command, eventID: id, duration: configuration.snoozeDuration)
                 }
                 var queue = defaults.stringArray(forKey: watchAcknowledgementsKey) ?? []
                 if !queue.contains(id.uuidString) { queue.append(id.uuidString) }

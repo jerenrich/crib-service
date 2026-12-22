@@ -187,6 +187,42 @@ final class WatchIntegrationTests: XCTestCase {
         XCTAssertEqual(fixture.defaults.data(forKey: "silentCryAlarmSchedulingReceipts"), receipt)
     }
 
+    @MainActor func testLateWatchSnoozeCountsFromTheTapAndSparesNewerAlarmWork() async throws {
+        guard #available(iOS 26.0, *) else { throw XCTSkip("Silent crying alarms require iOS 26.") }
+        let fixture = try Fixture()
+        fixture.defaults.set(true, forKey: "silentWatchAlarmsEnabled")
+        let snoozed = UUID(), newerEpisode = UUID(), oldEpisode = UUID()
+        let tapped = Date().addingTimeInterval(-600)
+        let records = [
+            SilentAlarmRecord(episodeID: oldEpisode, eventID: snoozed, snoozeDuration: 60, scheduledAt: tapped.addingTimeInterval(-5)),
+            SilentAlarmRecord(episodeID: newerEpisode, eventID: UUID(), snoozeDuration: 60, scheduledAt: Date().addingTimeInterval(-5))
+        ]
+        fixture.defaults.set(try JSONEncoder().encode(records), forKey: "silentCryAlarmRecords")
+        fixture.defaults.set(try JSONSerialization.data(withJSONObject: [oldEpisode, newerEpisode].map {
+            ["episodeID": $0.uuidString, "eventID": UUID().uuidString, "cycleID": UUID().uuidString]
+        }), forKey: "silentCryAlarmSchedulingReceipts")
+        let service = SilentCryAlarmService(defaults: fixture.defaults)
+        var command = WatchCommand(kind: .acknowledge, eventId: snoozed, isTest: false)
+        command.issuedAt = tapped
+        service.receiveWatchSnooze(command, eventID: snoozed, duration: 60)
+        // The window ended nine minutes ago: nothing is muted now.
+        XCTAssertEqual(fixture.defaults.object(forKey: "silentCryAlarmMutedUntil") as? Date, tapped.addingTimeInterval(60))
+        XCTAssertEqual(fixture.defaults.object(forKey: "silentCryAlarmStoppedBefore") as? Date, tapped)
+        XCTAssertEqual(SilentCryAlarmSnooze(defaults: fixture.defaults).actedAt(snoozed), tapped)
+        let data = try XCTUnwrap(fixture.defaults.data(forKey: "silentCryAlarmSchedulingReceipts"))
+        let receipts = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [[String: String]])
+        XCTAssertEqual(receipts.map { $0["episodeID"] }, [newerEpisode.uuidString])
+
+        // A Snooze whose window is still running mutes only the rest of it.
+        let recent = UUID(), recentTap = Date().addingTimeInterval(-30)
+        command = WatchCommand(kind: .acknowledge, eventId: recent, isTest: false)
+        command.issuedAt = recentTap
+        service.receiveWatchSnooze(command, eventID: recent, duration: 60)
+        XCTAssertEqual(fixture.defaults.object(forKey: "silentCryAlarmMutedUntil") as? Date, recentTap.addingTimeInterval(60))
+        let cleared = try XCTUnwrap(fixture.defaults.data(forKey: "silentCryAlarmSchedulingReceipts"))
+        XCTAssertEqual((try JSONSerialization.jsonObject(with: cleared) as? [Any])?.count, 0)
+    }
+
     @MainActor func testOldQueuedTokenCannotUndoNewerRemoval() async throws {
         let fixture = try Fixture()
         let date = Date()

@@ -4,7 +4,7 @@ import {dispatchEvent} from './alerts';
 import {recordDiagnostic,eventReference} from './diagnostics';
 import {Latency,type Span} from './latency';
 import {persistAcceptedDelivery,type AcceptedDelivery} from './accepted-delivery';
-import {monitoringResumedSQL,coveringHeartbeatSQL} from './monitoring';
+import {monitoringResumedSQL,coveringHeartbeatSQL,unconfirmedStopSQL} from './monitoring';
 
 const outcomePrefix='accepted/';
 interface ReminderDelivery {
@@ -202,7 +202,7 @@ export async function runReminder(env:Env,parentId:string,latency=new Latency(),
  // All statements scope themselves to the current pairing, so a fallback cannot
  // mix a cached pair with control/event state from a replacement pairing.
  const snapshot=await latency.readOnly<unknown>('reminder_snapshot_ms',()=>env.DB.batch([
-  env.DB.prepare('SELECT p.listener_id,p.created_at,d.alerts_muted_until,d.config FROM pairs p JOIN devices d ON d.id=p.parent_id WHERE p.parent_id=?').bind(parentId),
+  env.DB.prepare(`SELECT p.listener_id,p.created_at,d.alerts_muted_until,d.config,${unconfirmedStopSQL()} AS unconfirmed_stop FROM pairs p JOIN devices d ON d.id=p.parent_id WHERE p.parent_id=?`).bind(now,parentId),
   env.DB.prepare(`SELECT m.enabled,m.status,m.expires_at FROM monitoring_commands m JOIN pairs p
    ON p.parent_id=m.parent_id AND p.listener_id=m.listener_id AND p.created_at=m.pair_created_at
    WHERE p.parent_id=? ORDER BY m.sequence DESC LIMIT 1`).bind(parentId),
@@ -210,7 +210,7 @@ export async function runReminder(env:Env,parentId:string,latency=new Latency(),
    WHERE p.parent_id=? AND e.acknowledged_at IS NULL AND e.resolved_at IS NULL AND COALESCE(e.last_error,'')!='expired_event'
    AND COALESCE(json_extract(e.payload,'$.isTest'),0)=0 ORDER BY e.created_at DESC,e.event_id DESC LIMIT 1`).bind(parentId)
  ]),250);
- const pair=snapshot[0].results[0] as {listener_id:string;created_at:number;alerts_muted_until:number;config:string}|undefined;
+ const pair=snapshot[0].results[0] as {listener_id:string;created_at:number;alerts_muted_until:number;config:string;unconfirmed_stop:number|null}|undefined;
  if(!pair)return stop('no_pair');
  observed?.(configuration(JSON.parse(pair.config)).repeatInterval===2?2000:5000,pair.alerts_muted_until);
  const control=snapshot[1].results[0] as {enabled:number;status:string;expires_at:number}|undefined;
@@ -240,10 +240,11 @@ export async function runReminder(env:Env,parentId:string,latency=new Latency(),
    ORDER BY events.created_at DESC LIMIT 1`).bind(parentId));
  }
  if(!previous) {
-  // After a mute, require a fresh Listener update confirming sustained crying.
-  if(!pair.alerts_muted_until)return stop('no_pending_alert');
+  // After a mute, or a Pause the Listener never carried out, require a fresh
+  // Listener update confirming sustained crying.
+  if(!pair.alerts_muted_until&&pair.unconfirmed_stop===null)return stop('no_pending_alert');
   const last=await read<{received_at:string;metadata:string}>('reminder_heartbeat_ms',env.DB.prepare('SELECT received_at,metadata FROM heartbeats WHERE listener_id=?').bind(pair.listener_id));
-  if(!last||now-Date.parse(last.received_at)>45000)return stop('stale_heartbeat');
+  if(!last||now-Date.parse(last.received_at)>45000||Date.parse(last.received_at)<=(pair.unconfirmed_stop??0))return stop('stale_heartbeat');
   const heartbeat=JSON.parse(last.metadata) as Heartbeat;
   const episode=heartbeat.currentEpisode;
   if(!heartbeat.monitoring||heartbeat.state!=='crying'||!episode)return stop('not_crying');

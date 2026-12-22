@@ -391,18 +391,36 @@ import UIKit
         mergeExtensionAttempts()
         defer { publishSnapshot() }
         guard enabled || records.contains(where: { $0.eventID == eventID }) else { return }
-        guard SilentCryAlarmSnooze(defaults: defaults).apply(eventID: eventID, duration: duration, now: actedAt ?? Date()) else { return }
-        revision += 1
-        cancelAll(reason: "snoozed")
-        status = "Alerts snoozed. Acknowledgement syncs when connected."
+        let now = Date(), tappedAt = min(actedAt ?? now, now), until = tappedAt.addingTimeInterval(duration)
+        guard SilentCryAlarmSnooze(defaults: defaults).apply(eventID: eventID, duration: duration, now: tappedAt) else { return }
+        if until > now {
+            revision += 1
+            cancelAll(reason: "snoozed")
+            status = "Alerts snoozed. Acknowledgement syncs when connected."
+        } else {
+            // This Snooze arrived after its window ended. End only the alarms it
+            // covered; a newer episode's alarm, or one being scheduled now, continues.
+            let covered = Set(records.filter { $0.isTest != true && $0.scheduledAt <= until }.map(\.episodeID))
+            pendingReceipts = pendingReceipts.filter { !covered.contains($0.episodeID) }
+            if !covered.isEmpty { cancel(covered, reason: "snoozed", operation: "cancel_late_snooze") }
+        }
         trace("snoozed", eventID)
     }
 
-    func acknowledgeKnownEvent(_ eventID: UUID) {
+    /// A Snooze tapped on the Watch can be relayed long after the tap, so it counts from then.
+    func receiveWatchSnooze(_ command: WatchCommand, eventID: UUID, duration: Double) {
+        switch command.isTest {
+        case false?: snoozeLocally(eventID: eventID, duration: duration, actedAt: command.issuedAt)
+        case true?: cancelTestAlarms()
+        case nil: acknowledgeKnownEvent(eventID, actedAt: command.issuedAt)
+        }
+    }
+
+    func acknowledgeKnownEvent(_ eventID: UUID, actedAt: Date? = nil) {
         mergeExtensionAttempts()
         guard let record = records.first(where: { $0.eventID == eventID }) else { return }
         guard record.isTest != true else { cancelTestAlarms(); return }
-        snoozeLocally(eventID: eventID, duration: record.snoozeDuration)
+        snoozeLocally(eventID: eventID, duration: record.snoozeDuration, actedAt: actedAt)
     }
 
     func flushAcknowledgements(using client: any BackendServing, limit: Int = 2) async {
