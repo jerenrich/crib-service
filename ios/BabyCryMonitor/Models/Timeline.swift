@@ -39,6 +39,22 @@ public struct TimelineEvent: Codable, Identifiable, Equatable, Sendable {
         default: nil
         }
     }
+    /// How long heartbeats were missing before this gap was recorded (`occurredAt - endAt`),
+    /// when `kind == "heartbeat_missing"` and `endAt` precedes `occurredAt`.
+    public var missingThreshold: TimeInterval? {
+        guard kind == "heartbeat_missing", let last = endAt else { return nil }
+        let seconds = occurredAt.timeIntervalSince(last)
+        return seconds > 0 ? seconds : nil
+    }
+    /// Human-readable threshold for missing-heartbeat detail text (e.g. "1 minute", "3 minutes").
+    public static func missingThresholdText(_ seconds: TimeInterval) -> String {
+        let rounded = Int(seconds.rounded())
+        if rounded > 0 && rounded % 60 == 0 {
+            let minutes = rounded / 60
+            return "\(minutes) \(minutes == 1 ? "minute" : "minutes")"
+        }
+        return "\(max(1, rounded)) \(rounded == 1 ? "second" : "seconds")"
+    }
 }
 public enum TimelineCategory: String, CaseIterable, Sendable {
     case all = "All events", crying = "Crying-like sound", alerts = "Alerts", connection = "Connection", monitoring = "Monitoring", device = "Power & device"

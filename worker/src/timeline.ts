@@ -35,11 +35,12 @@ export function heartbeatTimeline(env:Env,pair:Pair,beat:Heartbeat,previous:{rec
   events.push({id:`restored:${previous.received_at}`,kind:'connection_restored',occurredAt:stamp,endAt:previous.received_at});
  }
  // Never describe the first observation as an exact start/stop time.
- if(!old||old.monitoring!==beat.monitoring||old.microphoneActive!==beat.microphoneActive||old.detectionPaused!==beat.detectionPaused||previous&&now-Date.parse(previous.received_at)>180000){
+ const observedKind=beat.monitoring?'monitoring_observed':beat.detectionPaused?'detection_paused_observed':beat.microphoneActive?'standby_observed':'stopped_observed';
+ const stateRecorded=!old||old.monitoring!==beat.monitoring||old.microphoneActive!==beat.microphoneActive||old.detectionPaused!==beat.detectionPaused||Boolean(previous&&now-Date.parse(previous.received_at)>180000);
+ if(stateRecorded){
   // Two heartbeats in one millisecond share this id; the later state replaces
   // the earlier one (see the conflict clause below), as in the heartbeats row.
-  const kind=beat.monitoring?'monitoring_observed':beat.detectionPaused?'detection_paused_observed':beat.microphoneActive?'standby_observed':'stopped_observed';
-  events.push({id:`state:${stamp}`,kind,occurredAt:stamp});
+  events.push({id:`state:${stamp}`,kind:observedKind,occurredAt:stamp});
  }
  events.push({id:`coverage:${Math.floor(now/hour)}`,kind:beat.monitoring?'coverage_active':beat.microphoneActive?'coverage_standby':'coverage_stopped',occurredAt:stamp});
  if(old&&!(beat.timelineEvents?.length)) {
@@ -59,9 +60,14 @@ export function heartbeatTimeline(env:Env,pair:Pair,beat:Heartbeat,previous:{rec
  // Only move that episode's start earlier, and let a later heartbeat in the same
  // millisecond replace an observed state; retries and other events stay stable.
  // A gap shorter than 3 minutes is history only if the cron recorded it for a
- // short alert delay (1 minute at least); then close it here too.
- const restored=previous&&now-Date.parse(previous.received_at)>connectionAlertDelays[0]*1000&&!events.some(e=>e.kind==='heartbeat_missing')?[timelineInsert(env,pair,
-  {id:`restored:${previous.received_at}`,kind:'connection_restored',occurredAt:stamp,endAt:previous.received_at},`missing:${previous.received_at}`)]:[];
+ // short alert delay (1 minute at least); then close it here too, along with a
+ // fresh state observation so coverage resumes immediately instead of waiting
+ // for the next hourly sample.
+ const shortRecovery=Boolean(previous&&now-Date.parse(previous.received_at)>connectionAlertDelays[0]*1000&&!events.some(e=>e.kind==='heartbeat_missing'));
+ const restored=shortRecovery?[
+  timelineInsert(env,pair,{id:`restored:${previous!.received_at}`,kind:'connection_restored',occurredAt:stamp,endAt:previous!.received_at},`missing:${previous!.received_at}`),
+  ...(!stateRecorded?[timelineInsert(env,pair,{id:`state:${stamp}`,kind:observedKind,occurredAt:stamp},`missing:${previous!.received_at}`)]:[])
+ ]:[];
  return [...restored,env.DB.prepare(`INSERT INTO timeline_events(id,parent_id,listener_id,pair_created_at,kind,occurred_at,payload)
   SELECT json_extract(value,'$.id'),?,?,?,json_extract(value,'$.kind'),
   CAST(ROUND((julianday(json_extract(value,'$.occurredAt'))-2440587.5)*86400000) AS INTEGER),value

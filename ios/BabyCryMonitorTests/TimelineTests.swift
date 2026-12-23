@@ -209,4 +209,35 @@ final class TimelineTests: XCTestCase {
         XCTAssertEqual(page(events, now: 200, availableSince: 50).standbyStart(), .before(at(100)),
                        "Events before logging began cannot date the pause; it was already paused at the first known state")
     }
+    func testShortOutageRecoveryBoundsGapAndReportsActualThreshold() {
+        let missing = TimelineEvent(id: "missing:0", kind: "heartbeat_missing", occurredAt: at(60), endAt: at(0))
+        let events = [TimelineEvent(id: "start", kind: "monitoring_started", occurredAt: at(-600)),
+                      TimelineEvent(id: "coverage:0", kind: "coverage_active", occurredAt: at(0)),
+                      missing,
+                      TimelineEvent(id: "restored:0", kind: "connection_restored", occurredAt: at(100), endAt: at(0)),
+                      TimelineEvent(id: "state:100", kind: "monitoring_observed", occurredAt: at(100))]
+        let segments = TimelineCoverage.segments(events: events, from: at(-600), to: at(2700), availableSince: at(-600))
+        XCTAssertEqual(segments.map(\.state), [.monitoring, .updatesMissing, .monitoring])
+        XCTAssertEqual(segments[1].start, at(0))
+        XCTAssertEqual(segments[1].end, at(100))
+        XCTAssertEqual(segments[2].start, at(100))
+        XCTAssertEqual(segments[2].end, at(2700))
+        XCTAssertEqual(missing.missingThreshold, 60)
+        XCTAssertEqual(TimelineEvent.missingThresholdText(60), "1 minute")
+        XCTAssertEqual(TimelineEvent.missingThresholdText(120), "2 minutes")
+        XCTAssertEqual(TimelineEvent.missingThresholdText(180), "3 minutes")
+        XCTAssertNil(TimelineEvent(kind: "heartbeat_missing", occurredAt: at(60)).missingThreshold)
+        XCTAssertNil(TimelineEvent(kind: "connection_restored", occurredAt: at(100), endAt: at(0)).missingThreshold)
+    }
+    func testShortOutageRecoveryInStandbyReturnsToStandbyAndKeepsPauseStart() {
+        let events = [TimelineEvent(kind: "monitoring_started", occurredAt: at(-600)),
+                      TimelineEvent(kind: "monitoring_paused", occurredAt: at(-300)),
+                      TimelineEvent(kind: "heartbeat_missing", occurredAt: at(60), endAt: at(0)),
+                      TimelineEvent(kind: "connection_restored", occurredAt: at(100), endAt: at(0)),
+                      TimelineEvent(kind: "standby_observed", occurredAt: at(100))]
+        let segments = TimelineCoverage.segments(events: events, from: at(-600), to: at(2700), availableSince: at(-600))
+        XCTAssertEqual(segments.map(\.state), [.monitoring, .standby, .updatesMissing, .standby])
+        XCTAssertEqual(segments[2].end, at(100))
+        XCTAssertEqual(page(events, now: 2700).standbyStart(), .at(at(-300)))
+    }
 }
