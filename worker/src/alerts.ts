@@ -175,7 +175,7 @@ export async function dispatchEvent(env:Env,eventId:string,requestId=crypto.rand
     WHEN push_target IS NULL AND EXISTS(SELECT 1 FROM devices WHERE id=events.parent_id AND push_token IS NULL AND watch_push_token IS NOT NULL)
     THEN '{"phone":"blocked","watch":"pending"}' ELSE NULL END) END,
   push_target=COALESCE(push_target,CASE WHEN ${phoneOnlySQL} THEN 'phone' WHEN (SELECT watch_push_token FROM devices WHERE id=events.parent_id) IS NOT NULL THEN 'watch' ELSE 'phone' END)
-  WHERE event_id=? AND status='pending' AND acknowledged_at IS NULL AND resolved_at IS NULL AND next_attempt<=? RETURNING *`).bind(now+30000,claimId,env.WATCH_ONLY_PARENT_ID??'',env.WATCH_ONLY_PARENT_ID??'',phoneOnlyParent,phoneOnlyParent,eventId,now),
+  WHERE event_id=? AND status='pending' AND (sent_at IS NULL OR caregiver_plan IS NULL) AND acknowledged_at IS NULL AND resolved_at IS NULL AND next_attempt<=? RETURNING *`).bind(now+30000,claimId,env.WATCH_ONLY_PARENT_ID??'',env.WATCH_ONLY_PARENT_ID??'',phoneOnlyParent,phoneOnlyParent,eventId,now),
  // Read the selected token in the claim transaction, avoiding another remote
  // round trip. A losing claimant must still return before using this result.
  reserveAlarmRequest(env,eventId,claimId,now),
@@ -417,7 +417,8 @@ export async function flushPending(env:Env,requestId=crypto.randomUUID(),latency
  // Expire diagnostic data before delivery work so a broken push path cannot defer expiry.
  try { await latency.measure('maintenance_expiry_ms',()=>env.DB.prepare('DELETE FROM diagnostics WHERE recorded_at<?').bind(Date.now()-7*86400000).run()); }
  catch { await recordDiagnostic(env,{requestId,started:Date.now(),operation:'maintenance',stage:'cleanup',outcome:'diagnostic_cleanup_failed'}); }
- const bothAccepted="delivery_state IS NOT NULL AND json_extract(delivery_state,'$.phone')='sent' AND json_extract(delivery_state,'$.watch')='sent'";
+ // A family event keeps its first acceptance in sent_at while it retries a sibling.
+ const bothAccepted="(caregiver_plan IS NOT NULL AND sent_at IS NOT NULL OR delivery_state IS NOT NULL AND json_extract(delivery_state,'$.phone')='sent' AND json_extract(delivery_state,'$.watch')='sent')";
  const interrupted=await latency.measure('maintenance_recovery_ms',()=>env.DB.prepare(`UPDATE events SET
   status=CASE WHEN ${bothAccepted} THEN 'sent' ELSE 'uncertain' END,
   last_error=CASE WHEN ${bothAccepted} THEN NULL ELSE 'dispatch_interrupted' END,
@@ -428,6 +429,13 @@ export async function flushPending(env:Env,requestId=crypto.randomUUID(),latency
   let eventRef:string|undefined;try {eventRef=await eventReference(env,event.event_id);}catch{/* Best effort. */}
   await recordDiagnostic(env,{requestId,started:Date.now(),operation:event.status==='sent'?'dispatch_outcome':'dispatch',stage:'claim',outcome:event.status==='sent'?'sent':'dispatch_interrupted',eventRef,attempt:event.attempts,target:event.status==='sent'?undefined:event.push_target??undefined});
  }
+ // An accepted family alert stops retrying once it is acknowledged or resolved, or
+ // the family no longer has two caregivers (the single-parent path has no record of
+ // which devices got it). Record it as sent instead of leaving it queued forever.
+ await latency.measure('maintenance_recovery_ms',()=>env.DB.prepare(`UPDATE events SET status='sent',last_error=NULL
+  WHERE status='pending' AND caregiver_plan IS NOT NULL AND sent_at IS NOT NULL AND (acknowledged_at IS NOT NULL OR resolved_at IS NOT NULL
+   OR NOT EXISTS(SELECT 1 FROM caregiver_families f JOIN pairs p ON p.parent_id=f.owner_id AND p.created_at=f.pair_created_at
+    WHERE f.owner_id=events.parent_id AND f.partner_id IS NOT NULL))`).run());
  const events=await latency.measure('maintenance_pending_ms',()=>env.DB.prepare("SELECT event_id FROM events WHERE status='pending' AND acknowledged_at IS NULL AND resolved_at IS NULL AND next_attempt<=? ORDER BY created_at LIMIT 25").bind(Date.now()).all<{event_id:string}>());
  // Bound recovery fan-out to leave capacity for proof reads and connection notices.
  await latency.measure('maintenance_dispatch_ms',async()=>{for(let index=0;index<events.results.length;index+=2){await Promise.all(events.results.slice(index,index+2).map(event=>{const trace=new Latency();trace.details.dispatch_source='maintenance';return dispatchEvent(env,event.event_id,requestId,trace,{background});}));}});

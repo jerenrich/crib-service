@@ -4788,6 +4788,24 @@ describe('two caregiver families',()=>{
   expect(reminder?.status).toBe('sent');
   expect(JSON.parse(String(pushRequests[1].init?.body))).toMatchObject({eventId:reminder?.event_id,episodeId:event.episodeId});
  });
+ it.each(['snoozed','partner left','owner left','partner left, re-uploaded','retry interrupted'])('keeps an accepted family alert sent, without another Watch push, when %s before the iPhone retry',async(reason)=>{
+  const {parent,partner,listener}=await family();await tokens(parent,'a');
+  const now=Date.now(),event=alert(listener);
+  vi.spyOn(Date,'now').mockReturnValue(now);
+  mockPush(503);mockPush();
+  expect(await (await call('listener/event',listener,event)).json()).toEqual({status:'pending'});
+  vi.mocked(Date.now).mockReturnValue(now+6000);
+  vi.mocked(fetch).mockImplementation(async(input,init)=>{pushRequests.push({url:String(input),init});return new Response(null,{status:200});});
+  if(reason==='snoozed')expect((await call('alert/acknowledge',parent,{eventId:event.eventId})).status).toBe(200);
+  else if(reason==='retry interrupted')await env.DB.prepare("UPDATE events SET status='sending',lease_until=? WHERE event_id=?").bind(now,event.eventId).run();
+  else if(reason==='owner left')await env.DB.prepare('DELETE FROM caregiver_families WHERE owner_id=?').bind(parent.deviceId).run();
+  else expect((await call('pairing/remove',partner,{})).status).toBe(200);
+  if(reason==='partner left, re-uploaded')expect((await call('listener/event',listener,event)).status).toBe(200);
+  await flushPending(testEnv);
+  expect(pushRequests).toHaveLength(2);
+  expect(await env.DB.prepare('SELECT status,sent_at,last_error FROM events WHERE event_id=?').bind(event.eventId).first())
+   .toEqual({status:'sent',sent_at:new Date(now).toISOString(),last_error:null});
+ });
  it('retries only the original alert, not each repeat, after an iPhone APNs outage',async()=>{
   const {parent,listener}=await family();await tokens(parent,'a');
   const now=Date.now(),event=alert(listener),phone='a'.repeat(64);let down=true;
