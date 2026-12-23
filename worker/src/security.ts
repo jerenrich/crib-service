@@ -148,5 +148,6 @@ export async function decryptToken(env:Env, encrypted:string):Promise<string> {
  const [iv,ciphertext]=encrypted.split('.');const result=await crypto.subtle.decrypt({name:'AES-GCM',iv:fromBase64(iv)},await encryptionKey(env),fromBase64(ciphertext));return new TextDecoder().decode(result);
 }
 export async function pushTokenHash(env:Env, encrypted:string|null):Promise<string|null> {
- return encrypted===null?null:sha256(await decryptToken(env,encrypted));
+ if(encrypted===null)return null;
+ try{return await sha256(await decryptToken(env,encrypted));}catch{return null;}
 }

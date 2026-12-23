@@ -1258,6 +1258,15 @@ describe('listener metadata and configuration',()=>{
  });
 });
 describe('direct Apple Watch alerts',()=>{
+ it('keeps listener status available when the Watch token was encrypted with an old key',async()=>{
+  const {parent}=await paired();
+  const oldKey=btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))));
+  const encrypted=await encryptToken({...testEnv,TOKEN_ENCRYPTION_KEY:oldKey},'cd'.repeat(32));
+  await env.DB.prepare('UPDATE devices SET watch_push_token=? WHERE id=?').bind(encrypted,parent.deviceId).run();
+  const response=await call('listener/status',parent,undefined,'GET');
+  expect(response.status).toBe(200);
+  expect(await response.json()).toMatchObject({paired:true,watchPushRegistered:true,watchPushTokenHash:null});
+ });
  it('reports the current Watch token hash and clears it on removal or unpairing',async()=>{
   const {parent}=await paired(),first='cd'.repeat(32),replacement='ef'.repeat(32);
   const status=async()=>await (await call('listener/status',parent,undefined,'GET')).json();
