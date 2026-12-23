@@ -24,6 +24,54 @@ final class WatchAlertSetupTests: XCTestCase {
         XCTAssertFalse(setup.inProgress)
     }
 
+    @MainActor func testRetryWithoutSnapshotKeepsConfirmedRegistration() async throws {
+        let setup = WatchAlertSetup()
+        var commands: [WatchCommand] = []
+        setup.sendRegistration = { commands.append($0); return true }
+        _ = try await setup.requestPermission { true }
+        setup.receivedToken("abc")
+        setup.accept(WatchSnapshot(parentMode: true, watchPushRegistered: true))
+        XCTAssertEqual(setup.phase, .registered)
+
+        setup.retryRegistration()
+
+        XCTAssertEqual(commands.map(\.token), ["abc", "abc"])
+        XCTAssertEqual(setup.phase, .registered)
+        XCTAssertFalse(setup.inProgress)
+    }
+
+    @MainActor func testRepeatedTokenCallbackKeepsConfirmedRegistration() async throws {
+        let setup = WatchAlertSetup()
+        var commands: [WatchCommand] = []
+        setup.sendRegistration = { commands.append($0); return true }
+        _ = try await setup.requestPermission { true }
+        setup.receivedToken("abc")
+        setup.accept(WatchSnapshot(parentMode: true, watchPushRegistered: true))
+        XCTAssertEqual(setup.phase, .registered)
+
+        setup.receivedToken("abc")
+
+        XCTAssertEqual(commands.map(\.token), ["abc", "abc"])
+        XCTAssertEqual(setup.phase, .registered)
+        XCTAssertFalse(setup.inProgress)
+    }
+
+    @MainActor func testDifferentTokenNeedsRegistrationConfirmation() async throws {
+        let setup = WatchAlertSetup()
+        var commands: [WatchCommand] = []
+        setup.sendRegistration = { commands.append($0); return true }
+        _ = try await setup.requestPermission { true }
+        setup.receivedToken("abc")
+        setup.accept(WatchSnapshot(parentMode: true, watchPushRegistered: true))
+        XCTAssertEqual(setup.phase, .registered)
+
+        setup.receivedToken("new")
+
+        XCTAssertEqual(commands.map(\.token), ["abc", "new"])
+        XCTAssertEqual(setup.phase, .syncing)
+        XCTAssertTrue(setup.inProgress)
+    }
+
     @MainActor func testTokenBeforeSessionActivationIsRetriedWithOriginalCommand() async throws {
         let setup = WatchAlertSetup()
         var activated = false
