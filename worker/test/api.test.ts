@@ -4788,6 +4788,21 @@ describe('two caregiver families',()=>{
   expect(reminder?.status).toBe('sent');
   expect(JSON.parse(String(pushRequests[1].init?.body))).toMatchObject({eventId:reminder?.event_id,episodeId:event.episodeId});
  });
+ it('retries only the original alert, not each repeat, after an iPhone APNs outage',async()=>{
+  const {parent,listener}=await family();await tokens(parent,'a');
+  const now=Date.now(),event=alert(listener),phone='a'.repeat(64);let down=true;
+  vi.spyOn(Date,'now').mockReturnValue(now);
+  vi.mocked(fetch).mockImplementation(async(input,init)=>{
+   const url=String(input);pushRequests.push({url,init});
+   return url.endsWith(phone)&&down?new Response(JSON.stringify({reason:'ServiceUnavailable'}),{status:503}):new Response(null,{status:200});
+  });
+  expect(await (await call('listener/event',listener,event)).json()).toEqual({status:'pending'});
+  for(let i=1;i<=3;i++){vi.mocked(Date.now).mockReturnValue(now+i*6000);expect(await runReminder(testEnv,parent.deviceId)).toBe(true);}
+  expect((await env.DB.prepare('SELECT status FROM events WHERE reminder_of IS NOT NULL').all()).results).toEqual(Array(3).fill({status:'sent'}));
+  down=false;pushRequests.length=0;
+  vi.mocked(Date.now).mockReturnValue(now+24000);await flushPending(testEnv);
+  expect(pushRequests.map(push=>[push.url.split('/').at(-1),JSON.parse(String(push.init?.body)).eventId])).toEqual([[phone,event.eventId]]);
+ });
  it('keeps an original family retry from adding the secondary after escalation',async()=>{
   const {parent,partner,listener}=await family();await tokens(parent,'a');await tokens(partner,'c');
   const now=Date.now(),event=alert(listener);

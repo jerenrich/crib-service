@@ -245,7 +245,9 @@ export async function dispatchFamilyEvent(env:Env,eventId:string,requestId=crypt
   }
  }
  // With no acceptance, terminal receipts must not hold back fresh reminders.
- const status=accepted?(retry||recoverableToken?'pending':'sent'):
+ // Once accepted, only the original alert is retried: later reminders already cover a
+ // repeat, and retrying each one would deliver a burst of stale alerts after an outage.
+ const status=accepted?((retry&&!alert.isRepeat)||recoverableToken?'pending':'sent'):
   uncertain?'uncertain':failed?'failed':retry||missingToken?'pending':'blocked';
  await env.DB.prepare("UPDATE events SET status=?,sent_at=CASE WHEN ? THEN COALESCE(sent_at,?) ELSE sent_at END,next_attempt=?,lease_until=NULL WHERE event_id=? AND claim_id=? AND status='sending'")
   .bind(status,Number(accepted),new Date(now).toISOString(),now+5000,eventId,claim).run();
