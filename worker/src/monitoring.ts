@@ -15,6 +15,14 @@ export async function latestMonitoringCommand(env:Env,pair:Pair,latency?:Latency
  const row=latency?await latency.read<Command>('reminder_control_ms',statement):await statement.first<Command>();
  return row?monitoringCommandRepresentation(row):null;
 }
+// The latest Stop that was requested but never took effect: the Listener reported
+// failure, or did not confirm before it expired. A later Start does not change
+// that the microphone kept running. Yields the time after which a heartbeat proves
+// it: a Stop can be applied until it expires, so an earlier heartbeat proves nothing.
+// Binds the current time in milliseconds; NULL when the latest Stop applied or may still apply.
+export const unconfirmedStopSQL=(pair='p')=>`(SELECT CASE WHEN m.status='failed' THEN m.created_at WHEN m.status='pending' AND m.expires_at<=? THEN m.expires_at END
+ FROM monitoring_commands m WHERE m.parent_id=${pair}.parent_id AND m.listener_id=${pair}.listener_id AND m.pair_created_at=${pair}.created_at
+ AND m.enabled=0 ORDER BY m.sequence DESC LIMIT 1)`;
 export async function requestMonitoring(env:Env,device:Device,value:Record<string,unknown>) {
  onlyKeys(value,['id','enabled']);const id=uuid(value.id);
  if(typeof value.enabled!=='boolean')throw new APIError(400,'Monitoring must be true or false.');
@@ -31,6 +39,11 @@ export async function requestMonitoring(env:Env,device:Device,value:Record<strin
    AND COALESCE(json_extract(payload,'$.isTest'),0)=0 AND ?=0
    AND EXISTS(SELECT 1 FROM monitoring_commands WHERE id=? AND claim_id=? AND parent_id=? AND listener_id=? AND enabled=0)`)
    .bind(new Date(now).toISOString(),pair.parent_id,pair.listener_id,enabled,id,claim,pair.parent_id,pair.listener_id),
+  // Both caregivers' phones cancel their alarm for a retired alert. If this Stop
+  // never takes effect and the alert resumes, it must be able to request a new one.
+  env.DB.prepare(`DELETE FROM silent_alarm_cycles WHERE listener_id=? AND pair_created_at=?
+   AND EXISTS(SELECT 1 FROM monitoring_commands WHERE id=? AND claim_id=? AND enabled=0)`)
+   .bind(pair.listener_id,pair.created_at,id,claim),
   // Dismiss the last observed heartbeat's outage, even before it becomes stale.
   // This remains effective
   // after an unconfirmed remote Pause expires, without claiming the mic stopped

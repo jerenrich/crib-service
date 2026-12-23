@@ -1,4 +1,4 @@
-import {monitoringCommandRepresentation,monitoringResumedSQL,heartbeatStartStatement} from './monitoring';
+import {unconfirmedStopSQL,monitoringCommandRepresentation,monitoringResumedSQL,heartbeatStartStatement} from './monitoring';
 import {Latency} from './latency';
 import {heartbeatTimeline} from './timeline';
 import {scheduleReminders} from './reminders';
@@ -31,22 +31,23 @@ export async function saveHeartbeat(env:Env,device:Device,value:Record<string,un
    WHERE r.parent_id=events.parent_id AND r.listener_id=events.listener_id AND r.episode_id=events.episode_id)`)
   .bind(new Date(observedAt).toISOString(),pair.parent_id,pair.listener_id);
  const online=env.DB.prepare("INSERT INTO connection_states(listener_id,state,changed_at) SELECT ?,'online',? WHERE EXISTS(SELECT 1 FROM pairs WHERE parent_id=? AND listener_id=? AND created_at=?) ON CONFLICT DO NOTHING").bind(device.id,new Date(observedAt).toISOString(),pair.parent_id,pair.listener_id,pair.created_at);
- type Parent={config:string;alerts_muted_until:number};
+ type Parent={config:string;alerts_muted_until:number;unconfirmed_stop:number|null};
  const result=await latency.confirmedWrite<unknown,Parent>('heartbeat',()=>env.DB.batch([heartbeatWrite,...heartbeatTimeline(env,pair,heartbeat,previous,observedAt),...resolutionWrites,...(resolutions.length?[retire]:[]),...(heartbeat.monitoring?[online]:[]),
   env.DB.prepare("UPDATE events SET resolved_at=COALESCE(resolved_at,?) WHERE parent_id=? AND listener_id=? AND resolved_at IS NULL AND json_extract(payload,'$.type')='listener_disconnected' AND EXISTS(SELECT 1 FROM heartbeats h WHERE h.listener_id=events.listener_id AND json_extract(h.metadata,'$.__heartbeatReceipt')=?)").bind(new Date(observedAt).toISOString(),pair.parent_id,pair.listener_id,receiptID),
   // Monitoring after an applied Stop counts as Start, even without the Start report.
   ...(heartbeat.monitoring?[heartbeatStartStatement(env,pair,observedAt)]:[]),
   // Monitoring again (from this heartbeat) ends an unexpected-stop episode.
   ...(heartbeat.monitoring?[env.DB.prepare(`UPDATE events SET resolved_at=COALESCE(resolved_at,?) WHERE parent_id=? AND listener_id=? AND resolved_at IS NULL AND ${monitoringResumedSQL}`).bind(new Date(observedAt).toISOString(),pair.parent_id,pair.listener_id)]:[]),
-  env.DB.prepare('SELECT d.config,d.alerts_muted_until FROM devices d JOIN pairs p ON p.parent_id=d.id WHERE p.parent_id=? AND p.listener_id=? AND p.created_at=?').bind(pair.parent_id,pair.listener_id,pair.created_at)
- ]),()=>env.DB.prepare(`SELECT d.config,d.alerts_muted_until FROM heartbeats h
+  env.DB.prepare(`SELECT d.config,d.alerts_muted_until,${unconfirmedStopSQL()} AS unconfirmed_stop FROM devices d JOIN pairs p ON p.parent_id=d.id WHERE p.parent_id=? AND p.listener_id=? AND p.created_at=?`).bind(observedAt,pair.parent_id,pair.listener_id,pair.created_at)
+ ]),()=>env.DB.prepare(`SELECT d.config,d.alerts_muted_until,${unconfirmedStopSQL()} AS unconfirmed_stop FROM heartbeats h
   JOIN pairs p ON p.listener_id=h.listener_id JOIN devices d ON d.id=p.parent_id
   WHERE p.parent_id=? AND p.listener_id=? AND p.created_at=? AND json_extract(h.metadata,'$.__heartbeatReceipt')=?`)
-  .bind(pair.parent_id,pair.listener_id,pair.created_at,receiptID).all<Parent>());
+  .bind(observedAt,pair.parent_id,pair.listener_id,pair.created_at,receiptID).all<Parent>());
  if(result.source==='reply'&&!result.results[0].meta.changes)throw new APIError(409,'Pairing changed. Pair again.');
  const parent=result.source==='receipt'?result.receipt:result.results[result.results.length-1].results[0] as Parent|undefined;
- // Re-arm after a stale/offline mute-expiry check when the Listener reconnects.
- if(parent?.alerts_muted_until&&heartbeat.monitoring&&heartbeat.state==='crying'&&heartbeat.currentEpisode)await latency.measure('heartbeat_schedule_ms',()=>scheduleReminders(env,pair.parent_id));
+ // Re-arm after a stale/offline mute-expiry check when the Listener reconnects, or
+ // after a Pause the Listener never carried out stopped the reminders.
+ if(parent&&(parent.alerts_muted_until||parent.unconfirmed_stop!==null)&&heartbeat.monitoring&&heartbeat.state==='crying'&&heartbeat.currentEpisode)await latency.measure('heartbeat_schedule_ms',()=>scheduleReminders(env,pair.parent_id));
  return parent?configuration(JSON.parse(parent.config)):defaultConfiguration;
 }
 export async function listenerStatus(env:Env,device:Device,latency=new Latency()) {

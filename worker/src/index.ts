@@ -1,6 +1,6 @@
 import {familyFor,sharedDevice,decorateFamilyStatus,inviteCaregiver,joinCaregiver,updateDuty,detachCaregiver} from './caregivers';
 import {confirmAlarmScheduled,recordAlarmAttempts} from './alarm-scheduling';
-import {retiredWatchTest,sendWatchTest} from './watch-test';
+import {retiredWatchTest,sendWatchTest,sendPartnerTest} from './watch-test';
 import {sendStandaloneProbe} from './watch-latency-probe';
 import {requestMonitoring,completeMonitoring} from './monitoring';
 import {timeline} from './timeline';
@@ -137,6 +137,7 @@ export default {
      case 'POST /v1/test-push':{
       if(device.role!=='parent')throw new APIError(403,'Only the Parent can request a test.');
       await rateLimit(env,'test-push',device.id,6,600);
+      if(family?.partner_id===device.id){result=await sendPartnerTest(env,device,family,requestId,latency);break;}
       const pair=await pairFor(env,device);if(!pair)throw new APIError(409,'Pair a Listener first.');
       const listener=await env.DB.prepare('SELECT * FROM devices WHERE id=?').bind(pair.listener_id).first<import('./types').Device>();
       if(!listener)throw new APIError(409,'Listener unavailable.');
