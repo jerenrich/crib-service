@@ -48,13 +48,13 @@ export async function requestMonitoring(env:Env,device:Device,value:Record<strin
   // This remains effective
   // after an unconfirmed remote Pause expires, without claiming the mic stopped
   // or suppressing an outage after a later heartbeat.
-  env.DB.prepare(`INSERT INTO connection_notices(id,listener_id,parent_id,state,observed_at,created_at,status)
-   SELECT ?,p.listener_id,p.parent_id,'offline',h.received_at,?,'cancelled'
+  env.DB.prepare(`INSERT INTO connection_notices(id,listener_id,parent_id,state,observed_at,created_at,status,dismissed_by_pause)
+   SELECT ?,p.listener_id,p.parent_id,'offline',h.received_at,?,'cancelled',1
    FROM pairs p JOIN heartbeats h ON h.listener_id=p.listener_id
    WHERE p.parent_id=? AND p.listener_id=? AND p.created_at=? AND ?=0
    AND ${coveringHeartbeatSQL()}
    AND EXISTS(SELECT 1 FROM monitoring_commands WHERE id=? AND claim_id=? AND enabled=0)
-   ON CONFLICT(listener_id,state,observed_at) DO UPDATE SET status='cancelled',lease_until=NULL
+   ON CONFLICT(listener_id,state,observed_at) DO UPDATE SET status='cancelled',lease_until=NULL,dismissed_by_pause=1
    WHERE connection_notices.parent_id=excluded.parent_id`)
    .bind(crypto.randomUUID(),now,pair.parent_id,pair.listener_id,pair.created_at,enabled,id,claim),
   env.DB.prepare(`UPDATE events SET resolved_at=COALESCE(resolved_at,?)
