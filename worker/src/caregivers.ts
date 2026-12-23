@@ -264,7 +264,7 @@ export async function decorateFamilyStatus(env:Env,device:Device,f:Family,result
  const ids=new Set(allowed.map(r=>r.event_id));
  return {...status,caregiverDuty:await familyStatus(env,device,f),phonePushRegistered:!!actual.push_token,watchPushRegistered:!!actual.watch_push_token,
  silentWatchAlarmsEnabled:actual.silent_watch_alarms===1,alarmMethods:{appWake:actual.alarm_app_wake!==0,extension:actual.alarm_extension===1},
- alerts:Array.isArray(status.alerts)?status.alerts.filter(a=>ids.has(a.eventId)||a.acknowledgedAt||a.resolvedAt):[],
+ alerts:Array.isArray(status.alerts)?status.alerts.filter(a=>a.isTest?device.id===(a.targetCaregiverId??f.owner_id):ids.has(a.eventId)||a.acknowledgedAt||a.resolvedAt):[],
  notificationRelevance:rows.length>1000?null:{cryEpisodeIDs:allowed.filter(r=>!(JSON.parse(r.payload) as Alert).isTest).map(r=>r.episode_id),testEventIDs:allowed.filter(r=>(JSON.parse(r.payload) as Alert).isTest).map(r=>r.event_id)}};
 }
 

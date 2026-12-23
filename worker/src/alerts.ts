@@ -346,9 +346,12 @@ export async function acknowledge(env:Env,device:Device,value:Record<string,unkn
     SELECT ?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM pairs WHERE parent_id=? AND listener_id=? AND created_at=?) AND ${access.sql}
     AND EXISTS(SELECT 1 FROM events WHERE event_id=? AND parent_id=? AND listener_id=? AND acknowledged_at IS NULL)
     ON CONFLICT DO NOTHING`).bind(id,claim,device.id,pair.listener_id,pair.created_at,actedAt,until,pair.parent_id,pair.listener_id,pair.created_at,...access.args,id,device.id,pair.listener_id),
-   // Never shorten a longer snooze that is already running; an expired one mutes nothing.
-   env.DB.prepare(`UPDATE devices SET alerts_muted_until=?,alerts_muted_at=?,alerts_muted_by=? WHERE id=? AND ?>? AND ?>alerts_muted_until
-    AND EXISTS(SELECT 1 FROM alert_snoozes WHERE event_id=? AND claim_id=?)`).bind(until,actedAt,actorId,device.id,until,now,until,id,claim),
+   // Never shorten a longer snooze that is already running. One that arrives after it
+   // ended mutes nothing now, but still record its past deadline: reminders then resume
+   // for a cry the Listener still reports, with a new alarm request, since the phone
+   // that was snoozed may have cancelled its alarm.
+   env.DB.prepare(`UPDATE devices SET alerts_muted_until=?,alerts_muted_at=?,alerts_muted_by=? WHERE id=? AND ?>alerts_muted_until
+    AND EXISTS(SELECT 1 FROM alert_snoozes WHERE event_id=? AND claim_id=?)`).bind(until,actedAt,actorId,device.id,until,id,claim),
    journal,
    // Alerts created after the snooze window ended stay active.
    env.DB.prepare(`UPDATE events SET acknowledged_at=COALESCE(acknowledged_at,?) WHERE parent_id=? AND listener_id=?

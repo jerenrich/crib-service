@@ -4492,9 +4492,30 @@ describe('late Snooze delivery',()=>{
   const saved=await env.DB.prepare('SELECT event_id,acknowledged_at FROM events').all<{event_id:string;acknowledged_at:string|null}>();
   expect(saved.results.find(e=>e.event_id===event.eventId)?.acknowledged_at).not.toBeNull();
   expect(saved.results.find(e=>e.event_id===newer.eventId)?.acknowledged_at).toBeNull();
-  expect(await env.DB.prepare('SELECT alerts_muted_until FROM devices WHERE id=?').bind(parent.deviceId).first()).toEqual({alerts_muted_until:0});
+  expect(await env.DB.prepare('SELECT alerts_muted_until FROM devices WHERE id=?').bind(parent.deviceId).first()).toEqual({alerts_muted_until:now+61000});
   clock.mockReturnValue(now+20*60000+6000);mockPush();
   expect(await runReminder(testEnv,parent.deviceId)).toBe(true);expect(pushRequests).toHaveLength(3);
+ });
+ it('keeps reminding, with a new alarm request, when a Snooze arrives after its window during ongoing crying',async()=>{
+  const {parent,listener,event}=await crying();
+  await env.DB.prepare('UPDATE devices SET silent_watch_alarms=1,alarm_receipts_version=1 WHERE id=?').bind(parent.deviceId).run();
+  const pair=await env.DB.prepare('SELECT created_at FROM pairs WHERE parent_id=?').bind(parent.deviceId).first<{created_at:number}>();
+  const now=Date.now(),clock=vi.spyOn(Date,'now').mockReturnValue(now);
+  // This alarm was confirmed, so no further request is due until the snooze cycle changes.
+  await env.DB.prepare(`INSERT INTO silent_alarm_cycles(parent_id,episode_id,listener_id,pair_created_at,cycle_at,cycle_id,first_requested_at,last_requested_at,request_count,request_claim_id,request_event_ids,confirmed_at)
+   VALUES(?,?,?,?,0,?,?,?,1,?,json_array(?),?)`).bind(parent.deviceId,event.episodeId,listener.deviceId,pair!.created_at,crypto.randomUUID(),now,now,crypto.randomUUID(),event.eventId,now).run();
+  clock.mockReturnValue(now+62000);
+  expect((await call('alert/acknowledge',parent,{eventId:event.eventId,actedAt:new Date(now+1000).toISOString()})).status).toBe(200);
+  // Old crying evidence alone cannot restart it.
+  expect(await runReminder(testEnv,parent.deviceId)).toBe(false);
+  clock.mockReturnValue(now+64000);
+  expect((await call('listener/heartbeat',listener,{listenerId:listener.deviceId,timestamp:new Date(now+64000).toISOString(),monitoring:true,powerConnected:true,
+   state:'crying',episodes:[],currentEpisode:{id:event.episodeId,startedAt:event.cryStartedAt}})).status).toBe(200);
+  await env.DB.prepare('UPDATE heartbeats SET received_at=? WHERE listener_id=?').bind(new Date(now+64000).toISOString(),listener.deviceId).run();
+  const sent=pushRequests.length;mockPush();
+  expect(await runReminder(testEnv,parent.deviceId)).toBe(true);
+  expect(pushRequests).toHaveLength(sent+1);
+  expect(await env.DB.prepare('SELECT cycle_at,confirmed_at FROM silent_alarm_cycles').first()).toEqual({cycle_at:now+61000,confirmed_at:null});
  });
  it('keeps a snooze that is still running from the tap, and never shortens a longer one',async()=>{
   const {parent,event}=await crying();
@@ -4764,6 +4785,8 @@ describe('two caregiver families',()=>{
   expect((await call('alert/acknowledge',parent,{eventId:own[0].eventId})).status).toBe(403);
   expect((await call('alert/acknowledge',partner,{eventId:own[0].eventId})).status).toBe(200);
   expect((await status(partner)).alerts[0].acknowledgedAt).not.toBeNull();
+  // Once confirmed it still belongs only to the partner.
+  expect((await status(parent)).alerts).toHaveLength(0);
   mockPush(200,2);expect((await call('test-push',parent)).status).toBe(200);
   expect(pushRequests.slice(2).map(r=>r.url.slice(-64)).sort()).toEqual(['a'.repeat(64),'b'.repeat(64)]);
  });

@@ -1097,7 +1097,7 @@ import UIKit
         log.monitoringCommand(phase: "timed_out", role: "parent", enabled: command.enabled, commandID: command.id)
         monitoringControlError = command.enabled
             ? "Monitoring could not be started or verified. Open Crib Service on the nursery phone, check microphone permission and internet access, then try again. Do not rely on alerts until Monitoring is confirmed."
-            : "Monitoring pause could not be verified. Check the nursery phone. Detection may still be active. If the service received your request, repeating crying alerts and the current connection-loss alerts were stopped."
+            : "Monitoring pause could not be verified. Check the nursery phone. Detection may still be active. If the service received your request, it stopped the current crying and connection-loss alerts. Crying alerts resume if the nursery phone still reports sustained crying."
         monitoringControlMessage = nil; pendingMonitoringCommand = nil; monitoringControlDeadline = nil
         persistMonitoringControl()
     }
