@@ -273,8 +273,61 @@ describe('connection alerts, readiness and replacement',()=>{
   await call('listener/heartbeat',listener,beat(listener,false));mockPush();await flushConnections(testEnv);
   expect(pushRequests).toHaveLength(0);
   vi.spyOn(Date,'now').mockReturnValue(Date.now()+16000);
+  await call('listener/heartbeat',listener,beat(listener,false));
   await flushConnections(testEnv);
   expect(pushRequests).toHaveLength(1);expect(JSON.parse(String(pushRequests[0].init?.body)).connectionState).toBe('stopped');
+ });
+ it('does not send a recovered stop notice during the grace period of a later stop',async()=>{
+  const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
+  const start=Date.now(),clock=vi.spyOn(Date,'now').mockReturnValue(start);
+  const report=async(offset:number,active:boolean)=>{
+   clock.mockReturnValue(start+offset);
+   expect((await call('listener/heartbeat',listener,beat(listener,active))).status).toBe(200);
+   await flushConnections(testEnv);
+  };
+  await report(0,true);
+  await report(1000,false);
+  const first=await env.DB.prepare("SELECT id FROM connection_notices WHERE state='stopped'").first<string>('id');
+  await report(5000,true);
+  expect(await env.DB.prepare('SELECT status FROM connection_notices WHERE id=?').bind(first).first('status')).toBe('cancelled');
+  await report(10000,false);
+  clock.mockReturnValue(start+17000);
+  await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(0);
+  const timeline=await (await call('timeline',parent,undefined,'GET')).json() as {events:{kind:string}[]};
+  expect(timeline.events.filter(e=>e.kind==='connection_alert')).toEqual([]);
+  expect(await runReminder(testEnv,parent.deviceId)).toBe(false);
+  clock.mockReturnValue(start+26000);
+  mockPush();await flushConnections(testEnv);await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(1);
+  const second=await env.DB.prepare("SELECT id FROM connection_notices WHERE state='stopped' AND status='sent'").first<string>('id');
+  expect(new Headers(pushRequests[0].init?.headers).get('apns-id')).toBe(second);
+  expect(JSON.parse(String(pushRequests[0].init?.body)).connectionState).toBe('stopped');
+  clock.mockReturnValue(start+32000);
+  expect(await runReminder(testEnv,parent.deviceId)).toBe(false);
+  expect(pushRequests).toHaveLength(1);
+ });
+ it('rechecks the stop transition after claiming a retry for a stopped notice',async()=>{
+  const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
+  await call('listener/heartbeat',listener,beat(listener));await flushConnections(testEnv);
+  await call('listener/heartbeat',listener,beat(listener,false));await stoppedNoticeDue();
+  mockPush(503);await flushConnections(testEnv);
+  const retry=await env.DB.prepare('SELECT id,next_attempt,status FROM connection_notices').first<{id:string;next_attempt:number;status:string}>();
+  expect(retry?.status).toBe('pending');
+  vi.spyOn(Date,'now').mockReturnValue(retry!.next_attempt);
+  const db=interceptDB(async(sql,_args,method,execute)=>{
+   const result=await execute();
+   if(sql.startsWith("UPDATE connection_notices SET status='sending'")&&method==='all'){
+    expect((await call('listener/heartbeat',listener,beat(listener))).status).toBe(200);
+    await flushConnections(testEnv);
+    expect((await call('listener/heartbeat',listener,beat(listener,false))).status).toBe(200);
+    await flushConnections(testEnv);
+   }
+   return result;
+  });
+  await flushConnections({...testEnv,DB:db});
+  expect(await env.DB.prepare('SELECT status,attempts FROM connection_notices WHERE id=?').bind(retry!.id).first()).toEqual({status:'cancelled',attempts:2});
+  expect(pushRequests).toHaveLength(1);
  });
  it('uses scheduled checks to warn both devices after three minutes and shares the crying snooze',async()=>{
   const {parent,listener}=await paired();
