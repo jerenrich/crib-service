@@ -433,7 +433,7 @@ export async function flushPending(env:Env,requestId=crypto.randomUUID(),latency
  await latency.measure('maintenance_schedule_ms',async()=>{
  const parents=await env.DB.prepare(`SELECT DISTINCT parent_id FROM events WHERE resolved_at IS NULL
   AND (acknowledged_at IS NULL OR json_extract(payload,'$.type') IN ('listener_disconnected','monitoring_failed'))
-  AND status IN ('pending','blocked','sent','uncertain') AND COALESCE(last_error,'')!='expired_event'
+  AND status IN ('pending','blocked','sent','uncertain','failed') AND COALESCE(last_error,'')!='expired_event'
   AND COALESCE(json_extract(payload,'$.isTest'),0)=0 ORDER BY parent_id LIMIT 25`).all<{parent_id:string}>();
  for(let index=0;index<parents.results.length;index+=5)await Promise.all(parents.results.slice(index,index+5).map(p=>scheduleRemindersSafely(env,p.parent_id,requestId)));
  });

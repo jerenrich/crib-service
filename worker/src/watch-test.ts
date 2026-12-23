@@ -51,11 +51,12 @@ export async function sendPartnerTest(env:Env,device:Device,family:Family,reques
   cryStartedAt:new Date(now-duration*1000).toISOString(),durationSeconds:duration,createdAt:new Date(now).toISOString(),isRepeat:false,isTest:true,targetCaregiverId:device.id};
  let eventRef:string|undefined;try{eventRef=await eventReference(env,alert.eventId);latency.eventRef=eventRef;}catch{/* Best effort. */}
  const destinations=([['phone',target.push_token],['watch',target.watch_push_token]] as const).filter(([,token])=>token!==null);
+ if(!destinations.length)throw new APIError(409,'Enable notifications on this iPhone or its Watch before testing.');
  // A crash during the sends leaves the event uncertain, never pending.
  const inserted=await env.DB.prepare(`INSERT INTO events(event_id,episode_id,listener_id,parent_id,is_repeat,payload,status,attempts,created_at)
   SELECT ?,?,?,?,0,?,?,1,? WHERE EXISTS(SELECT 1 FROM caregiver_families f JOIN pairs p ON p.parent_id=f.owner_id AND p.created_at=f.pair_created_at
    WHERE f.owner_id=? AND f.partner_id=? AND p.listener_id=?)`)
-  .bind(alert.eventId,alert.episodeId,alert.listenerId,family.owner_id,JSON.stringify(alert),destinations.length?'uncertain':'failed',now,family.owner_id,device.id,alert.listenerId).run();
+  .bind(alert.eventId,alert.episodeId,alert.listenerId,family.owner_id,JSON.stringify(alert),'uncertain',now,family.owner_id,device.id,alert.listenerId).run();
  if(!inserted.meta.changes)throw new APIError(409,'Pairing changed. Refresh and pair again.');
  const results=await Promise.all(destinations.map(async([destination,token])=>{
   const timing=new Latency(),started=Date.now();timing.eventRef=eventRef;timing.deliveryAttempt=1;
@@ -71,7 +72,9 @@ export async function sendPartnerTest(env:Env,device:Device,family:Family,reques
   await recordDiagnostic(env,{requestId,started,operation:'watch_test_dispatch',stage:'push',outcome:result.reason??result.status,eventRef,target:destination,attempt:1,httpStatus:result.httpStatus,details:timing.details});
   return result.status;
  }));
- const status=results.length&&results.every(result=>result==='sent')?'sent':results.includes('sent')||results.includes('uncertain')?'uncertain':'failed';
+ const status=results.every(result=>result==='sent')?'sent':results.includes('sent')||results.includes('uncertain')?'uncertain':'failed';
  await env.DB.prepare('UPDATE events SET status=?,sent_at=? WHERE event_id=?').bind(status,status==='sent'?new Date().toISOString():null,alert.eventId).run();
+ // Nothing retries this test, so never let the app wait for one that was not sent.
+ if(status==='failed')throw new APIError(503,'The test notification could not be sent. Try again.');
  return {status};
 }

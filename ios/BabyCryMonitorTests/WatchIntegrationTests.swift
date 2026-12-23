@@ -187,7 +187,7 @@ final class WatchIntegrationTests: XCTestCase {
         XCTAssertEqual(fixture.defaults.data(forKey: "silentCryAlarmSchedulingReceipts"), receipt)
     }
 
-    @MainActor func testLateWatchSnoozeCountsFromTheTapAndSparesNewerAlarmWork() async throws {
+    @MainActor func testLateWatchSnoozeCountsFromTheTapAndSparesAlarmsAfterItsWindow() async throws {
         guard #available(iOS 26.0, *) else { throw XCTSkip("Silent crying alarms require iOS 26.") }
         let fixture = try Fixture()
         fixture.defaults.set(true, forKey: "silentWatchAlarmsEnabled")
@@ -211,7 +211,8 @@ final class WatchIntegrationTests: XCTestCase {
         XCTAssertEqual(SilentCryAlarmSnooze(defaults: fixture.defaults).actedAt(snoozed), tapped)
         let data = try XCTUnwrap(fixture.defaults.data(forKey: "silentCryAlarmSchedulingReceipts"))
         let receipts = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [[String: String]])
-        XCTAssertEqual(receipts.map { $0["episodeID"] }, [newerEpisode.uuidString])
+        // Either episode may still be active, so status sync decides, not this old tap.
+        XCTAssertEqual(receipts.map { $0["episodeID"] }, [oldEpisode.uuidString, newerEpisode.uuidString])
 
         // A Snooze whose window is still running mutes only the rest of it.
         let recent = UUID(), recentTap = Date().addingTimeInterval(-30)

@@ -397,13 +397,10 @@ import UIKit
             revision += 1
             cancelAll(reason: "snoozed")
             status = "Alerts snoozed. Acknowledgement syncs when connected."
-        } else {
-            // This Snooze arrived after its window ended. End only the alarms it
-            // covered; a newer episode's alarm, or one being scheduled now, continues.
-            let covered = Set(records.filter { $0.isTest != true && $0.scheduledAt <= until }.map(\.episodeID))
-            pendingReceipts = pendingReceipts.filter { !covered.contains($0.episodeID) }
-            if !covered.isEmpty { cancel(covered, reason: "snoozed", operation: "cancel_late_snooze") }
         }
+        // A Snooze that arrives after its window ended leaves alarms alone: the episode
+        // may be active again, and the service would not request another alarm for it.
+        // The next status sync cancels alarms for episodes that are over.
         trace("snoozed", eventID)
     }
 

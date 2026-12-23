@@ -4736,6 +4736,15 @@ describe('two caregiver families',()=>{
   vi.spyOn(Date,'now').mockReturnValue(Date.now()+6000);mockPush(200,count);
   expect(await runReminder(testEnv,parent.deviceId)).toBe(true);expect(pushRequests).toHaveLength(count*2);
  });
+ it('repairs a lost reminder timer after every family push was rejected',async()=>{
+  const {parent,listener}=await family();await tokens(parent,'a');
+  for(let i=0;i<2;i++)pushResponses.push({body:JSON.stringify({reason:'PayloadTooLarge'}),status:413});
+  await call('listener/event',listener,alert(listener));
+  const reminders=env.ALERT_REMINDERS.getByName(parent.deviceId);
+  await runInDurableObject(reminders,async(_instance,state)=>state.storage.deleteAlarm());
+  await flushPending(testEnv);
+  expect(await runInDurableObject(reminders,async(_instance,state)=>state.storage.getAlarm())).not.toBeNull();
+ });
  it('recovers a family event already stuck on rejected or cancelled deliveries',async()=>{
   const {parent,listener}=await family();await tokens(parent,'a');
   mockPush(200,2);const event=alert(listener);await call('listener/event',listener,event);
@@ -4761,9 +4770,9 @@ describe('two caregiver families',()=>{
  it('drops a partner’s rejected token and never retries that test to the owner',async()=>{
   const {parent,partner}=await family();await tokens(parent,'a');await tokens(partner,'c');
   pushResponses.push({body:JSON.stringify({reason:'Unregistered'}),status:410},{body:JSON.stringify({reason:'Unregistered'}),status:410});
-  expect(await (await call('test-push',partner)).json()).toEqual({status:'failed'});
+  expect((await call('test-push',partner)).status).toBe(503);
   expect(await env.DB.prepare('SELECT push_token,watch_push_token FROM devices WHERE id=?').bind(partner.deviceId).first()).toEqual({push_token:null,watch_push_token:null});
-  expect(await (await call('test-push',partner)).json()).toEqual({status:'failed'});
+  expect((await call('test-push',partner)).status).toBe(409);
   await flushPending(testEnv);expect(pushRequests).toHaveLength(2);
  });
  it('joins once, shares nursery configuration, and keeps per-person opt-outs through exclusive role swaps',async()=>{
