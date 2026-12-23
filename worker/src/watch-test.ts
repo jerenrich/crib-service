@@ -74,7 +74,8 @@ export async function sendPartnerTest(env:Env,device:Device,family:Family,reques
  }));
  const status=results.every(result=>result==='sent')?'sent':results.includes('sent')||results.includes('uncertain')?'uncertain':'failed';
  await env.DB.prepare('UPDATE events SET status=?,sent_at=? WHERE event_id=?').bind(status,status==='sent'?new Date().toISOString():null,alert.eventId).run();
- // Nothing retries this test, so never let the app wait for one that was not sent.
- if(status==='failed')throw new APIError(503,'The test notification could not be sent. Try again.');
+ // Nothing retries this test, so never let the app wait for a device that was not sent one.
+ const unsent=destinations.filter((_,index)=>!['sent','uncertain'].includes(results[index])).map(([destination])=>destination==='phone'?'iPhone':'Watch');
+ if(unsent.length)throw new APIError(503,`The test notification could not be sent to your ${unsent.join(' or ')}. Try again.`);
  return {status};
 }

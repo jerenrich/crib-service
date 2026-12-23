@@ -4767,6 +4767,16 @@ describe('two caregiver families',()=>{
   mockPush(200,2);expect((await call('test-push',parent)).status).toBe(200);
   expect(pushRequests.slice(2).map(r=>r.url.slice(-64)).sort()).toEqual(['a'.repeat(64),'b'.repeat(64)]);
  });
+ it.each([['phone','a Watch',503,'Watch'],['watch','an iPhone',503,'iPhone']] as const)('tells the partner when only the %s test was sent, not %s',async(sent,_other,code,named)=>{
+  const {partner}=await family();await tokens(partner,'c');
+  vi.stubGlobal('fetch',vi.fn(async(input:string|URL|Request)=>{
+   const target=String(input).endsWith('d'.repeat(64))?'watch':'phone';
+   return target===sent?new Response('',{status:200}):new Response(JSON.stringify({reason:'ServiceUnavailable'}),{status:503});
+  }));
+  const response=await call('test-push',partner);
+  expect(response.status).toBe(code);expect(await response.text()).toContain(`your ${named}.`);
+  expect(await env.DB.prepare('SELECT status FROM events').first('status')).toBe('uncertain');
+ });
  it('drops a partner’s rejected token and never retries that test to the owner',async()=>{
   const {parent,partner}=await family();await tokens(parent,'a');await tokens(partner,'c');
   pushResponses.push({body:JSON.stringify({reason:'Unregistered'}),status:410},{body:JSON.stringify({reason:'Unregistered'}),status:410});
