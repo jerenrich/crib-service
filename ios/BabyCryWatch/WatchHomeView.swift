@@ -15,7 +15,7 @@ struct WatchHomeView: View {
                         if let alert = model.alert { alertCard(alert, now: context.date) }
                         else { nurseryCard(now: context.date) }
                         if model.acknowledgementPending {
-                            Text("Acknowledgement queued for iPhone. The snooze starts when it syncs.").font(.caption2).foregroundStyle(.orange)
+                            Text("Waiting to sync with iPhone. Other devices may keep alerting until then. A snooze counts from your tap.").font(.caption2).foregroundStyle(.orange)
                         }
                         if let until = model.snapshot.alertsMutedUntil, until > context.date {
                             VStack(spacing: 4) {
