@@ -1126,7 +1126,7 @@ import UIKit
         if !confirmMonitoringControl(command, status: status) { checkMonitoringControlDeadline() }
     }
     @discardableResult private func confirmMonitoringControl(_ command: MonitoringCommand, status: ParentStatus) -> Bool {
-        guard status.paired, status.monitoring == command.enabled,
+        guard status.paired, status.monitoring == command.enabled, status.detectionPaused == nil,
               let heartbeat = status.lastHeartbeat, let serverTime = status.serverTime,
               heartbeat >= command.createdAt, (0...30).contains(serverTime.timeIntervalSince(heartbeat)) else { return false }
         monitoringControlMessage = command.enabled ? "Monitoring confirmed on nursery phone" : status.microphoneActive == true ? "Standby confirmed · Nursery microphone remains active" : "Monitoring stopped on nursery phone"
