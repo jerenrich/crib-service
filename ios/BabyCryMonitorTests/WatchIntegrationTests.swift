@@ -161,6 +161,66 @@ final class WatchIntegrationTests: XCTestCase {
         XCTAssertNil(fixture.defaults.object(forKey: "silentCryAlarmMutedUntil"))
     }
 
+    @MainActor func testRealSnoozePreservesConfiguredTestAlarm() throws {
+        guard #available(iOS 26.0, *) else { throw XCTSkip("Silent crying alarms require iOS 26.") }
+        let fixture = try Fixture()
+        fixture.defaults.set(true, forKey: "silentWatchAlarmsEnabled")
+        let now = Date()
+        let records = [
+            SilentAlarmRecord(episodeID: UUID(), eventID: UUID(), snoozeDuration: 60, scheduledAt: now),
+            SilentAlarmRecord(episodeID: UUID(), eventID: UUID(), snoozeDuration: 60, scheduledAt: now, isTest: false),
+            SilentAlarmRecord(episodeID: UUID(), eventID: UUID(), snoozeDuration: 60, scheduledAt: now, isTest: true)
+        ]
+        let real = records[0], test = records[2]
+        fixture.defaults.set(try JSONEncoder().encode(records), forKey: "silentCryAlarmRecords")
+        var active = Set(records.map(\.episodeID))
+        let service = SilentCryAlarmService(defaults: fixture.defaults,
+            activeAlarmIDs: { Array(active) }, cancelAlarm: { active.remove($0) })
+        service.snoozeLocally(eventID: real.eventID, duration: real.snoozeDuration)
+
+        XCTAssertEqual(active, [test.episodeID])
+
+        service.disableLocally(source: .user)
+        XCTAssertTrue(active.isEmpty)
+    }
+
+    @MainActor func testWatchStopTestPreservesRealAlarmWithoutSnoozing() throws {
+        guard #available(iOS 26.0, *) else { throw XCTSkip("Silent crying alarms require iOS 26.") }
+        let fixture = try Fixture()
+        fixture.defaults.set(true, forKey: "silentWatchAlarmsEnabled")
+        let real = SilentAlarmRecord(episodeID: UUID(), eventID: UUID(), snoozeDuration: 60, scheduledAt: Date())
+        let test = SilentAlarmRecord(episodeID: UUID(), eventID: UUID(), snoozeDuration: 60, scheduledAt: Date(), isTest: true)
+        fixture.defaults.set(try JSONEncoder().encode([real, test]), forKey: "silentCryAlarmRecords")
+        var active: Set = [real.episodeID, test.episodeID]
+        let service = SilentCryAlarmService(defaults: fixture.defaults,
+            activeAlarmIDs: { Array(active) }, cancelAlarm: { active.remove($0) })
+        service.receiveWatchSnooze(WatchCommand(kind: .acknowledge, eventId: test.eventID, isTest: true),
+            eventID: test.eventID, duration: test.snoozeDuration)
+
+        XCTAssertEqual(active, [real.episodeID])
+        XCTAssertNil(fixture.defaults.object(forKey: "silentCryAlarmMutedUntil"))
+    }
+
+    @MainActor func testRealSnoozeKeepsMuteWhenAlarmCancellationFails() throws {
+        guard #available(iOS 26.0, *) else { throw XCTSkip("Silent crying alarms require iOS 26.") }
+        let fixture = try Fixture()
+        fixture.defaults.set(true, forKey: "silentWatchAlarmsEnabled")
+        let real = SilentAlarmRecord(episodeID: UUID(), eventID: UUID(), snoozeDuration: 60, scheduledAt: Date())
+        let test = SilentAlarmRecord(episodeID: UUID(), eventID: UUID(), snoozeDuration: 60, scheduledAt: Date(), isTest: true)
+        fixture.defaults.set(try JSONEncoder().encode([real, test]), forKey: "silentCryAlarmRecords")
+        var attempted: [UUID] = []
+        let service = SilentCryAlarmService(defaults: fixture.defaults,
+            activeAlarmIDs: { [test.episodeID, real.episodeID] }, cancelAlarm: {
+                attempted.append($0)
+                throw URLError(.unknown)
+            })
+        service.snoozeLocally(eventID: real.eventID, duration: real.snoozeDuration)
+
+        XCTAssertEqual(attempted, [real.episodeID])
+        XCTAssertNotNil(fixture.defaults.object(forKey: "silentCryAlarmMutedUntil"))
+        XCTAssertEqual(fixture.defaults.stringArray(forKey: "silentCryAlarmPendingAcknowledgements"), [real.eventID.uuidString])
+    }
+
     @MainActor func testDuplicateWatchSnoozePreservesNewAlarmWorkAcrossRelaunch() async throws {
         guard #available(iOS 26.0, *) else { throw XCTSkip("Silent crying alarms require iOS 26.") }
         let fixture = try Fixture()
