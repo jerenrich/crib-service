@@ -1939,6 +1939,49 @@ describe('configurable reminders and acknowledgement mute',()=>{
   const unchanged=await (await call('listener/status',parent,undefined,'GET')).json() as {alertsMutedUntil:string};
   expect(unchanged.alertsMutedUntil).toBe(status.alertsMutedUntil);
  });
+ it.each(['expired','failed'] as const)('resumes crying alerts after a Parent Pause that %s without taking effect',async(kind)=>{
+  const {parent,listener,event}=await ready(),id=crypto.randomUUID();
+  expect((await call('monitoring',parent,{id,enabled:false})).status).toBe(200);
+  advance(5);await heartbeat(listener,event);
+  expect(await runReminder(testEnv,parent.deviceId)).toBe(false);expect(pushRequests).toHaveLength(1);
+  if(kind==='failed')expect((await call('monitoring/complete',listener,{id,succeeded:false})).status).toBe(200);
+  else{
+   advance(26);
+   // The last update predates expiry, so it cannot prove the Pause never happened.
+   expect(await runReminder(testEnv,parent.deviceId)).toBe(false);expect(pushRequests).toHaveLength(1);
+  }
+  // A later Start does not hide that the microphone kept running.
+  if(kind==='expired')await call('monitoring',parent,{id:crypto.randomUUID(),enabled:true});
+  const reminders=env.ALERT_REMINDERS.getByName(parent.deviceId);
+  await runInDurableObject(reminders,async(_instance,state)=>state.storage.deleteAlarm());
+  advance(1);await heartbeat(listener,event);
+  // The heartbeat itself restarts the reminder loop that the Pause ended.
+  expect(await runInDurableObject(reminders,async(_instance,state)=>state.storage.getAlarm())).not.toBeNull();
+  mockPush();expect(await runReminder(testEnv,parent.deviceId)).toBe(true);expect(pushRequests).toHaveLength(2);
+ });
+ it('stays quiet after an unconfirmed Pause once crying ends or alerts are stopped',async()=>{
+  const {parent,listener,event}=await ready();
+  await call('monitoring',parent,{id:crypto.randomUUID(),enabled:false});advance(31);
+  await heartbeat(listener,event,'quiet');expect(await runReminder(testEnv,parent.deviceId)).toBe(false);
+  await heartbeat(listener,event);
+  expect((await call('alert/stop',parent,{eventIds:[event.eventId]})).status).toBe(200);
+  expect(await runReminder(testEnv,parent.deviceId)).toBe(false);expect(pushRequests).toHaveLength(1);
+ });
+ it('stays quiet after an applied Pause',async()=>{
+  const {parent,listener,event}=await ready(),id=crypto.randomUUID();
+  await call('monitoring',parent,{id,enabled:false});
+  expect((await call('monitoring/complete',listener,{id,succeeded:true})).status).toBe(200);
+  advance(20);await heartbeat(listener,event);
+  expect(await runReminder(testEnv,parent.deviceId)).toBe(false);expect(pushRequests).toHaveLength(1);
+ });
+ it('lets a Pause request a fresh silent alarm if the alert later resumes',async()=>{
+  const {parent,listener,event}=await ready();
+  const pair=await env.DB.prepare('SELECT created_at FROM pairs WHERE parent_id=?').bind(parent.deviceId).first<{created_at:number}>();
+  await env.DB.prepare(`INSERT INTO silent_alarm_cycles(parent_id,episode_id,listener_id,pair_created_at,cycle_at,cycle_id,first_requested_at,last_requested_at,request_count,request_claim_id,request_event_ids,confirmed_at)
+   VALUES(?,?,?,?,0,?,?,?,1,?,json_array(?),?)`).bind(parent.deviceId,event.episodeId,listener.deviceId,pair!.created_at,crypto.randomUUID(),Date.now(),Date.now(),crypto.randomUUID(),event.eventId,Date.now()).run();
+  await call('monitoring',parent,{id:crypto.randomUUID(),enabled:false});
+  expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM silent_alarm_cycles').first('n')).toBe(0);
+ });
  it('does not restart reminders when monitoring stopped during a snooze',async()=>{
   const {parent,listener,event}=await ready();await call('alert/acknowledge',parent,{eventId:event.eventId});
   const status=await (await call('listener/status',parent,undefined,'GET')).json() as {alertsMutedUntil:string};
@@ -4449,9 +4492,30 @@ describe('late Snooze delivery',()=>{
   const saved=await env.DB.prepare('SELECT event_id,acknowledged_at FROM events').all<{event_id:string;acknowledged_at:string|null}>();
   expect(saved.results.find(e=>e.event_id===event.eventId)?.acknowledged_at).not.toBeNull();
   expect(saved.results.find(e=>e.event_id===newer.eventId)?.acknowledged_at).toBeNull();
-  expect(await env.DB.prepare('SELECT alerts_muted_until FROM devices WHERE id=?').bind(parent.deviceId).first()).toEqual({alerts_muted_until:0});
+  expect(await env.DB.prepare('SELECT alerts_muted_until FROM devices WHERE id=?').bind(parent.deviceId).first()).toEqual({alerts_muted_until:now+61000});
   clock.mockReturnValue(now+20*60000+6000);mockPush();
   expect(await runReminder(testEnv,parent.deviceId)).toBe(true);expect(pushRequests).toHaveLength(3);
+ });
+ it('keeps reminding, with a new alarm request, when a Snooze arrives after its window during ongoing crying',async()=>{
+  const {parent,listener,event}=await crying();
+  await env.DB.prepare('UPDATE devices SET silent_watch_alarms=1,alarm_receipts_version=1 WHERE id=?').bind(parent.deviceId).run();
+  const pair=await env.DB.prepare('SELECT created_at FROM pairs WHERE parent_id=?').bind(parent.deviceId).first<{created_at:number}>();
+  const now=Date.now(),clock=vi.spyOn(Date,'now').mockReturnValue(now);
+  // This alarm was confirmed, so no further request is due until the snooze cycle changes.
+  await env.DB.prepare(`INSERT INTO silent_alarm_cycles(parent_id,episode_id,listener_id,pair_created_at,cycle_at,cycle_id,first_requested_at,last_requested_at,request_count,request_claim_id,request_event_ids,confirmed_at)
+   VALUES(?,?,?,?,0,?,?,?,1,?,json_array(?),?)`).bind(parent.deviceId,event.episodeId,listener.deviceId,pair!.created_at,crypto.randomUUID(),now,now,crypto.randomUUID(),event.eventId,now).run();
+  clock.mockReturnValue(now+62000);
+  expect((await call('alert/acknowledge',parent,{eventId:event.eventId,actedAt:new Date(now+1000).toISOString()})).status).toBe(200);
+  // Old crying evidence alone cannot restart it.
+  expect(await runReminder(testEnv,parent.deviceId)).toBe(false);
+  clock.mockReturnValue(now+64000);
+  expect((await call('listener/heartbeat',listener,{listenerId:listener.deviceId,timestamp:new Date(now+64000).toISOString(),monitoring:true,powerConnected:true,
+   state:'crying',episodes:[],currentEpisode:{id:event.episodeId,startedAt:event.cryStartedAt}})).status).toBe(200);
+  await env.DB.prepare('UPDATE heartbeats SET received_at=? WHERE listener_id=?').bind(new Date(now+64000).toISOString(),listener.deviceId).run();
+  const sent=pushRequests.length;mockPush();
+  expect(await runReminder(testEnv,parent.deviceId)).toBe(true);
+  expect(pushRequests).toHaveLength(sent+1);
+  expect(await env.DB.prepare('SELECT cycle_at,confirmed_at FROM silent_alarm_cycles').first()).toEqual({cycle_at:now+61000,confirmed_at:null});
  });
  it('keeps a snooze that is still running from the tap, and never shortens a longer one',async()=>{
   const {parent,event}=await crying();
@@ -4679,6 +4743,71 @@ describe('two caregiver families',()=>{
   expect((await call('device/push-token',d,{token:letter.repeat(64)})).status).toBe(200);
   expect((await call('device/watch-push-token',d,{token:(letter==='a'?'b':'d').repeat(64)})).status).toBe(200);
  }
+ it.each([
+  ['both destinations are rejected','a',413],['the only registered phone is rejected','phone',502]
+ ] as const)('keeps reminding the primary caregiver when %s',async(_name,registered,code)=>{
+  const {parent,partner,listener}=await family();
+  if(registered==='phone')await call('device/push-token',parent,{token:'a'.repeat(64)});else await tokens(parent,'a');
+  const duty=(await status(parent)).caregiverDuty;
+  expect((await call('caregivers/duty',parent,{revision:duty.revision,caregiverId:partner.deviceId,secondaryEnabled:false})).status).toBe(200);
+  const count=registered==='phone'?1:2;
+  for(let i=0;i<count;i++)pushResponses.push({body:JSON.stringify({reason:'PayloadTooLarge'}),status:code});
+  const event=alert(listener);expect(await (await call('listener/event',listener,event)).json()).toEqual({status:'failed'});
+  expect(pushRequests).toHaveLength(count);
+  vi.spyOn(Date,'now').mockReturnValue(Date.now()+6000);mockPush(200,count);
+  expect(await runReminder(testEnv,parent.deviceId)).toBe(true);expect(pushRequests).toHaveLength(count*2);
+ });
+ it('repairs a lost reminder timer after every family push was rejected',async()=>{
+  const {parent,listener}=await family();await tokens(parent,'a');
+  for(let i=0;i<2;i++)pushResponses.push({body:JSON.stringify({reason:'PayloadTooLarge'}),status:413});
+  await call('listener/event',listener,alert(listener));
+  const reminders=env.ALERT_REMINDERS.getByName(parent.deviceId);
+  await runInDurableObject(reminders,async(_instance,state)=>state.storage.deleteAlarm());
+  await flushPending(testEnv);
+  expect(await runInDurableObject(reminders,async(_instance,state)=>state.storage.getAlarm())).not.toBeNull();
+ });
+ it('recovers a family event already stuck on rejected or cancelled deliveries',async()=>{
+  const {parent,listener}=await family();await tokens(parent,'a');
+  mockPush(200,2);const event=alert(listener);await call('listener/event',listener,event);
+  await env.DB.batch([env.DB.prepare("UPDATE events SET status='blocked',next_attempt=0,sent_at=NULL WHERE event_id=?").bind(event.eventId),
+   env.DB.prepare("UPDATE caregiver_deliveries SET state=CASE target WHEN 'phone' THEN 'failed' ELSE 'cancelled' END WHERE event_id=?").bind(event.eventId)]);
+  const now=Date.now(),clock=vi.spyOn(Date,'now').mockReturnValue(now+6000);
+  await runReminder(testEnv,parent.deviceId);expect(pushRequests).toHaveLength(2);
+  clock.mockReturnValue(now+12000);mockPush(200,2);
+  await runReminder(testEnv,parent.deviceId);expect(pushRequests).toHaveLength(4);
+ });
+ it('sends a partner’s own test to that partner, who alone can confirm it',async()=>{
+  const {parent,partner}=await family();await tokens(parent,'a');await tokens(partner,'c');
+  mockPush(200,2);expect(await (await call('test-push',partner)).json()).toEqual({status:'sent'});
+  expect(pushRequests.map(r=>r.url.slice(-64)).sort()).toEqual(['c'.repeat(64),'d'.repeat(64)]);
+  const own=(await status(partner)).alerts;expect(own).toHaveLength(1);expect(own[0].isTest).toBe(true);
+  expect((await status(parent)).alerts).toHaveLength(0);
+  expect((await call('alert/acknowledge',parent,{eventId:own[0].eventId})).status).toBe(403);
+  expect((await call('alert/acknowledge',partner,{eventId:own[0].eventId})).status).toBe(200);
+  expect((await status(partner)).alerts[0].acknowledgedAt).not.toBeNull();
+  // Once confirmed it still belongs only to the partner.
+  expect((await status(parent)).alerts).toHaveLength(0);
+  mockPush(200,2);expect((await call('test-push',parent)).status).toBe(200);
+  expect(pushRequests.slice(2).map(r=>r.url.slice(-64)).sort()).toEqual(['a'.repeat(64),'b'.repeat(64)]);
+ });
+ it.each([['phone','a Watch',503,'Watch'],['watch','an iPhone',503,'iPhone']] as const)('tells the partner when only the %s test was sent, not %s',async(sent,_other,code,named)=>{
+  const {partner}=await family();await tokens(partner,'c');
+  vi.stubGlobal('fetch',vi.fn(async(input:string|URL|Request)=>{
+   const target=String(input).endsWith('d'.repeat(64))?'watch':'phone';
+   return target===sent?new Response('',{status:200}):new Response(JSON.stringify({reason:'ServiceUnavailable'}),{status:503});
+  }));
+  const response=await call('test-push',partner);
+  expect(response.status).toBe(code);expect(await response.text()).toContain(`your ${named}.`);
+  expect(await env.DB.prepare('SELECT status FROM events').first('status')).toBe('uncertain');
+ });
+ it('drops a partner’s rejected token and never retries that test to the owner',async()=>{
+  const {parent,partner}=await family();await tokens(parent,'a');await tokens(partner,'c');
+  pushResponses.push({body:JSON.stringify({reason:'Unregistered'}),status:410},{body:JSON.stringify({reason:'Unregistered'}),status:410});
+  expect((await call('test-push',partner)).status).toBe(503);
+  expect(await env.DB.prepare('SELECT push_token,watch_push_token FROM devices WHERE id=?').bind(partner.deviceId).first()).toEqual({push_token:null,watch_push_token:null});
+  expect((await call('test-push',partner)).status).toBe(409);
+  await flushPending(testEnv);expect(pushRequests).toHaveLength(2);
+ });
  it('joins once, shares nursery configuration, and keeps per-person opt-outs through exclusive role swaps',async()=>{
   const {parent,partner,listener,invitation}=await family();
   const owner=await status(parent),member=await status(partner);

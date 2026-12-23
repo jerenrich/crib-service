@@ -301,7 +301,7 @@ All authenticated calls use `Authorization: Bearer <device UUID>.<random secret>
 | `POST /v1/alert/resume` | Parent | End the observed snooze early using `expectedUntil` in epoch milliseconds |
 | `POST /v1/watch-test/push` | Parent | Relay one iPhone-generated Watch test push; no server repeats or retry queue |
 | `GET /v1/watch-test` / `POST /v1/watch-test` | Parent | Retired timer compatibility: reports stopped, accepts Stop, rejects Start |
-| `POST /v1/test-push` | Parent | Request a marked real test through the paired Listener's alert path |
+| `POST /v1/test-push` | Parent | Request a marked real test through the paired Listener's alert path. A partner's test goes once to that partner's own iPhone and Watch, and only they can acknowledge it |
 | `POST /v1/connection-alerts` | Parent | Opt in/out of Listener connection notices |
 | `POST /v1/pairing/remove` | Paired device | Revoke pairing and clear shared server history |
 | `POST /v1/device/delete` | Authenticated device | Clear shared server history and delete caller registration |
