@@ -9,9 +9,14 @@ struct SoundEvidenceWindow: Sendable {
     static let requiredFraction = 0.75
     /// Share of the latest `recentDuration`, so an alert still needs crying now.
     static let recentFraction = 0.8
+    /// Stop-start crying can stay under both shares for as long as it lasts. The cry
+    /// score also alerts on one observation window's worth of crying, however broken
+    /// up, within this many windows. Shorter windows still need 30 seconds within 90.
+    static let runningTotalSpan = 3.0
+    static let runningTotalMinimum: TimeInterval = 30
     static var markers: String {
-        String(format: "required_fraction=%.2f;recent_window_s=%.0f;recent_fraction=%.2f",
-               locale: Locale(identifier: "en_US_POSIX"), requiredFraction, recentDuration, recentFraction)
+        String(format: "required_fraction=%.2f;recent_window_s=%.0f;recent_fraction=%.2f;running_total_span=%.2f",
+               locale: Locale(identifier: "en_US_POSIX"), requiredFraction, recentDuration, recentFraction, runningTotalSpan)
     }
     static let recentDuration: TimeInterval = 5
     private struct Interval: Sendable { var start: Date; var end: Date; let positive: Bool }
@@ -51,6 +56,15 @@ struct SoundEvidenceWindow: Sendable {
         guard duration > 0 else { return false }
         return positiveDuration(from: end.addingTimeInterval(-duration), to: end) + 1e-9
             >= duration * Self.recentFraction
+    }
+
+    /// Whether positive time adds up to `duration` (at least the minimum) over the running-total span,
+    /// ignoring anything before `cutoff`. Pauses and missing audio add nothing.
+    func accumulates(at end: Date, duration: TimeInterval, since cutoff: Date?) -> Bool {
+        guard endedAt == end else { return false }
+        let duration = max(duration, Self.runningTotalMinimum)
+        let start = end.addingTimeInterval(-duration * Self.runningTotalSpan)
+        return positiveDuration(from: max(start, cutoff ?? start), to: end) + 1e-9 >= duration
     }
 
     /// Whether everything observed since `start` is still at least 80% positive.

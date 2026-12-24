@@ -169,13 +169,14 @@ class Device:
 _run_cache, _run_lock = {}, threading.Lock()  # file name -> (bytes scanned, {run: info})
 RUN_ID = re.compile(rb"^[^,]*,([0-9a-f-]{36}),")
 MARKS = {"threshold": re.compile(rb"confidence_threshold=([0-9.]+)"),
-         "fraction": re.compile(rb"required_fraction=([0-9.]+)")}
+         "fraction": re.compile(rb"required_fraction=([0-9.]+)"),
+         "span": re.compile(rb"running_total_span=([0-9.]+)")}
 
 
 def _scan_runs(data, found):
     """Add run markers from complete lines in `data` to `found`: whether a
-    run_start named an alert policy, and the first confidence_threshold and
-    required_fraction seen.
+    run_start named an alert policy, and the first confidence_threshold,
+    required_fraction and running_total_span seen.
     Searches for the markers directly; lines that don't parse are skipped."""
     lines = set()
     for marker in (b",run_start,", b"confidence_threshold=", b"required_fraction="):
@@ -203,8 +204,8 @@ def _scan_runs(data, found):
 
 
 def run_index():
-    """Per run id, from every cached sound log: its classifier threshold and
-    required coverage markers (if any row logged them) and whether its run_start carried an alert policy.
+    """Per run id, from every cached sound log: its classifier threshold,
+    required coverage and running-total markers (if any row logged them) and whether its run_start carried an alert policy.
     A night's own files often don't include its run's start, so the replay asks
     for this instead. Each file is scanned once; a growing log only from where
     the last scan stopped."""
@@ -225,7 +226,7 @@ def run_index():
                 scanned += end
                 _run_cache[path.name] = (scanned, found)
             for run, info in found.items():
-                merged = runs.setdefault(run, {"threshold": None, "fraction": None, "policy": False})
+                merged = runs.setdefault(run, {"threshold": None, "fraction": None, "span": None, "policy": False})
                 for key in MARKS:
                     if merged[key] is None and info.get(key) is not None:
                         merged[key] = info[key]

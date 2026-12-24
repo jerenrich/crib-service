@@ -6,7 +6,7 @@ public struct CrySessionManager: Sendable {
     public private(set) var snapshot: SessionSnapshot
     public private(set) var detector = CryDetector()
     private(set) var confidenceDetector = CryConfidenceDetector()
-    enum AlertTrigger { case volume, classifier }
+    enum AlertTrigger { case volume, classifier, classifierTotal }
     private(set) var lastAlertTrigger: AlertTrigger?
     var latestClassifierInputAt: Date? { confidenceDetector.latestInputAt }
     public var state: CryState {
@@ -132,14 +132,14 @@ public struct CrySessionManager: Sendable {
             }
         }
         let volumeReady = volumeIsLoud && detector.canAlert(at: now, configuration: snapshot.configuration)
-        let classifierReady = confidenceDetector.canAlert(at: now, configuration: snapshot.configuration)
+        let classifierRule = confidenceDetector.alertRule(at: now, configuration: snapshot.configuration)
         // Once sustained quiet reaches reset, the episode above has already ended.
         // Defer a due alert during a quiet gap until sound resumes. If the gap
         // becomes a full reset, a baby that settled before the threshold sends none.
         // The server repeats until acknowledgement or a confirmed quiet reset.
         var alerts: [CryAlert] = []
         let rejectionSettled = episode.alertRejectedAt.map { now.timeIntervalSince($0) >= Self.rejectedAlertRetryInterval } ?? true
-        if episode.alertQueuedAt == nil && rejectionSettled && (volumeReady || classifierReady) {
+        if episode.alertQueuedAt == nil && rejectionSettled && (volumeReady || classifierRule != nil) {
             // Report the window the gate verified: at least the configured threshold
             // ending now. The detector's onset (the latest sustained run) can be later
             // than that window's start, which would understate crying in the
@@ -151,7 +151,7 @@ public struct CrySessionManager: Sendable {
                                  createdAt: now, isRepeat: false)
             episode.alertQueuedAt = now
             episode.lastAlertQueuedAt = now
-            lastAlertTrigger = volumeReady ? .volume : .classifier
+            lastAlertTrigger = volumeReady ? .volume : classifierRule == .runningTotal ? .classifierTotal : .classifier
             snapshot.pending.append(PendingAlert(alert: alert)); alerts.append(alert)
         }
         snapshot.current = episode
@@ -186,6 +186,7 @@ public struct CrySessionManager: Sendable {
             snapshot.history.insert(episode, at: 0)
             snapshot.history = Array(snapshot.history.prefix(100))
             snapshot.current = nil
+            if episode.alertQueuedAt != nil { confidenceDetector.alertedEpisodeEnded() }
         }
     }
     public mutating func suspend() {
