@@ -4,7 +4,15 @@ import Foundation
 /// observations, not callback counts; holes contribute no positive time. Keep
 /// at most the longest supported wait, coalescing adjacent equivalent evidence.
 struct SoundEvidenceWindow: Sendable {
-    static let requiredFraction = 0.8
+    /// Share of the full observation window that must qualify. Real crying comes in
+    /// bursts: at 80% an audible 2.5-minute cry peaked at 75% loud and never alerted.
+    static let requiredFraction = 0.75
+    /// Share of the latest `recentDuration`, so an alert still needs crying now.
+    static let recentFraction = 0.8
+    static var markers: String {
+        String(format: "required_fraction=%.2f;recent_window_s=%.0f;recent_fraction=%.2f",
+               locale: Locale(identifier: "en_US_POSIX"), requiredFraction, recentDuration, recentFraction)
+    }
     static let recentDuration: TimeInterval = 5
     private struct Interval: Sendable { var start: Date; var end: Date; let positive: Bool }
     private var intervals: [Interval] = []
@@ -42,14 +50,14 @@ struct SoundEvidenceWindow: Sendable {
         let duration = min(Self.recentDuration, end.timeIntervalSince(startedAt))
         guard duration > 0 else { return false }
         return positiveDuration(from: end.addingTimeInterval(-duration), to: end) + 1e-9
-            >= duration * Self.requiredFraction
+            >= duration * Self.recentFraction
     }
 
     /// Whether everything observed since `start` is still at least 80% positive.
     func sustains(since start: Date, at end: Date) -> Bool {
         guard endedAt == end, end > start else { return false }
         return positiveDuration(from: start, to: end) + 1e-9
-            >= end.timeIntervalSince(start) * Self.requiredFraction
+            >= end.timeIntervalSince(start) * Self.recentFraction
     }
 
     private func positiveDuration(from start: Date, to end: Date) -> TimeInterval {

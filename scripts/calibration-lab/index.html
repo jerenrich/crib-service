@@ -196,7 +196,7 @@ tr.sel td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
       <div class="field tunable">
         <label for="duration">Observation window <output id="durationOut"></output></label>
         <input type="range" id="duration" min="0" max="6" step="1">
-        <div class="hint">How long sound must last (80% of the time) before an alert. The app offers 5 s, 30 s, 1, 2, 3, 5 and 10 min.</div>
+        <div class="hint">How long sound must last (75% of the time) before an alert. The app offers 5 s, 30 s, 1, 2, 3, 5 and 10 min.</div>
       </div>
       <div class="field tunable">
         <div class="label">Reset after quiet</div>
@@ -227,7 +227,7 @@ tr.sel td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
         <div class="field">
           <label for="fraction">Required coverage <output id="fractionOut"></output></label>
           <input type="range" id="fraction" min="0.5" max="1" step="0.05">
-          <div class="hint">Share of the window that must be above the threshold. 80% in the app.</div>
+          <div class="hint">Share of the window that must be above the threshold. 75% in the app; the latest 5 seconds always need 80%.</div>
         </div>
       </details>
     </section>

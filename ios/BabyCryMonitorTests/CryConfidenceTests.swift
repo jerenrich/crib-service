@@ -337,7 +337,7 @@ final class CryConfidenceTests: XCTestCase {
         var s = Simulation(duration: 30)
         for end in 4...25 { s.score(end: Double(end)) }
         for end in 26...30 { s.score(0, end: Double(end)) }
-        XCTAssertTrue(s.alerts.isEmpty, "80% historical coverage is insufficient while settled")
+        XCTAssertTrue(s.alerts.isEmpty, "Historical coverage is insufficient while settled")
         s.score(end: 31)
         XCTAssertTrue(s.alerts.isEmpty, "One new high score cannot spend old evidence")
         for end in 32...34 { s.score(end: Double(end)) }

@@ -1,6 +1,6 @@
 import Foundation
 
-/// Independent of microphone volume, with the same 80%-of-time alert policy.
+/// Independent of microphone volume, with the same share-of-time alert policy.
 /// Each overlapping result labels only its newly covered audio suffix. Low
 /// scores consume the tolerance; discontinuities clear evidence. Episode grace
 /// and alert qualification remain separate.

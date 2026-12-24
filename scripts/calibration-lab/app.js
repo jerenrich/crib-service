@@ -1239,7 +1239,7 @@ document.querySelectorAll('#sweepBy button').forEach((b) => {
 
 // ---------- settings ----------
 function touched() { store.set('settingsTouched', true); store.set('settings', state.settings); }
-const RECORDED_KEYS = ['threshold', 'alertDuration', 'quietResetDuration', 'classifierThreshold'];
+const RECORDED_KEYS = ['threshold', 'alertDuration', 'quietResetDuration', 'classifierThreshold', 'requiredFraction'];
 /// Replay with the phone's own settings: the sliders show the night's main ones.
 function useRecorded() {
   const rec = state.data.get(state.focus)?.recordedSettings;
