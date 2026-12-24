@@ -1,5 +1,17 @@
 # Logging and diagnostics review
 
+## Full-window coverage lowered to 75% — 24 December 2026
+
+An audible cry of about 2.5 minutes raised no alert. With a 30-second window its
+best full-window coverage was 75% by volume and 77% by cry score, each under the
+80% rule. The full window now needs 75%. The latest five seconds still need 80%
+and a qualifying latest reading, and the detectors still qualify independently.
+A 5-second window is all recent activity, so it still needs 80%. That cry met the
+new volume rule exactly, so a burstier one can still miss. CSV markers record
+`required_fraction=0.75` and add `recent_fraction=0.80`; the calibration lab
+replays earlier runs at the fraction they logged. Older sections below describe
+the policy in effect at their dates.
+
 ## Journal retention tiers, control provenance and launch context — 29 November 2026
 
 A review of the logs against recent incident work found five gaps. None of the changes adds audio, payloads, names, addresses or device identities, and none uploads a device log.

@@ -168,15 +168,17 @@ class Device:
 
 _run_cache, _run_lock = {}, threading.Lock()  # file name -> (bytes scanned, {run: info})
 RUN_ID = re.compile(rb"^[^,]*,([0-9a-f-]{36}),")
-THRESHOLD = re.compile(rb"confidence_threshold=([0-9.]+)")
+MARKS = {"threshold": re.compile(rb"confidence_threshold=([0-9.]+)"),
+         "fraction": re.compile(rb"required_fraction=([0-9.]+)")}
 
 
 def _scan_runs(data, found):
     """Add run markers from complete lines in `data` to `found`: whether a
-    run_start named an alert policy, and the first confidence_threshold seen.
+    run_start named an alert policy, and the first confidence_threshold and
+    required_fraction seen.
     Searches for the markers directly; lines that don't parse are skipped."""
     lines = set()
-    for marker in (b",run_start,", b"confidence_threshold="):
+    for marker in (b",run_start,", b"confidence_threshold=", b"required_fraction="):
         i = data.find(marker)
         while i >= 0:
             lines.add(data.rfind(b"\n", 0, i) + 1)
@@ -191,17 +193,18 @@ def _scan_runs(data, found):
         info = found.setdefault(run.group(1).decode("ascii"), {})
         if b",run_start," in line:
             info["policy"] = info.get("policy", False) or b"alert_policy=" in line
-        mark = THRESHOLD.search(line)
-        if mark and "threshold" not in info:
-            try:
-                info["threshold"] = float(mark.group(1))
-            except ValueError:
-                pass
+        for key, pattern in MARKS.items():
+            mark = pattern.search(line)
+            if mark and key not in info:
+                try:
+                    info[key] = float(mark.group(1))
+                except ValueError:
+                    pass
 
 
 def run_index():
-    """Per run id, from every cached sound log: its classifier threshold marker
-    (if any row logged one) and whether its run_start carried an alert policy.
+    """Per run id, from every cached sound log: its classifier threshold and
+    required coverage markers (if any row logged them) and whether its run_start carried an alert policy.
     A night's own files often don't include its run's start, so the replay asks
     for this instead. Each file is scanned once; a growing log only from where
     the last scan stopped."""
@@ -222,9 +225,10 @@ def run_index():
                 scanned += end
                 _run_cache[path.name] = (scanned, found)
             for run, info in found.items():
-                merged = runs.setdefault(run, {"threshold": None, "policy": False})
-                if merged["threshold"] is None and info.get("threshold") is not None:
-                    merged["threshold"] = info["threshold"]
+                merged = runs.setdefault(run, {"threshold": None, "fraction": None, "policy": False})
+                for key in MARKS:
+                    if merged[key] is None and info.get(key) is not None:
+                        merged[key] = info[key]
                 merged["policy"] = merged["policy"] or info.get("policy", False)
     return runs
 

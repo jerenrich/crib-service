@@ -27,11 +27,11 @@ Using it:
   label it as a cry or not, `←` / `→` move, `+` / `−` zoom, `0` whole night.
 - Ticked nights count towards the totals and the Compare settings table. It
   sweeps the threshold, the observation window or the required coverage (the
-  share of the window that must qualify; the app fixes it at 80%). The other
+  share of the window that must qualify; the app fixes it at 75%). The other
   settings stay as on the sliders, so set the window before comparing coverage.
 - "Use the phone's own settings" replays each moment with the settings the
   phone logged then (including changes during the night, and each run's
-  classifier threshold). Moving a slider switches to your own settings.
+  classifier threshold and required coverage). Moving a slider switches to your own settings.
 
 How it works:
 

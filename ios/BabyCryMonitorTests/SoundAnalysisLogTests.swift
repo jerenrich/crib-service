@@ -385,7 +385,7 @@ final class SoundAnalysisLogTests: XCTestCase {
         XCTAssertEqual(levels.map { $0[10] }, ["quiet", "possibleCry", "crying"])
         XCTAssertEqual(levels.map { $0[11] }, ["0", "0", "1"])
         XCTAssertEqual(levels[2][12], episode.id.uuidString.lowercased())
-        XCTAssertTrue(levels[2][18].contains("alert_trigger=volume;alert_policy=time_coverage_v1"))
+        XCTAssertTrue(levels[2][18].contains("alert_trigger=volume;alert_policy=time_coverage_v1;required_fraction=0.75;recent_window_s=5;recent_fraction=0.80"))
         XCTAssertEqual(levels[1][16], "whiteNoise")
         let scores = data.filter { $0[2] == "classification" }
         XCTAssertEqual(scores.map { $0[6] }, ["0.000000", "0.987654"])
@@ -396,7 +396,7 @@ final class SoundAnalysisLogTests: XCTestCase {
         XCTAssertEqual(log.latestConfidence, 0.987654)
         let coverage = try String(contentsOf: export[1], encoding: .utf8)
         XCTAssertTrue(coverage.contains("alert_policy=time_coverage_v1"))
-        XCTAssertTrue(coverage.contains(">=80% qualifying time"))
+        XCTAssertTrue(coverage.contains("required_fraction (0.75 in this build, 0.80 in earlier ones)"))
         XCTAssertTrue(coverage.contains("qualifies classifier scores at >=0.60"))
         XCTAssertTrue(coverage.contains("4-second windows, 75% overlap"))
         XCTAssertTrue(coverage.contains("overlapping results label only newly covered suffixes"))

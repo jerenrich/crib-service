@@ -187,6 +187,59 @@ final class CrySessionTests: XCTestCase {
         }
     }
 
+    func testThirtySecondWindowNeedsSeventyFivePercent() {
+        // Loud, a quiet gap, then loud to the end of the first complete window.
+        for (quietFrames, alerts) in [(30, 1), (31, 0)] {
+            var s = Simulation(); var config = MonitoringConfiguration(); config.alertDuration = 30
+            s.engine.configure(config)
+            s.run(6); s.run(Double(quietFrames) / 4, loud: false)
+            s.run(Double(121 - 24 - quietFrames) / 4)
+            XCTAssertEqual(s.emitted.count, alerts, "\(quietFrames) of 120 readings quiet")
+        }
+    }
+
+    /// The nursery readings of a real 2.5-minute cry that raised no alert at 80%.
+    /// `#`/`.` is a 250 ms level at/below the volume threshold; `C`/`q` is a
+    /// one-second cry score at/below 0.60. No sound is recorded here.
+    func testRecordedBurstyCryAlerts() throws {
+        let recording = """
+            ...#q#...q....q###.q....q##..q....q.###q#...q#.##q####q####C###.C.###C..#.C.###q####q####C.#..C....q
+            .##.q...#q####q#...q.###q####C####C##..C####C####C####C####C####C#...C....q....q###.q..##q..##q####q
+            ####C###.C..##C####C####C####C.###C####C####C#.##C..##C##..q....q..##q####q####C##..C....q.###C####C
+            ####C#..#C...#C####q.#..q#..#q####C####C####C####C...#C.###C####C####C##.#C.###C##..C#..#q####C####C
+            ###.C....C....C....q....q....q....q....q####C####C####q##..C.###q####C####C#..#C..##C####C####C#...C
+            ....C###.q....q....q....q...#q####C####C#...C....C....C....q....q.###C#.##C....C..##C####q#...q....q
+            ..##q..#.q....q..##q#...q..##q#...q....q...#q###.q....q####q####q####C###.C..#.C####C####C####C##..C
+            ....C#..#q####C####C####C##..C.###q####C####C####C##..C....q...#q####C####C####C....C..##C....q..##q
+            ####q###.q.##.q....q.###q....q....q....q##..q..#.q....q....q....q....q....q....q....q....q....q....q
+            ....q....q....q....q...
+            """.filter { !$0.isWhitespace }
+        var engine = CrySessionManager(), config = MonitoringConfiguration()
+        config.alertDuration = 30; engine.configure(config)
+        let origin = Date(timeIntervalSince1970: 1000), capture = UUID(), listener = UUID()
+        var alerts: [CryAlert] = [], frame = 0, end = 4.0
+        _ = engine.consumeClassification(.started(id: capture, at: origin.addingTimeInterval(-10), sampleRate: 48_000,
+            voiceProcessing: false), at: origin, listenerId: listener)
+        for reading in recording {
+            let now = origin.addingTimeInterval(Double(frame) / 4)
+            if reading == "#" || reading == "." {
+                frame += 1
+                alerts += engine.consume(.init(timestamp: origin.addingTimeInterval(Double(frame) / 4),
+                    dbFS: reading == "#" ? -15 : -60, window: .init(captureID: capture, startFrame: Int64(frame - 1) * 12000,
+                    endFrame: Int64(frame) * 12000, sampleRate: 48000)), listenerId: listener)
+            } else {
+                alerts += engine.consumeClassification(.result(.init(captureID: capture,
+                    windowStart: origin.addingTimeInterval(end - 4), windowEnd: origin.addingTimeInterval(end),
+                    confidence: reading == "C" ? 0.9 : 0.1, observedAt: now, audioWindowEndAt: now)), at: now, listenerId: listener)
+                end += 1
+            }
+        }
+        let alert = try XCTUnwrap(alerts.first)
+        XCTAssertEqual(alerts.count, 1)
+        // The cry starts about 7 s in and lasts until about 158 s.
+        XCTAssertEqual(alert.createdAt.timeIntervalSince(origin), 51, accuracy: 2)
+    }
+
     func testMissingRMSReadingsDoNotDonatePositiveTime() {
         var s = Simulation(); var config = MonitoringConfiguration(); config.alertDuration = 5
         s.engine.configure(config); s.run(3)
