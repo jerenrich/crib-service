@@ -9,6 +9,7 @@ final class WatchIntegrationTests: XCTestCase {
         private(set) var tokens: [String?] = []
         private(set) var acknowledgements: [UUID] = []
         private var failing = false
+        private var watchUploadFailing = false
         private(set) var resumedDeadlines: [Date] = []
         var muteUntil: Date?
         func setMute(_ until: Date) { muteUntil = until }
@@ -21,13 +22,17 @@ final class WatchIntegrationTests: XCTestCase {
         private(set) var acknowledgementAttempts: [UUID] = []
         init(_ credential: DeviceCredential) { self.credential = credential }
         func fail(_ value: Bool) { failing = value }
+        func failWatchUpload(_ value: Bool) { watchUploadFailing = value }
         func failAcknowledgement(_ id: UUID, status: Int?) { acknowledgementFailures[id] = status }
         func register() async throws {}
         func createPairing() async throws -> PairingCode { PairingCode(code: "123456", expiresAt: .distantFuture) }
         func claim(_ code: String) async throws {}
         func status() async throws -> ParentStatus {
             if failing { throw URLError(.notConnectedToInternet) }
-            return ParentStatus(paired: true, watchPushRegistered: tokens.last.flatMap { $0 } != nil, alertsMutedUntil: muteUntil, configuration: MonitoringConfiguration())
+            let token = tokens.last.flatMap { $0 }
+            return ParentStatus(paired: true, watchPushRegistered: token != nil,
+                                watchPushTokenHash: token.map(WatchAlertSetup.pushTokenHash),
+                                alertsMutedUntil: muteUntil, configuration: MonitoringConfiguration())
         }
         func heartbeat(_ value: Heartbeat) async throws -> MonitoringConfiguration { MonitoringConfiguration() }
         func settings(_ configuration: MonitoringConfiguration) async throws {}
@@ -42,7 +47,7 @@ final class WatchIntegrationTests: XCTestCase {
         }
         func pushToken(_ token: String) async throws {}
         func watchPushToken(_ token: String?) async throws {
-            if failing { throw URLError(.notConnectedToInternet) }
+            if failing || watchUploadFailing { throw URLError(.notConnectedToInternet) }
             tokens.append(token)
         }
     }
@@ -302,6 +307,36 @@ final class WatchIntegrationTests: XCTestCase {
         XCTAssertTrue(recovered.watchPushRegistered)
         let tokens = await fixture.backend.tokens
         XCTAssertEqual(tokens.count, 1)
+    }
+
+    @MainActor func testFailedReplacementCannotBeConfirmedByPreviousRegistration() async throws {
+        let fixture = try Fixture()
+        let setup = WatchAlertSetup()
+        setup.sendRegistration = { _ in true }
+        setup.updateAuthorization(true)
+        setup.receivedToken("abc")
+        let first = try await fixture.command(XCTUnwrap(setup.registrationCommand))
+        let firstHash = try XCTUnwrap(first.watchPushTokenHash)
+        XCTAssertEqual(firstHash, WatchAlertSetup.pushTokenHash("abc"))
+        setup.accept(first)
+        XCTAssertEqual(setup.phase, .registered)
+
+        await fixture.backend.failWatchUpload(true)
+        setup.receivedToken("new")
+        let failed = try await fixture.command(XCTUnwrap(setup.registrationCommand))
+        XCTAssertTrue(failed.watchPushRegistered)
+        XCTAssertEqual(failed.watchPushTokenHash, firstHash)
+        let message = try XCTUnwrap(failed.message)
+        setup.accept(failed)
+        XCTAssertEqual(setup.phase, .blocked)
+        XCTAssertEqual(setup.detail, message)
+
+        await fixture.backend.failWatchUpload(false)
+        let recovered = try await fixture.command(WatchCommand(kind: .refresh))
+        XCTAssertEqual(recovered.watchPushTokenHash, WatchAlertSetup.pushTokenHash("new"))
+        XCTAssertNil(recovered.message)
+        setup.accept(recovered)
+        XCTAssertEqual(setup.phase, .registered)
     }
 }
 #endif

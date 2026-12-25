@@ -1258,6 +1258,29 @@ describe('listener metadata and configuration',()=>{
  });
 });
 describe('direct Apple Watch alerts',()=>{
+ it('keeps listener status available when the Watch token was encrypted with an old key',async()=>{
+  const {parent}=await paired();
+  const oldKey=btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))));
+  const encrypted=await encryptToken({...testEnv,TOKEN_ENCRYPTION_KEY:oldKey},'cd'.repeat(32));
+  await env.DB.prepare('UPDATE devices SET watch_push_token=? WHERE id=?').bind(encrypted,parent.deviceId).run();
+  const response=await call('listener/status',parent,undefined,'GET');
+  expect(response.status).toBe(200);
+  expect(await response.json()).toMatchObject({paired:true,watchPushRegistered:true,watchPushTokenHash:null});
+ });
+ it('reports the current Watch token hash and clears it on removal or unpairing',async()=>{
+  const {parent}=await paired(),first='cd'.repeat(32),replacement='ef'.repeat(32);
+  const status=async()=>await (await call('listener/status',parent,undefined,'GET')).json();
+  expect(await status()).toMatchObject({watchPushRegistered:false,watchPushTokenHash:null});
+  expect((await call('device/watch-push-token',parent,{token:first})).status).toBe(200);
+  expect(await status()).toMatchObject({watchPushRegistered:true,watchPushTokenHash:await sha256(first)});
+  expect((await call('device/watch-push-token',parent,{token:replacement})).status).toBe(200);
+  expect(await status()).toMatchObject({watchPushRegistered:true,watchPushTokenHash:await sha256(replacement)});
+  expect((await call('device/watch-push-token',parent,{token:null})).status).toBe(200);
+  expect(await status()).toMatchObject({watchPushRegistered:false,watchPushTokenHash:null});
+  await call('device/watch-push-token',parent,{token:replacement});
+  expect((await call('pairing/remove',parent)).status).toBe(200);
+  expect(await status()).toMatchObject({paired:false,watchPushRegistered:false,watchPushTokenHash:null});
+ });
  it('encrypts the Watch token, restricts registration to parents and supports removal',async()=>{
   const {parent,listener}=await paired();const token='cd'.repeat(32);
   expect((await call('device/watch-push-token',listener,{token})).status).toBe(403);
@@ -4831,6 +4854,14 @@ describe('two caregiver families',()=>{
   expect((await call('device/push-token',d,{token:letter.repeat(64)})).status).toBe(200);
   expect((await call('device/watch-push-token',d,{token:(letter==='a'?'b':'d').repeat(64)})).status).toBe(200);
  }
+ it('reports each caregiver’s own Watch token hash',async()=>{
+  const {parent,partner}=await family();
+  await tokens(parent,'a');
+  expect(await status(partner)).toMatchObject({watchPushRegistered:false,watchPushTokenHash:null});
+  await tokens(partner,'c');
+  expect(await status(parent)).toMatchObject({watchPushRegistered:true,watchPushTokenHash:await sha256('b'.repeat(64))});
+  expect(await status(partner)).toMatchObject({watchPushRegistered:true,watchPushTokenHash:await sha256('d'.repeat(64))});
+ });
  it.each(['APNs 503','no phone token'])('retries only the original family iPhone alert after %s and Watch acceptance',async(failure)=>{
   const {parent,listener}=await family(),event=alert(listener),phone='a'.repeat(64),watch='b'.repeat(64);
   if(failure==='APNs 503'){await tokens(parent,'a');mockPush(503);}

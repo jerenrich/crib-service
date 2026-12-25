@@ -2772,6 +2772,7 @@ import UIKit
         value.alertDuration = configuration.alertDuration
         value.snoozeDuration = configuration.snoozeDuration
         value.watchPushRegistered = value.parentMode && parentStatus?.watchPushRegistered == true
+        value.watchPushTokenHash = value.parentMode ? parentStatus?.watchPushTokenHash : nil
         value.alertsMutedUntil = value.parentMode ? parentStatus?.alertsMutedUntil : nil
         value.notificationRelevance = value.parentMode ? parentStatus?.notificationRelevance : nil
         value.notificationsCheckedAt = value.parentMode ? notificationsCheckedAt : nil

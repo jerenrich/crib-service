@@ -3,7 +3,7 @@ import {Latency} from './latency';
 import {heartbeatTimeline} from './timeline';
 import {scheduleReminders} from './reminders';
 import {APIError,defaultConfiguration,requireRole,type Device,type Env,type Heartbeat} from './types';
-import {configuration,heartbeat as validateHeartbeat} from './security';
+import {configuration,heartbeat as validateHeartbeat,pushTokenHash} from './security';
 import {pairFor,sharedAccess} from './devices';
 import {restartDeadline} from './restart-warnings';
 export async function saveHeartbeat(env:Env,device:Device,value:Record<string,unknown>,latency=new Latency()) {
@@ -53,7 +53,7 @@ export async function saveHeartbeat(env:Env,device:Device,value:Record<string,un
 export async function listenerStatus(env:Env,device:Device,latency=new Latency()) {
  const access=sharedAccess(device);
  const pair=await latency.read<{parent_id:string;listener_id:string;created_at:number}>('status_pair_ms',env.DB.prepare(`SELECT * FROM pairs WHERE ${device.role==='parent'?'parent_id':'listener_id'}=? AND ${access.sql}`).bind(device.id,...access.args));
- const unpaired=()=>({paired:false,watchPushRegistered:false,serverTime:new Date().toISOString(),nextHeartbeatExpectedAt:null,notificationRelevance:{cryEpisodeIDs:[],testEventIDs:[]},configuration:configuration(JSON.parse(device.config))});
+ const unpaired=()=>({paired:false,watchPushRegistered:false,watchPushTokenHash:null,serverTime:new Date().toISOString(),nextHeartbeatExpectedAt:null,notificationRelevance:{cryEpisodeIDs:[],testEventIDs:[]},configuration:configuration(JSON.parse(device.config))});
  if(!pair)return unpaired();
  // One consistent snapshot instead of five concurrent binding calls. This
  // reduces database/connection pressure from ordinary status polling.
@@ -82,6 +82,7 @@ export async function listenerStatus(env:Env,device:Device,latency=new Latency()
  serverTime:new Date().toISOString(),nextHeartbeatExpectedAt,monitoringCommand,
  listenerRestartAt:restartDeadline(metadata?.inactivityRestart),
  watchPushRegistered:parent?.watch_push_token!=null,phonePushRegistered:parent?.push_token!=null,
+ watchPushTokenHash:await pushTokenHash(env,parent.watch_push_token),
  silentWatchAlarmsEnabled:parent?.silent_watch_alarms===1,
  alarmMethods:{appWake:parent?.alarm_app_wake!==0,extension:parent?.alarm_extension===1},
  snoozedBy:parent?.alerts_muted_by??null,
