@@ -1239,7 +1239,7 @@ document.querySelectorAll('#sweepBy button').forEach((b) => {
 
 // ---------- settings ----------
 function touched() { store.set('settingsTouched', true); store.set('settings', state.settings); }
-const RECORDED_KEYS = ['threshold', 'alertDuration', 'quietResetDuration', 'classifierThreshold', 'requiredFraction'];
+const RECORDED_KEYS = ['threshold', 'alertDuration', 'quietResetDuration', 'classifierThreshold', 'requiredFraction', 'runningTotalSpan'];
 /// Replay with the phone's own settings: the sliders show the night's main ones.
 function useRecorded() {
   const rec = state.data.get(state.focus)?.recordedSettings;
@@ -1275,6 +1275,7 @@ function syncControls() {
   $('appSteps').checked = state.appSteps;
   $('classifier').checked = s.classifierEnabled; $('classifierSub').hidden = !s.classifierEnabled;
   $('classThr').value = s.classifierThreshold; $('classThrOut').textContent = s.classifierThreshold.toFixed(2);
+  $('total').checked = s.runningTotalSpan > 0;
   $('gate').checked = s.gateEnabled; $('gateSub').hidden = !s.gateEnabled;
   $('gateMin').value = s.gateMin; $('gateMinOut').textContent = s.gateMin.toFixed(2);
   $('gateWin').value = s.gateWindow; $('gateWinOut').textContent = `${s.gateWindow} s`;
@@ -1306,6 +1307,10 @@ $('appSteps').onchange = () => {
   touched(); syncControls(); refresh();
 };
 $('classifier').onchange = () => { state.settings.classifierEnabled = $('classifier').checked; touched(); syncControls(); refresh(); };
+$('total').onchange = () => {
+  state.settings.runningTotalSpan = $('total').checked ? DEFAULTS.runningTotalSpan : 0; state.settings.asRecorded = false;
+  touched(); syncControls(); refresh();
+};
 $('gate').onchange = () => { state.settings.gateEnabled = $('gate').checked; touched(); syncControls(); refresh(); };
 $('asRecorded').onchange = () => {
   if ($('asRecorded').checked) useRecorded();

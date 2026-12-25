@@ -28,7 +28,7 @@ function detailValue(detail, key) {
 
 /**
  * Set each settings change's classifierThreshold and requiredFraction (share of
- * the full window that must qualify) from its run's markers: those
+ * the full window that must qualify) and runningTotalSpan from its run's markers: those
  * in the night's own logs first, then `runs` (all cached logs). A run with an
  * alert policy but no marker is an early time-coverage build: 0.80 for both. null means
  * unknown, and the replay uses the configured value.
@@ -39,6 +39,8 @@ export function resolveRunThresholds(changes, localRuns, runs = {}) {
     const threshold = mine?.threshold ?? known?.threshold ?? null;
     const early = mine?.policy || known?.policy ? 0.8 : null;
     ch.classifierThreshold = threshold ?? early;
+    // Runs that log their policy but no span predate the running-total rule: off.
+    ch.runningTotalSpan = mine?.span ?? known?.span ?? (early === null ? null : 0);
     ch.requiredFraction = mine?.fraction ?? known?.fraction ?? early;
   }
   return changes;
@@ -52,7 +54,7 @@ export function resolveRunThresholds(changes, localRuns, runs = {}) {
  * decided by the detector, against the last sample it accepted, as the app does.
  * The latest capture_start before `from` is kept too, so the replay knows which
  * capture the night's first classifier scores belong to.
- * `runs` ({ runId: { threshold, fraction, policy } }, from the server's /api/runs) fills
+ * `runs` ({ runId: { threshold, fraction, span, policy } }, from the server's /api/runs) fills
  * in run markers logged outside these files.
  * Rows before `countFrom` (a warm-up before the night) are replayed but left
  * out of the summaries: recorded alerts, monitoring, the settings tally, legacy.
@@ -70,7 +72,7 @@ export function parseNight(texts, from = -Infinity, to = Infinity, { runs = {}, 
   // The classifier threshold is per run: a confidence_threshold marker when the
   // run logged one, else 0.80 for early time-coverage builds (which didn't).
   const changes = []; let lastKey = null;
-  const runThreshold = new Map(), runFraction = new Map(), policyRuns = new Set();
+  const runThreshold = new Map(), runFraction = new Map(), runSpan = new Map(), policyRuns = new Set();
   for (const text of texts) {
     let pos = 0;
     while (pos < text.length) {
@@ -88,6 +90,8 @@ export function parseNight(texts, from = -Infinity, to = Infinity, { runs = {}, 
         if (Number.isFinite(ct) && !runThreshold.has(c[1])) runThreshold.set(c[1], ct);
         const rf = detail.includes('required_fraction=') ? +detailValue(detail, 'required_fraction') : NaN;
         if (Number.isFinite(rf) && !runFraction.has(c[1])) runFraction.set(c[1], rf);
+        const sp = detail.includes('running_total_span=') ? +detailValue(detail, 'running_total_span') : NaN;
+        if (Number.isFinite(sp) && !runSpan.has(c[1])) runSpan.set(c[1], sp);
         if (kind === 'run_start' && detail.includes('alert_policy=')) policyRuns.add(c[1]);
       }
       if (t < from) {
@@ -147,7 +151,7 @@ export function parseNight(texts, from = -Infinity, to = Infinity, { runs = {}, 
     }
   }
   const localRuns = Object.fromEntries([...new Set([...runThreshold.keys(), ...runFraction.keys(), ...policyRuns])]
-    .map((r) => [r, { threshold: runThreshold.get(r) ?? null, fraction: runFraction.get(r) ?? null, policy: policyRuns.has(r) }]));
+    .map((r) => [r, { threshold: runThreshold.get(r) ?? null, fraction: runFraction.get(r) ?? null, span: runSpan.get(r) ?? null, policy: policyRuns.has(r) }]));
   resolveRunThresholds(changes, localRuns, runs);
   let recordedSettings = null, best = 0;
   for (const [key, n] of settingsSeen) {

@@ -31,7 +31,7 @@ Using it:
   settings stay as on the sliders, so set the window before comparing coverage.
 - "Use the phone's own settings" replays each moment with the settings the
   phone logged then (including changes during the night, and each run's
-  classifier threshold and required coverage). Moving a slider switches to your own settings.
+  classifier threshold, required coverage and running-total rule). Moving a slider switches to your own settings.
 
 How it works:
 

@@ -3,7 +3,8 @@ import Foundation
 /// Independent of microphone volume, with the same share-of-time alert policy.
 /// Each overlapping result labels only its newly covered audio suffix. Low
 /// scores consume the tolerance; discontinuities clear evidence. Episode grace
-/// and alert qualification remain separate.
+/// and alert qualification remain separate. A second rule, the running total,
+/// catches stop-start crying that never fills an observation window.
 struct CryConfidenceDetector: Sendable {
     static let threshold = 0.6
     static var thresholdDescription: String {
@@ -34,7 +35,15 @@ struct CryConfidenceDetector: Sendable {
     /// Only explicitly input-stamped, validated results can prove microphone
     /// liveness; legacy sample-clock dates are sufficient only for test replay.
     private(set) var latestInputAt: Date?
+    enum AlertRule { case window, runningTotal }
     private var confirmed = false
+    /// Confirmed by the running total: its bursts can be too short to count as
+    /// recent activity, so any positive renews the episode while the total holds.
+    private var confirmedByTotal = false
+    /// Crying up to here (in the evidence clock) belongs to an episode that already alerted.
+    private var totalCutoff: Date?
+    /// Whether the shared episode has alerted, by either detector. The session manager sets it before each event.
+    var episodeAlerted = false
     private var evidence = SoundEvidenceWindow()
     private var latestPositive = false
     private var settled = false
@@ -99,16 +108,20 @@ struct CryConfidenceDetector: Sendable {
                 if !confirmed, run.map({ !evidence.sustains(since: $0.evidenceStart, at: score.windowEnd) }) ?? true {
                     run = (score.windowStart, evidenceStart)
                 }
-                if evidence.hasRecentActivity(at: score.windowEnd) {
+                let totalStart = evidence.runningTotalStart(at: score.windowEnd, duration: configuration.alertDuration, since: totalCutoff)
+                if evidence.hasRecentActivity(at: score.windowEnd) || (totalStart != nil && (!confirmed || confirmedByTotal)) {
                     retainsEpisode = true; quietSince = nil; settled = false
                 } else if quietSince == nil { quietSince = capturedEnd }
-                if let start = observationStartedAt,
-                   evidence.qualifies(at: score.windowEnd, duration: configuration.alertDuration, onset: start) {
-                    if !confirmed {
-                        let onset = max(start, run?.windowStart ?? start)
+                if let start = observationStartedAt {
+                    let windowReady = evidence.qualifies(at: score.windowEnd, duration: configuration.alertDuration, onset: start)
+                    if !confirmed, windowReady || totalStart != nil {
+                        // A running total began with the first burst it counted, not the latest one.
+                        // The server compares this onset with the observation window before reminding.
+                        let latestRun = max(start, run?.windowStart ?? start)
+                        let onset = windowReady ? latestRun : totalStart ?? latestRun
                         cryStartedAt = capturedEnd.addingTimeInterval(-score.windowEnd.timeIntervalSince(onset))
+                        confirmed = true; confirmedByTotal = !windowReady
                     }
-                    confirmed = true
                 }
             } else {
                 if quietSince == nil { quietSince = capturedEnd }
@@ -138,11 +151,13 @@ struct CryConfidenceDetector: Sendable {
             interrupt(at: lastCapturedWindowEndAt)
         }
         if !settled, let quietSince, now.timeIntervalSince(quietSince) >= configuration.quietResetDuration {
-            confirmed = false; cryStartedAt = nil; retainsEpisode = false
+            confirmed = false; confirmedByTotal = false; cryStartedAt = nil; retainsEpisode = false
             // Keep recent negative observations: a lone positive result at the
             // settling boundary must not look like a fresh all-positive capture.
             observationStartedAt = nil; latestPositive = false
             settled = true
+            // Volume can hold the episode open past this point, so do not wait for it to end.
+            if episodeAlerted { totalCutoff = evidence.endedAt }
         }
         // Once settled, the reset above no longer runs, so an unconfirmed
         // candidate must expire on its own: otherwise a lone positive holds
@@ -153,17 +168,27 @@ struct CryConfidenceDetector: Sendable {
         }
     }
 
-    func canAlert(at now: Date, configuration: MonitoringConfiguration) -> Bool {
+    /// The rule that allows an alert now, if any.
+    func alertRule(at now: Date, configuration: MonitoringConfiguration) -> AlertRule? {
         guard confirmed, latestPositive, quietSince == nil, let observationStartedAt, let lastWindowEnd, let lastObservationAt,
               let lastCapturedWindowEndAt,
               (-1...Self.maximumResultAge).contains(now.timeIntervalSince(lastObservationAt)),
-              (-1...Self.maximumResultAge).contains(now.timeIntervalSince(lastCapturedWindowEndAt)) else { return false }
-        return evidence.qualifies(at: lastWindowEnd, duration: configuration.alertDuration, onset: observationStartedAt)
+              (-1...Self.maximumResultAge).contains(now.timeIntervalSince(lastCapturedWindowEndAt)) else { return nil }
+        if evidence.qualifies(at: lastWindowEnd, duration: configuration.alertDuration, onset: observationStartedAt) { return .window }
+        return evidence.runningTotalStart(at: lastWindowEnd, duration: configuration.alertDuration, since: totalCutoff) != nil ? .runningTotal : nil
     }
+
+    /// The shared episode just alerted. Crying that settled earlier in it has been
+    /// reported too; crying still under way is cut off when it settles.
+    mutating func episodeDidAlert() { if settled { totalCutoff = evidence.endedAt } }
+
+    /// An episode that alerted has ended. Its crying must not count again, or one
+    /// whimper after the baby settles would alert straight away.
+    mutating func alertedEpisodeEnded() { totalCutoff = evidence.endedAt }
 
     private mutating func interrupt(at date: Date) {
         observationStartedAt = nil
-        evidence = SoundEvidenceWindow(); latestPositive = false
+        evidence = SoundEvidenceWindow(); totalCutoff = nil; latestPositive = false
         if retainsEpisode, quietSince == nil { quietSince = date }
     }
 
