@@ -1,0 +1,11 @@
+ALTER TABLE connection_notices ADD COLUMN dismissed_by_pause INTEGER NOT NULL DEFAULT 0 CHECK(dismissed_by_pause IN (0,1));
+
+-- Backfill current outages whose heartbeat was already dismissed by a retained Pause.
+UPDATE connection_notices AS n SET dismissed_by_pause=1
+WHERE n.state='offline' AND n.status='cancelled' AND EXISTS(
+ SELECT 1 FROM pairs p JOIN heartbeats h ON h.listener_id=p.listener_id
+ JOIN monitoring_commands m ON m.parent_id=p.parent_id AND m.listener_id=p.listener_id AND m.pair_created_at=p.created_at
+ WHERE p.parent_id=n.parent_id AND p.listener_id=n.listener_id AND h.received_at=n.observed_at
+ AND (json_extract(h.metadata,'$.monitoring')=1 OR json_extract(h.metadata,'$.detectionPaused') IS NOT NULL)
+ AND m.enabled=0 AND strftime('%Y-%m-%dT%H:%M:%fZ',m.created_at/1000.0,'unixepoch')>=h.received_at
+);
