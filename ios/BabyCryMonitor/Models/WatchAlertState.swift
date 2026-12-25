@@ -7,7 +7,7 @@ import Observation
     var acknowledgementPending: Bool { !pendingAcknowledgements.isEmpty }
     @ObservationIgnored var sendAcknowledgement: ((WatchCommand) -> Void)?
     @ObservationIgnored private let defaults: UserDefaults
-    private var localAlert: WatchCryAlert?
+    private var localAlert: (value: WatchCryAlert, receivedAt: Date)?
     private var acknowledgedEpisodes: [UUID]
     private var acknowledgedUntil: [String: Double]
     private let currentTime: () -> Date
@@ -46,7 +46,7 @@ import Observation
     func receive(_ value: WatchCryAlert, snapshot: WatchSnapshot? = nil, deliveredAt: Date? = nil) {
         guard snapshot?.notificationIsInactive(value, deliveredAt: deliveredAt) != true else { return }
         guard !isSuppressed(value) else { return }
-        localAlert = value
+        localAlert = (value, deliveredAt ?? currentTime())
         alert = value
     }
 
@@ -54,7 +54,7 @@ import Observation
                                               snapshot: WatchSnapshot? = nil, deliveredAt: Date? = nil) -> Bool {
         guard snapshot?.notificationIsInactive(value, deliveredAt: deliveredAt) != true else { return false }
         if acknowledging { acknowledge(value) }
-        else { receive(value) }
+        else { receive(value, deliveredAt: deliveredAt) }
         return true
     }
 
@@ -77,10 +77,10 @@ import Observation
         if !value.isTest {
             localMutedUntil = currentTime().addingTimeInterval(snoozeDuration)
             if alert?.isTest == false { alert = nil }
-            if localAlert?.isTest == false { localAlert = nil }
+            if localAlert?.value.isTest == false { localAlert = nil }
         } else {
             if alert?.eventId == value.eventId { alert = nil }
-            if localAlert?.eventId == value.eventId { localAlert = nil }
+            if localAlert?.value.eventId == value.eventId { localAlert = nil }
         }
         persist()
         retryPendingAcknowledgement()
@@ -97,8 +97,13 @@ import Observation
         }
         persist()
         if let incoming = value.alert, !isSuppressed(incoming) {
-            if localAlert == nil || incoming.createdAt >= localAlert!.createdAt { alert = incoming }
-        } else if value.statusAvailable && (localAlert == nil || value.updatedAt >= localAlert!.createdAt) {
+            if localAlert.map({ incoming.createdAt >= $0.value.createdAt }) ?? true { alert = incoming }
+        } else if value.statusAvailable {
+            if let localAlert {
+                guard let checkedAt = value.notificationsCheckedAt,
+                      checkedAt >= localAlert.receivedAt,
+                      checkedAt >= localAlert.value.createdAt else { return }
+            }
             alert = nil; localAlert = nil
         }
     }

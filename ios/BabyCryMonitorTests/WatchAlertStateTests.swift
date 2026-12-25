@@ -61,6 +61,36 @@ final class WatchAlertStateTests: XCTestCase {
         XCTAssertFalse(relevant.notificationIsInactive(real, deliveredAt: delivered))
     }
 
+    @MainActor func testEmptyStatusStartedBeforeWatchPushDoesNotClearAlert() throws {
+        let fixture = try Fixture()
+        let state = fixture.makeState()
+        let (alert, delivered, resolved) = notificationFixture()
+        var slow = resolved
+        slow.notificationsCheckedAt = delivered.addingTimeInterval(-0.1)
+        state.receive(alert, deliveredAt: delivered)
+
+        state.acceptAlert(from: slow)
+        XCTAssertEqual(state.alert?.eventId, alert.eventId, "Publication after delivery does not make an older poll authoritative")
+
+        state.acceptAlert(from: resolved)
+        XCTAssertNil(state.alert, "A successful empty check started after delivery should clear the alert")
+    }
+
+    @MainActor func testUnavailableOrUncheckedStatusDoesNotClearWatchPush() throws {
+        let fixture = try Fixture()
+        let state = fixture.makeState()
+        let (alert, delivered, resolved) = notificationFixture()
+        state.receive(alert, deliveredAt: delivered)
+
+        var unavailable = resolved; unavailable.statusAvailable = false
+        state.acceptAlert(from: unavailable)
+        XCTAssertEqual(state.alert?.eventId, alert.eventId)
+
+        var unchecked = resolved; unchecked.notificationsCheckedAt = nil
+        state.acceptAlert(from: unchecked)
+        XCTAssertEqual(state.alert?.eventId, alert.eventId)
+    }
+
     @MainActor func testResolvedNotificationCannotResurrectAnAlertOrSnoozeANewerEpisode() throws {
         let fixture = try Fixture(); fixture.activated = true
         let state = fixture.makeState()
