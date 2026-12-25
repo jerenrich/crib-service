@@ -63,6 +63,7 @@ public struct CrySessionManager: Sendable {
     @discardableResult public mutating func consume(_ sample: AudioLevelSample, listenerId: UUID) -> [CryAlert] {
         if let last = snapshot.lastObservedAt, sample.timestamp <= last { return [] }
         guard detector.accepts(sample) else { return [] }
+        confidenceDetector.episodeAlerted = snapshot.current?.alertQueuedAt != nil
         confidenceDetector.advance(to: sample.timestamp, configuration: snapshot.configuration)
         // A gap in delivered RMS levels invalidates volume confirmation, not
         // independently observed classifier audio or its shared alert episode.
@@ -86,6 +87,7 @@ public struct CrySessionManager: Sendable {
 
     @discardableResult mutating func consumeClassification(_ event: SoundClassificationEvent, at now: Date,
                                                           listenerId: UUID) -> [CryAlert] {
+        confidenceDetector.episodeAlerted = snapshot.current?.alertQueuedAt != nil
         confidenceDetector.consume(event, at: now, configuration: snapshot.configuration)
         if let inputAt = confidenceDetector.latestInputAt { recordDetection(at: min(inputAt, now)) }
         expireVolume(at: now)

@@ -42,6 +42,8 @@ struct CryConfidenceDetector: Sendable {
     private var confirmedByTotal = false
     /// Crying up to here (in the evidence clock) belongs to an episode that already alerted.
     private var totalCutoff: Date?
+    /// Whether the shared episode has alerted, by either detector. The session manager sets it before each event.
+    var episodeAlerted = false
     private var evidence = SoundEvidenceWindow()
     private var latestPositive = false
     private var settled = false
@@ -106,14 +108,17 @@ struct CryConfidenceDetector: Sendable {
                 if !confirmed, run.map({ !evidence.sustains(since: $0.evidenceStart, at: score.windowEnd) }) ?? true {
                     run = (score.windowStart, evidenceStart)
                 }
-                let totalReady = evidence.accumulates(at: score.windowEnd, duration: configuration.alertDuration, since: totalCutoff)
-                if evidence.hasRecentActivity(at: score.windowEnd) || (totalReady && (!confirmed || confirmedByTotal)) {
+                let totalStart = evidence.runningTotalStart(at: score.windowEnd, duration: configuration.alertDuration, since: totalCutoff)
+                if evidence.hasRecentActivity(at: score.windowEnd) || (totalStart != nil && (!confirmed || confirmedByTotal)) {
                     retainsEpisode = true; quietSince = nil; settled = false
                 } else if quietSince == nil { quietSince = capturedEnd }
                 if let start = observationStartedAt {
                     let windowReady = evidence.qualifies(at: score.windowEnd, duration: configuration.alertDuration, onset: start)
-                    if !confirmed, windowReady || totalReady {
-                        let onset = max(start, run?.windowStart ?? start)
+                    if !confirmed, windowReady || totalStart != nil {
+                        // A running total began with the first burst it counted, not the latest one.
+                        // The server compares this onset with the observation window before reminding.
+                        let latestRun = max(start, run?.windowStart ?? start)
+                        let onset = windowReady ? latestRun : totalStart ?? latestRun
                         cryStartedAt = capturedEnd.addingTimeInterval(-score.windowEnd.timeIntervalSince(onset))
                         confirmed = true; confirmedByTotal = !windowReady
                     }
@@ -151,6 +156,8 @@ struct CryConfidenceDetector: Sendable {
             // settling boundary must not look like a fresh all-positive capture.
             observationStartedAt = nil; latestPositive = false
             settled = true
+            // Volume can hold the episode open past this point, so do not wait for it to end.
+            if episodeAlerted { totalCutoff = evidence.endedAt }
         }
         // Once settled, the reset above no longer runs, so an unconfirmed
         // candidate must expire on its own: otherwise a lone positive holds
@@ -168,7 +175,7 @@ struct CryConfidenceDetector: Sendable {
               (-1...Self.maximumResultAge).contains(now.timeIntervalSince(lastObservationAt)),
               (-1...Self.maximumResultAge).contains(now.timeIntervalSince(lastCapturedWindowEndAt)) else { return nil }
         if evidence.qualifies(at: lastWindowEnd, duration: configuration.alertDuration, onset: observationStartedAt) { return .window }
-        return evidence.accumulates(at: lastWindowEnd, duration: configuration.alertDuration, since: totalCutoff) ? .runningTotal : nil
+        return evidence.runningTotalStart(at: lastWindowEnd, duration: configuration.alertDuration, since: totalCutoff) != nil ? .runningTotal : nil
     }
 
     /// An episode that alerted has ended. Its crying must not count again, or one

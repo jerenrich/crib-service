@@ -58,13 +58,17 @@ struct SoundEvidenceWindow: Sendable {
             >= duration * Self.recentFraction
     }
 
-    /// Whether positive time adds up to `duration` (at least the minimum) over the running-total span,
-    /// ignoring anything before `cutoff`. Pauses and missing audio add nothing.
-    func accumulates(at end: Date, duration: TimeInterval, since cutoff: Date?) -> Bool {
-        guard endedAt == end else { return false }
+    /// The start of the earliest positive time counted, once positive time adds up to `duration`
+    /// (at least the minimum) over the running-total span; otherwise nil. Anything before `cutoff`
+    /// is ignored. Pauses and missing audio add nothing.
+    func runningTotalStart(at end: Date, duration: TimeInterval, since cutoff: Date?) -> Date? {
+        guard endedAt == end else { return nil }
         let duration = max(duration, Self.runningTotalMinimum)
-        let start = end.addingTimeInterval(-duration * Self.runningTotalSpan)
-        return positiveDuration(from: max(start, cutoff ?? start), to: end) + 1e-9 >= duration
+        let spanStart = end.addingTimeInterval(-duration * Self.runningTotalSpan)
+        let start = max(spanStart, cutoff ?? spanStart)
+        guard positiveDuration(from: start, to: end) + 1e-9 >= duration,
+              let first = intervals[head...].first(where: { $0.positive && $0.end > start }) else { return nil }
+        return max(start, first.start)
     }
 
     /// Whether everything observed since `start` is still at least 80% positive.

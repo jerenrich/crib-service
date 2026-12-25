@@ -67,10 +67,17 @@ class EvidenceWindow {
     if (!(d > 0)) return false;
     return this.positive(end - d, end) + EPS >= d * RECENT_FRACTION;
   }
-  accumulates(end, duration, span, cutoff) {
-    if (!(span > 0) || this.endedAt !== end) return false;
+  // The start of the earliest crying counted once it adds up, otherwise null.
+  runningTotalStart(end, duration, span, cutoff) {
+    if (!(span > 0) || this.endedAt !== end) return null;
     duration = Math.max(duration, TOTAL_MINIMUM);
-    return this.positive(Math.max(end - duration * span, cutoff ?? -Infinity), end) + EPS >= duration;
+    const start = Math.max(end - duration * span, cutoff ?? -Infinity);
+    if (!(this.positive(start, end) + EPS >= duration)) return null;
+    for (let k = this.head; k < this.iv.length; k++) {
+      const i = this.iv[k];
+      if (i.p && i.e > start) return Math.max(start, i.s);
+    }
+    return null;
   }
   sustains(start, end) {
     if (this.endedAt !== end || !(end > start)) return false;
@@ -164,7 +171,7 @@ class ConfidenceDetector {
     this.observationStartedAt = null; this.cryStartedAt = null; this.quietSince = null;
     this.retainsEpisode = false; this.lastWindowEnd = null; this.lastObservationAt = null;
     this.lastCapturedWindowEndAt = null; this.lastPositiveCapturedAt = null; this.run = null; this.latestInputAt = null;
-    this.confirmedByTotal = false; this.totalCutoff = null;
+    this.confirmedByTotal = false; this.totalCutoff = null; this.episodeAlerted = false;
     this.confirmed = false; this.evidence = new EvidenceWindow(); this.latestPositive = false; this.settled = false;
   }
   get state() { return this.confirmed ? 'crying' : this.observationStartedAt === null ? 'quiet' : 'possibleCry'; }
@@ -231,14 +238,14 @@ class ConfidenceDetector {
       if (!this.confirmed && (this.run === null || !this.evidence.sustains(this.run.evidenceStart, c.we))) {
         this.run = { windowStart: c.ws, evidenceStart };
       }
-      const totalReady = this.evidence.accumulates(c.we, cfg.alertDuration, cfg.runningTotalSpan, this.totalCutoff);
-      if (this.evidence.recent(c.we) || (totalReady && (!this.confirmed || this.confirmedByTotal))) { this.retainsEpisode = true; this.quietSince = null; this.settled = false; }
+      const totalStart = this.evidence.runningTotalStart(c.we, cfg.alertDuration, cfg.runningTotalSpan, this.totalCutoff);
+      if (this.evidence.recent(c.we) || (totalStart !== null && (!this.confirmed || this.confirmedByTotal))) { this.retainsEpisode = true; this.quietSince = null; this.settled = false; }
       else if (this.quietSince === null) this.quietSince = capturedEnd;
       const start = this.observationStartedAt;
       if (start !== null) {
         const windowReady = this.evidence.qualifies(c.we, cfg.alertDuration, start, cfg.requiredFraction);
-        if (!this.confirmed && (windowReady || totalReady)) {
-          const onset = Math.max(start, this.run?.windowStart ?? start);
+        if (!this.confirmed && (windowReady || totalStart !== null)) {
+          const onset = windowReady ? Math.max(start, this.run?.windowStart ?? start) : totalStart;
           this.cryStartedAt = capturedEnd - (c.we - onset);
           this.confirmed = true; this.confirmedByTotal = !windowReady;
         }
@@ -251,6 +258,7 @@ class ConfidenceDetector {
     if (!this.settled && this.quietSince !== null && now - this.quietSince >= cfg.quietResetDuration) {
       this.confirmed = false; this.confirmedByTotal = false; this.cryStartedAt = null; this.retainsEpisode = false;
       this.observationStartedAt = null; this.latestPositive = false; this.settled = true;
+      if (this.episodeAlerted) this.totalCutoff = this.evidence.endedAt;
     }
     if (!this.confirmed && this.observationStartedAt !== null && this.lastPositiveCapturedAt !== null
       && now - this.lastPositiveCapturedAt >= cfg.quietResetDuration) this.observationStartedAt = null;
@@ -261,7 +269,7 @@ class ConfidenceDetector {
     const a = now - this.lastObservationAt, b = now - this.lastCapturedWindowEndAt;
     if (a < -1 || a > 3 || b < -1 || b > 3) return false;
     return this.evidence.qualifies(this.lastWindowEnd, cfg.alertDuration, this.observationStartedAt, cfg.requiredFraction)
-      || this.evidence.accumulates(this.lastWindowEnd, cfg.alertDuration, cfg.runningTotalSpan, this.totalCutoff);
+      || this.evidence.runningTotalStart(this.lastWindowEnd, cfg.alertDuration, cfg.runningTotalSpan, this.totalCutoff) !== null;
   }
   // Crying that already alerted must not count towards the next running total.
   alertedEpisodeEnded() { this.totalCutoff = this.evidence.endedAt; }
@@ -362,6 +370,7 @@ export function simulate(night, settings) {
   const knownCaptures = new Set();
   for (let n = 0; n < night.order.length; n++) {
     const i = night.at[n];
+    cls.episodeAlerted = current !== null && current.alertAt !== null;
     switch (night.order[n]) {
       case 1: { // level
         // The app swaps settings in without resetting anything (CrySessionManager.configure).

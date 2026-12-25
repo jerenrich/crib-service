@@ -343,6 +343,49 @@ final class CryConfidenceTests: XCTestCase {
         }
     }
 
+    func testRunningTotalEpisodeStartsWithTheFirstCryingItCounted() throws {
+        // The Worker resumes reminders after a snooze only once the episode is as old as
+        // the observation window. Dated from the latest burst, this one would look new.
+        var s = Simulation(duration: 300)
+        s.score(0.1, end: 4, captured: 4)
+        stopStart(&s, on: 5, off: 5, through: 620)
+        let alert = try XCTUnwrap(s.alerts.first)
+        let episode = try XCTUnwrap(s.engine.snapshot.current)
+        XCTAssertEqual(s.engine.lastAlertTrigger, .classifierTotal)
+        XCTAssertEqual(episode.startedAt, s.date(4))
+        XCTAssertEqual(alert.cryStartedAt, episode.startedAt)
+        XCTAssertGreaterThanOrEqual(alert.createdAt.timeIntervalSince(episode.startedAt), 300)
+        XCTAssertEqual(alert.durationSeconds, alert.createdAt.timeIntervalSince(alert.cryStartedAt))
+    }
+
+    func testSettledCryingCannotRenewAnAlertedEpisodeHeldOpenByVolume() {
+        // Loud noise outlasts the crying, so the episode is still open when the cry score settles.
+        var s = Simulation(duration: 30)
+        for end in 4...45 { s.score(0.95, end: Double(end), volume: -20, captured: Double(end)) }
+        XCTAssertEqual(s.alerts.count, 1)
+        for end in 46...70 { s.score(0.1, end: Double(end), volume: -20, captured: Double(end)) }
+        XCTAssertNotNil(s.engine.snapshot.current, "Volume still holds it")
+        XCTAssertFalse(s.engine.confidenceDetector.retainsEpisode)
+        // One whimper is not a new cry: it must not add to the 42 s that already alerted.
+        s.score(0.95, end: 71, volume: -20, captured: 71)
+        XCTAssertFalse(s.engine.confidenceDetector.retainsEpisode)
+        XCTAssertNotEqual(s.engine.confidenceDetector.state, .crying)
+        for end in 72...92 { s.score(0.1, end: Double(end), captured: Double(end)) }
+        XCTAssertNil(s.engine.snapshot.current)
+        XCTAssertEqual(s.alerts.count, 1)
+    }
+
+    func testAPositiveScoreThatArrivesAsAnAlertedCrySettlesDoesNotRenewIt() {
+        var s = Simulation(duration: 30)
+        for end in 4...45 { s.score(0.95, end: Double(end), captured: Double(end)) }
+        for end in 46...65 { s.score(0.1, end: Double(end), captured: Double(end)) }
+        XCTAssertNotNil(s.engine.snapshot.current)
+        // No level sample in between: this score's own event is what settles the detector.
+        s.classifierOnlyScore(0.95, end: 66)
+        XCTAssertNil(s.engine.snapshot.current)
+        XCTAssertEqual(s.alerts.count, 1)
+    }
+
     func testRunningTotalIgnoresVolumeAndRestartsAfterAGap() {
         var s = Simulation(duration: 30)
         for second in 1...300 { s.levels(to: Double(second), dbfs: second % 10 < 5 ? -20 : -80) }
