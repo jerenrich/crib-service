@@ -375,6 +375,24 @@ final class CryConfidenceTests: XCTestCase {
         XCTAssertEqual(s.alerts.count, 1)
     }
 
+    func testCryingThatSettledBeforeAVolumeAlertCannotRenewTheAlertedEpisode() {
+        // 58 s of crying settles just short of a minute; loud noise then alerts by itself.
+        var s = Simulation(duration: 60)
+        for end in 4...95 {
+            s.score(end <= 58 ? 0.95 : 0.1, end: Double(end), volume: end > 25 ? -20 : -80, captured: Double(end))
+            if end == 80 { XCTAssertTrue(s.alerts.isEmpty, "The cry score has settled and nothing has alerted") }
+        }
+        XCTAssertEqual(s.alerts.count, 1)
+        XCTAssertEqual(s.engine.lastAlertTrigger, .volume)
+        // Two seconds would complete the old minute, but that crying has now been alerted.
+        for end in 96...97 { s.score(0.95, end: Double(end), captured: Double(end)) }
+        XCTAssertNotEqual(s.engine.confidenceDetector.state, .crying)
+        XCTAssertFalse(s.engine.confidenceDetector.retainsEpisode)
+        for end in 98...117 { s.score(0.1, end: Double(end), captured: Double(end)) }
+        XCTAssertNil(s.engine.snapshot.current)
+        XCTAssertEqual(s.alerts.count, 1)
+    }
+
     func testAPositiveScoreThatArrivesAsAnAlertedCrySettlesDoesNotRenewIt() {
         var s = Simulation(duration: 30)
         for end in 4...45 { s.score(0.95, end: Double(end), captured: Double(end)) }

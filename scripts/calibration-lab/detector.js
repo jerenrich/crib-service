@@ -271,6 +271,8 @@ class ConfidenceDetector {
     return this.evidence.qualifies(this.lastWindowEnd, cfg.alertDuration, this.observationStartedAt, cfg.requiredFraction)
       || this.evidence.runningTotalStart(this.lastWindowEnd, cfg.alertDuration, cfg.runningTotalSpan, this.totalCutoff) !== null;
   }
+  // Crying that settled before its episode alerted has been reported too.
+  episodeDidAlert() { if (this.settled) this.totalCutoff = this.evidence.endedAt; }
   // Crying that already alerted must not count towards the next running total.
   alertedEpisodeEnded() { this.totalCutoff = this.evidence.endedAt; }
 }
@@ -345,6 +347,7 @@ export function simulate(night, settings) {
     if (current.alertAt === null && (volumeReady || classifierReady)) {
       current.alertAt = now; current.trigger = volumeReady ? 'volume' : 'classifier';
       alerts.push(current);
+      cls.episodeDidAlert();
     }
   };
   const suspend = () => {

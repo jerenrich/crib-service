@@ -178,6 +178,10 @@ struct CryConfidenceDetector: Sendable {
         return evidence.runningTotalStart(at: lastWindowEnd, duration: configuration.alertDuration, since: totalCutoff) != nil ? .runningTotal : nil
     }
 
+    /// The shared episode just alerted. Crying that settled earlier in it has been
+    /// reported too; crying still under way is cut off when it settles.
+    mutating func episodeDidAlert() { if settled { totalCutoff = evidence.endedAt } }
+
     /// An episode that alerted has ended. Its crying must not count again, or one
     /// whimper after the baby settles would alert straight away.
     mutating func alertedEpisodeEnded() { totalCutoff = evidence.endedAt }

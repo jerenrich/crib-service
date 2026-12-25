@@ -153,6 +153,7 @@ public struct CrySessionManager: Sendable {
                                  createdAt: now, isRepeat: false)
             episode.alertQueuedAt = now
             episode.lastAlertQueuedAt = now
+            confidenceDetector.episodeDidAlert()
             lastAlertTrigger = volumeReady ? .volume : classifierRule == .runningTotal ? .classifierTotal : .classifier
             snapshot.pending.append(PendingAlert(alert: alert)); alerts.append(alert)
         }
