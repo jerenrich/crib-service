@@ -259,6 +259,163 @@ final class CryConfidenceTests: XCTestCase {
         XCTAssertEqual(s.alerts.count, 1, "The server, rather than either detector, owns reminders")
     }
 
+    /// Scores one second at a time: `on` seconds of crying, then `off` of quiet.
+    /// The first result covers four seconds, so the pattern starts with quiet.
+    private func stopStart(_ s: inout Simulation, on: Int, off: Int, from start: Int = 5, through last: Int) {
+        for end in start...last { s.score((end - start) % (on + off) < on ? 0.95 : 0.1, end: Double(end), captured: Double(end)) }
+    }
+
+    func testStopStartCryingAlertsOnceItAddsUpToTheWindow() throws {
+        // 5 s of crying, 5 s of quiet: never 75% of 30 s, but 30 s within 90 s.
+        var s = Simulation(duration: 30)
+        s.score(0.1, end: 4, captured: 4)
+        stopStart(&s, on: 5, off: 5, through: 58)
+        XCTAssertTrue(s.alerts.isEmpty, "29 seconds of crying so far")
+        s.score(0.95, end: 59, captured: 59)
+        let alert = try XCTUnwrap(s.alerts.first)
+        XCTAssertEqual(alert.createdAt, s.date(59))
+        XCTAssertEqual(alert.durationSeconds, alert.createdAt.timeIntervalSince(alert.cryStartedAt))
+        XCTAssertGreaterThanOrEqual(alert.durationSeconds, 30)
+        XCTAssertEqual(s.engine.lastAlertTrigger, .classifierTotal)
+    }
+
+    func testStopStartEpisodeLastsWhileCryingContinuesThenSettles() {
+        // Three-second bursts are never "recent activity", yet the baby has not stopped.
+        var s = Simulation(duration: 30)
+        s.score(0.1, end: 4, captured: 4)
+        stopStart(&s, on: 3, off: 3, through: 184)
+        XCTAssertEqual(s.alerts.count, 1)
+        XCTAssertNotNil(s.engine.snapshot.current)
+        for end in 185...205 { s.score(0.1, end: Double(end), captured: Double(end)) }
+        XCTAssertNil(s.engine.snapshot.current)
+        XCTAssertEqual(s.engine.snapshot.history.first?.quietConfirmed, true)
+    }
+
+    func testRunningTotalScalesUpButNeverBelowThirtySeconds() {
+        for (window, alertAt) in [(5.0, 59), (30, 59), (60, 119)] {
+            var s = Simulation(duration: window)
+            s.score(0.1, end: 4, captured: 4)
+            // Shorter bursts here, so the five-second window's own rule never fires first.
+            stopStart(&s, on: window == 5 ? 3 : 5, off: window == 5 ? 3 : 5, through: 130)
+            XCTAssertEqual(s.alerts.count, 1, "\(window)")
+            XCTAssertEqual(s.alerts.first?.createdAt, s.date(window == 5 ? 61 : Double(alertAt)), "\(window)")
+        }
+    }
+
+    func testSparseCryingNeverAddsUp() {
+        // 3 s in every 12 is 24 s in 90.
+        var s = Simulation(duration: 30)
+        s.score(0.1, end: 4, captured: 4)
+        stopStart(&s, on: 3, off: 9, through: 600)
+        XCTAssertTrue(s.alerts.isEmpty)
+    }
+
+    func testOneShortCryThatStopsDoesNotAlert() {
+        var s = Simulation(duration: 30)
+        s.score(0.1, end: 4, captured: 4)
+        stopStart(&s, on: 22, off: 200, through: 200)
+        XCTAssertTrue(s.alerts.isEmpty)
+    }
+
+    func testAddingUpNeedsACryRightNow() {
+        // Crying pauses one second short. Quiet, however long, never completes it.
+        var s = Simulation(duration: 30)
+        s.score(0.1, end: 4, captured: 4)
+        stopStart(&s, on: 5, off: 5, through: 58)
+        for end in 59...80 { s.score(0.1, end: Double(end), captured: Double(end)) }
+        XCTAssertTrue(s.alerts.isEmpty)
+        s.score(0.95, end: 81, captured: 81)
+        XCTAssertEqual(s.alerts.count, 1, "The total outlives the quiet reset")
+    }
+
+    func testWhimperAfterAnAlertedCrySettlesDoesNotAlertAgain() {
+        for volume in [-80.0, -20] {  // alerted by either detector
+            var s = Simulation(duration: 30)
+            for end in 4...45 { s.score(0.95, end: Double(end), volume: volume, captured: Double(end)) }
+            XCTAssertEqual(s.alerts.count, 1)
+            for end in 46...70 { s.score(0.1, end: Double(end), captured: Double(end)) }
+            XCTAssertNil(s.engine.snapshot.current)
+            for end in 71...75 { s.score(0.95, end: Double(end), captured: Double(end)) }
+            XCTAssertEqual(s.alerts.count, 1, "42 s of crying within 90 s already alerted")
+            // New stop-start crying still adds up on its own.
+            stopStart(&s, on: 5, off: 5, from: 81, through: 140)
+            XCTAssertEqual(s.alerts.count, 2)
+        }
+    }
+
+    func testRunningTotalEpisodeStartsWithTheFirstCryingItCounted() throws {
+        // The Worker resumes reminders after a snooze only once the episode is as old as
+        // the observation window. Dated from the latest burst, this one would look new.
+        var s = Simulation(duration: 300)
+        s.score(0.1, end: 4, captured: 4)
+        stopStart(&s, on: 5, off: 5, through: 620)
+        let alert = try XCTUnwrap(s.alerts.first)
+        let episode = try XCTUnwrap(s.engine.snapshot.current)
+        XCTAssertEqual(s.engine.lastAlertTrigger, .classifierTotal)
+        XCTAssertEqual(episode.startedAt, s.date(4))
+        XCTAssertEqual(alert.cryStartedAt, episode.startedAt)
+        XCTAssertGreaterThanOrEqual(alert.createdAt.timeIntervalSince(episode.startedAt), 300)
+        XCTAssertEqual(alert.durationSeconds, alert.createdAt.timeIntervalSince(alert.cryStartedAt))
+    }
+
+    func testSettledCryingCannotRenewAnAlertedEpisodeHeldOpenByVolume() {
+        // Loud noise outlasts the crying, so the episode is still open when the cry score settles.
+        var s = Simulation(duration: 30)
+        for end in 4...45 { s.score(0.95, end: Double(end), volume: -20, captured: Double(end)) }
+        XCTAssertEqual(s.alerts.count, 1)
+        for end in 46...70 { s.score(0.1, end: Double(end), volume: -20, captured: Double(end)) }
+        XCTAssertNotNil(s.engine.snapshot.current, "Volume still holds it")
+        XCTAssertFalse(s.engine.confidenceDetector.retainsEpisode)
+        // One whimper is not a new cry: it must not add to the 42 s that already alerted.
+        s.score(0.95, end: 71, volume: -20, captured: 71)
+        XCTAssertFalse(s.engine.confidenceDetector.retainsEpisode)
+        XCTAssertNotEqual(s.engine.confidenceDetector.state, .crying)
+        for end in 72...92 { s.score(0.1, end: Double(end), captured: Double(end)) }
+        XCTAssertNil(s.engine.snapshot.current)
+        XCTAssertEqual(s.alerts.count, 1)
+    }
+
+    func testCryingThatSettledBeforeAVolumeAlertCannotRenewTheAlertedEpisode() {
+        // 58 s of crying settles just short of a minute; loud noise then alerts by itself.
+        var s = Simulation(duration: 60)
+        for end in 4...95 {
+            s.score(end <= 58 ? 0.95 : 0.1, end: Double(end), volume: end > 25 ? -20 : -80, captured: Double(end))
+            if end == 80 { XCTAssertTrue(s.alerts.isEmpty, "The cry score has settled and nothing has alerted") }
+        }
+        XCTAssertEqual(s.alerts.count, 1)
+        XCTAssertEqual(s.engine.lastAlertTrigger, .volume)
+        // Two seconds would complete the old minute, but that crying has now been alerted.
+        for end in 96...97 { s.score(0.95, end: Double(end), captured: Double(end)) }
+        XCTAssertNotEqual(s.engine.confidenceDetector.state, .crying)
+        XCTAssertFalse(s.engine.confidenceDetector.retainsEpisode)
+        for end in 98...117 { s.score(0.1, end: Double(end), captured: Double(end)) }
+        XCTAssertNil(s.engine.snapshot.current)
+        XCTAssertEqual(s.alerts.count, 1)
+    }
+
+    func testAPositiveScoreThatArrivesAsAnAlertedCrySettlesDoesNotRenewIt() {
+        var s = Simulation(duration: 30)
+        for end in 4...45 { s.score(0.95, end: Double(end), captured: Double(end)) }
+        for end in 46...65 { s.score(0.1, end: Double(end), captured: Double(end)) }
+        XCTAssertNotNil(s.engine.snapshot.current)
+        // No level sample in between: this score's own event is what settles the detector.
+        s.classifierOnlyScore(0.95, end: 66)
+        XCTAssertNil(s.engine.snapshot.current)
+        XCTAssertEqual(s.alerts.count, 1)
+    }
+
+    func testRunningTotalIgnoresVolumeAndRestartsAfterAGap() {
+        var s = Simulation(duration: 30)
+        for second in 1...300 { s.levels(to: Double(second), dbfs: second % 10 < 5 ? -20 : -80) }
+        XCTAssertTrue(s.alerts.isEmpty, "Loud stop-start noise alone does not add up")
+        var gap = Simulation(duration: 30)
+        gap.score(0.1, end: 4, captured: 4)
+        stopStart(&gap, on: 5, off: 5, through: 58)
+        gap.alerts += gap.engine.consumeClassification(.droppedBuffers(count: 1, at: gap.date(58)), at: gap.date(58), listenerId: gap.listener)
+        for end in 63...67 { gap.score(0.95, end: Double(end), captured: Double(end)) }
+        XCTAssertTrue(gap.alerts.isEmpty)
+    }
+
     func testTwoSecondResultsCannotQualifyInAFourSecondCapture() {
         var s = Simulation()
         for end in 4...12 {

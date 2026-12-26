@@ -1,5 +1,24 @@
 # Logging and diagnostics review
 
+## Running total for stop-start crying — 24 December 2026
+
+Crying that keeps pausing could stay under the 75% full-window and 80% recent
+rules for as long as it lasted: 5 seconds on and 2 off never alerted. Cry scores
+now also alert when qualifying time adds up to one observation window within
+three (30 seconds within 90), with a qualifying latest score. Windows under
+30 seconds still need 30 within 90; longer ones scale. Volume does not
+use this rule: replayed on the November and December logs, similar volume
+totals added about ten times as many alerts. The window rules are unchanged.
+
+The total survives the quiet reset, but a capture gap clears it, and crying in an
+episode that alerted never counts towards a later total. While an episode
+confirmed this way still adds up, any qualifying score keeps it open; otherwise
+bursts too short to be recent activity would settle it mid-cry.
+
+CSV markers add `running_total_span=3.00`, and classifier alert rows say
+`alert_rule=window` or `alert_rule=running_total`. The calibration lab replays
+runs without the marker with the rule off.
+
 ## Full-window coverage lowered to 75% — 24 December 2026
 
 An audible cry of about 2.5 minutes raised no alert. With a 30-second window its

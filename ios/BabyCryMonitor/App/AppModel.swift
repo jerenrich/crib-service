@@ -1345,7 +1345,8 @@ import UIKit
             }
         } else { events = [] }
         let active = UIApplication.shared.applicationState == .active
-        log.soundAnalysis.classification(event, appActive: active, alert: events.first, handledAt: currentTime())
+        log.soundAnalysis.classification(event, appActive: active, alert: events.first,
+                                         runningTotal: engine.lastAlertTrigger == .classifierTotal, handledAt: currentTime())
         log.classifierEvent(event, appActive: active, at: currentTime())
         completeDetection(events, previousState: before, previousQuiet: quietBefore, at: currentTime())
         // Classifier-only alerts need the same current episode in the heartbeat
@@ -1364,7 +1365,7 @@ import UIKit
         }
         if !events.isEmpty {
             log.record("alert_threshold_reached")
-            if engine.lastAlertTrigger == .classifier { log.record("classifier_alert_threshold_reached") }
+            if engine.lastAlertTrigger != .volume { log.record("classifier_alert_threshold_reached") }
         }
         let persistenceStarted = ContinuousClock.now
         if !events.isEmpty || previousState != state || date.timeIntervalSince(lastSavedAt) >= 5 {
