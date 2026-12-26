@@ -428,7 +428,9 @@ iOS protection-attribute verification has not been run in this follow-up.
 
 ## Tests and validation commands
 
-From repository root:
+Run `scripts/check.sh` before every PR. It runs the shared Swift, Worker and iOS unit tests, running independent parts in parallel on temporary simulators that it deletes afterwards. Logs go to `.build/check-logs`. Add `--ui` to include the iOS UI tests. Set `CRIB_CHECK_DEVICE` if the `iPhone 18 Pro` simulator type is not installed. The [Test Worker workflow](../.github/workflows/test-worker.yml) runs the Worker type checks and tests on every pull request; GitHub does not test the iOS app.
+
+To run the checks individually, from repository root:
 
 ```sh
 # Foundation-only deterministic core, including offline transport/outbox recovery
