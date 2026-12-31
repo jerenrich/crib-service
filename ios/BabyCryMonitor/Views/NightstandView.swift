@@ -28,6 +28,9 @@ struct NightstandView: View {
     /// The battery notice above Start (`PowerGateNotice`), with its spacing:
     /// up to three lines of text.
     @ScaledMetric(relativeTo: .body) private var powerGateNoticeHeight: CGFloat = 96
+    /// The red warnings under the Parent's header, with their spacing. Measured,
+    /// because their text runs from two lines to several.
+    @State private var parentWarningsHeight: CGFloat = 0
     /// Everything on the Listener screen except the status ring, at standard text
     /// size, with an 84 pt sound panel and the regular 14 pt spacing.
     @ScaledMetric(relativeTo: .body) private var listenerReservedHeight: CGFloat = 443
@@ -484,6 +487,7 @@ struct NightstandView: View {
     /// its place while the status text above it changes.
     private func parentSoundPanelHeight(available: CGFloat) -> CGFloat {
         let reserved = (hasTwoCaregivers ? parentReservedHeightTwoCaregivers : parentReservedHeight) + (parentRestartNotice != nil ? restartGateNoticeHeight : 0) + (parentPowerNotice != nil ? powerGateNoticeHeight : 0)
+            + (parentHasWarnings ? parentWarningsHeight : 0)
         return min(260, max(hasTwoCaregivers ? 80 : 84, available - reserved))
     }
 
@@ -514,8 +518,13 @@ struct NightstandView: View {
     private func compactParentContents(soundPanelHeight: CGFloat) -> some View {
         VStack(spacing: 8) {
             header
-            wakeWarning
-            registrationWarning
+            if parentHasWarnings {
+                VStack(spacing: 8) {
+                    wakeWarning
+                    registrationWarning
+                }
+                .onGeometryChange(for: CGFloat.self) { $0.size.height + 8 } action: { parentWarningsHeight = $0 }
+            }
             timedHero
             soundPanel().frame(height: soundPanelHeight)
                 .accessibilityElement(children: .contain).accessibilityIdentifier("nightstandSoundPanel")
@@ -530,6 +539,10 @@ struct NightstandView: View {
         .padding(.horizontal, 20)
         .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .top)
+    }
+
+    private var parentHasWarnings: Bool {
+        !model.notifications.wakeProblems.isEmpty || model.parentPhoneRegistrationWarning != nil
     }
 
     /// Shown when this iPhone's own settings would keep a crying alert silent.

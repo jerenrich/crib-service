@@ -83,6 +83,17 @@ extension NotificationProviding {
     }
     /// Re-read settings the parent may have changed in iPhone Settings while away.
     func refreshWakeReadiness() async {
+        #if DEBUG
+        // A test simulator never allowed notifications, and its answer can arrive
+        // mid-test. UI tests ask for the warning instead.
+        let arguments = ProcessInfo.processInfo.arguments
+        if arguments.contains("--uitesting-offline") {
+            if arguments.contains("--uitesting-notifications-off") {
+                wakeProblems = WakeReadiness.problems(authorization: .denied, alerts: false, sounds: false, timeSensitive: false)
+            }
+            return
+        }
+        #endif
         observeWakeReadiness(await UNUserNotificationCenter.current().notificationSettings())
     }
     private func observeWakeReadiness(_ settings: UNNotificationSettings) {

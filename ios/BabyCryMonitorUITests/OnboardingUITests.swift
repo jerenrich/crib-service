@@ -243,6 +243,25 @@ final class OnboardingUITests: XCTestCase {
         let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = "Snooze and connection recovery"; shot.lifetime = .keepAlways; add(shot)
     }
 
+    @MainActor func testNotificationWarningKeepsMonitoringControlOnScreen() {
+        let app = XCUIApplication()
+        for scenario in [[], ["--uitesting-active-alert"], ["--uitesting-snoozed"], ["--uitesting-standby"]] {
+            app.launchArguments = ["--uitesting-reset", "--uitesting-offline", "--uitesting-live-sound", "--uitesting-notifications-off"] + scenario
+            app.launch()
+            let warning = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@", "Alerts may not wake you")).firstMatch
+            XCTAssertTrue(warning.waitForExistence(timeout: 5))
+            let control = app.buttons.matching(identifier: "nightstandMonitoringControl").firstMatch
+            XCTAssertTrue(control.waitForExistence(timeout: 5))
+            XCTAssertEqual(app.scrollViews.count, 0, "The chart should make room for the warning")
+            XCTAssertTrue(control.isHittable)
+            XCTAssertLessThanOrEqual(control.frame.maxY, app.tabBars.firstMatch.frame.minY)
+            XCTAssertGreaterThan(app.descendants(matching: .any)["soundLevelChart"].firstMatch.frame.height, 30)
+            let shot = XCTAttachment(screenshot: app.screenshot())
+            shot.name = "Notification warning \(scenario.first ?? "quiet")"; shot.lifetime = .keepAlways; add(shot)
+            app.terminate()
+        }
+    }
+
     @MainActor func testTimingEditsPersistAndDevicesTabOpens() {
         let app = XCUIApplication()
         app.launchArguments = ["--uitesting-reset", "--uitesting-offline", "--uitesting-live-sound"]
