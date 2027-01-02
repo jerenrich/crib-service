@@ -111,6 +111,11 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
                 try AlarmManager.shared.cancel(id: request.episodeID)
                 return result(.rejected, reason.rawValue)
             }
+            do {
+                try AlarmSnapshot.clearEndedSnooze(for: request, matching: latest, now: Date())
+            } catch {
+                logger.error("alarm_snapshot_clear_failed")
+            }
             return result(.scheduled, alarmAt: fireAt)
         } catch {
             // Domain and code only: error descriptions can carry arbitrary text.

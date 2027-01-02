@@ -1,8 +1,7 @@
 import Foundation
 
-/// The app owns all alarm state. It publishes a read-only snapshot for the
-/// notification extension, and each process appends only its own attempt
-/// journal, so neither process ever writes a file the other one writes.
+/// The app publishes alarm state; the extension can record an early snooze end
+/// in the snapshot. Each process appends only to its own attempt journal.
 enum AlarmShared {
     static let appGroup = "group.com.jordanerenrich.cribservice"
     /// Under Library so the files can be collected from a device for diagnosis.
@@ -51,8 +50,12 @@ struct AlarmSnapshot: Codable, Equatable, Sendable {
     /// Why the extension had no snapshot, recorded with its `no_snapshot` rejection.
     enum Issue: String, Error { case appGroupUnavailable = "app_group_unavailable", missing, unreadable, undecodable }
 
+    private enum WriteFailure: Error { case busy, lockUnavailable(Int32) }
+    private static let processLock = NSLock()
+    private static let filename = "alarm-snapshot.json"
+
     static func read(from directory: URL? = AlarmShared.directory) -> Result<AlarmSnapshot, Issue> {
-        guard let url = directory?.appendingPathComponent("alarm-snapshot.json") else { return .failure(.appGroupUnavailable) }
+        guard let url = directory?.appendingPathComponent(filename) else { return .failure(.appGroupUnavailable) }
         guard FileManager.default.fileExists(atPath: url.path) else { return .failure(.missing) }
         // Unreadable before the first unlock after a restart.
         guard let data = try? Data(contentsOf: url) else { return .failure(.unreadable) }
@@ -81,9 +84,62 @@ struct AlarmSnapshot: Codable, Equatable, Sendable {
         return nil
     }
 
-    func save(to directory: URL? = AlarmShared.directory) throws {
-        guard let url = directory?.appendingPathComponent("alarm-snapshot.json") else { return }
+    @discardableResult
+    func save(to directory: URL? = AlarmShared.directory) throws -> Self {
+        guard let directory else { return self }
+        let url = directory.appendingPathComponent(Self.filename)
+        return try Self.withWriteLock(on: url) {
+            var snapshot = self
+            // Republishing app settings must not restore a snooze the extension
+            // already cleared. A new or pending acknowledgement is a different snooze.
+            if localMutedUntil != nil, Self.load(from: directory)?.clearedSnooze(stoppedBefore: stoppedBefore,
+                acknowledgementsSyncedAt: acknowledgementsSyncedAt, acknowledgementPending: acknowledgementPending) == true {
+                snapshot.localMutedUntil = nil
+            }
+            try snapshot.write(to: url)
+            return snapshot
+        }
+    }
+
+    func clearedSnooze(stoppedBefore: Date?, acknowledgementsSyncedAt: Date?, acknowledgementPending: Bool) -> Bool {
+        guard !self.acknowledgementPending, localMutedUntil == nil, !acknowledgementPending,
+              let stoppedBefore, let acknowledgementsSyncedAt else { return false }
+        return self.stoppedBefore == stoppedBefore && self.acknowledgementsSyncedAt == acknowledgementsSyncedAt
+    }
+
+    @discardableResult
+    static func clearEndedSnooze(for request: SilentCryAlarmRequest, matching expected: Self,
+                                 now: Date, in directory: URL? = AlarmShared.directory) throws -> Bool {
+        guard let directory, !expected.acknowledgementPending, let until = expected.localMutedUntil, until > now,
+              request.endedSnooze(until: until, from: expected.stoppedBefore,
+                  syncedAt: expected.acknowledgementsSyncedAt, evidence: expected.evidence) else { return false }
+        let url = directory.appendingPathComponent(filename)
+        return try withWriteLock(on: url) {
+            guard var saved = load(from: directory), saved == expected else { return false }
+            saved.localMutedUntil = nil
+            try saved.write(to: url)
+            return true
+        }
+    }
+
+    private func write(to url: URL) throws {
         try JSONEncoder().encode(self).write(to: url, options: .atomic)
+    }
+
+    private static func withWriteLock<T>(on url: URL, _ body: () throws -> T) throws -> T {
+        try processLock.withLock {
+            let descriptor = open(url.path + ".lock", O_CREAT | O_RDWR | O_CLOEXEC, 0o644)
+            guard descriptor >= 0 else { throw WriteFailure.lockUnavailable(errno) }
+            defer { close(descriptor) }
+            for _ in 0..<20 {
+                if flock(descriptor, LOCK_EX | LOCK_NB) == 0 {
+                    defer { flock(descriptor, LOCK_UN) }
+                    return try body()
+                }
+                usleep(5_000)
+            }
+            throw WriteFailure.busy
+        }
     }
 
     func ineligibilityReason(for request: SilentCryAlarmRequest, now: Date) -> SilentCryAlarmRequest.Rejection? {
