@@ -25,7 +25,7 @@ export async function connectionPreferences(env:Env,device:Device,value:Record<s
   ...delay,
   env.DB.prepare(`UPDATE devices SET connection_alerts=? WHERE id=? AND ${access.sql}`).bind(Number(value.enabled),device.id,...access.args),
   env.DB.prepare(`UPDATE connection_notices SET status='cancelled' WHERE parent_id=? AND status IN ('pending','blocked','escalated') AND ?=0 AND ${access.sql}`).bind(device.id,Number(value.enabled),...access.args),
-  env.DB.prepare(`DELETE FROM connection_notices WHERE parent_id=? AND state='offline' AND status='cancelled' AND ?=1 AND ${access.sql}`).bind(device.id,Number(value.enabled),...access.args),
+  env.DB.prepare(`DELETE FROM connection_notices WHERE parent_id=? AND state='offline' AND status='cancelled' AND dismissed_by_pause=0 AND ?=1 AND ${access.sql}`).bind(device.id,Number(value.enabled),...access.args),
   env.DB.prepare(`UPDATE events SET resolved_at=COALESCE(resolved_at,?) WHERE parent_id=? AND resolved_at IS NULL AND json_extract(payload,'$.type')='listener_disconnected' AND ?=0 AND ${access.sql}`).bind(new Date().toISOString(),device.id,Number(value.enabled),...access.args)
  ]);
  return {ok:true};

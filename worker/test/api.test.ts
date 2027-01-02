@@ -2804,6 +2804,106 @@ describe('monitoring controls',()=>{
   await env.DB.prepare('UPDATE heartbeats SET received_at=? WHERE listener_id=?').bind(newer,listener.deviceId).run();
   mockPush();await flushConnections(testEnv);expect(pushRequests).toHaveLength(before+1);
  });
+ it.each(['before','after'] as const)('keeps a Pause-dismissed outage quiet when connection alerts are toggled %s Pause expiry',async(toggleTiming)=>{
+  const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
+  const beat=()=>({listenerId:listener.deviceId,timestamp:new Date().toISOString(),monitoring:true,powerConnected:true,state:'quiet',episodes:[]});
+  const toggle=async()=>{
+   expect((await call('connection-alerts',parent,{enabled:false})).status).toBe(200);
+   expect((await call('connection-alerts',parent,{enabled:true})).status).toBe(200);
+  };
+  await call('listener/heartbeat',listener,beat());await flushConnections(testEnv);
+  await env.DB.prepare('UPDATE heartbeats SET received_at=? WHERE listener_id=?')
+   .bind(new Date(Date.now()-240000).toISOString(),listener.deviceId).run();
+  mockPush();await flushConnections(testEnv);expect(pushRequests).toHaveLength(1);
+  const pause=await command(parent,false);
+  if(toggleTiming==='before'){await toggle();await flushConnections(testEnv);expect(pushRequests).toHaveLength(1);}
+  await env.DB.prepare('UPDATE monitoring_commands SET expires_at=? WHERE id=?').bind(Date.now()-1,pause.id).run();
+  expect((await status(parent)).monitoringCommand?.status).toBe('expired');
+  if(toggleTiming==='after'){
+   await flushConnections(testEnv);expect(pushRequests).toHaveLength(1);
+   await toggle();
+  }
+  await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(1);
+  expect(await runReminder(testEnv,parent.deviceId)).toBe(false);
+  expect(pushRequests).toHaveLength(1);
+  expect((await call('listener/heartbeat',listener,beat())).status).toBe(200);
+  await flushConnections(testEnv);
+  const clock=vi.spyOn(Date,'now').mockReturnValue(Date.now()+240000);
+  try{mockPush();await flushConnections(testEnv);expect(pushRequests).toHaveLength(2);}
+  finally{clock.mockRestore();}
+ });
+ it('backfills a legacy Pause dismissal without retaining a settings-only cancellation',async()=>{
+  const paused=await paired(),optedOut=await paired();
+  const old=new Date(Date.now()-240000).toISOString();
+  for(const {parent,listener} of [paused,optedOut]){
+   await call('device/push-token',parent,{token:'ab'.repeat(32)});
+   await call('listener/heartbeat',listener,{listenerId:listener.deviceId,timestamp:old,monitoring:true,powerConnected:true,state:'quiet',episodes:[]});
+  }
+  await flushConnections(testEnv);
+  await env.DB.prepare('UPDATE heartbeats SET received_at=?').bind(old).run();
+  mockPush(200,2);await flushConnections(testEnv);expect(pushRequests).toHaveLength(2);
+  const pause=await command(paused.parent,false);
+  await env.DB.prepare('UPDATE monitoring_commands SET expires_at=? WHERE id=?').bind(Date.now()-1,pause.id).run();
+  for(const {parent} of [paused,optedOut])await call('connection-alerts',parent,{enabled:false});
+  const migration=env.TEST_MIGRATIONS.find(m=>m.name.includes('0024_pause_dismissed_outages'))!;
+  await env.DB.prepare('ALTER TABLE connection_notices DROP COLUMN dismissed_by_pause').run();
+  await env.DB.batch(migration.queries.map(query=>env.DB.prepare(query)));
+  for(const {parent} of [paused,optedOut])expect((await call('connection-alerts',parent,{enabled:true})).status).toBe(200);
+  mockPush();await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(3);
+  expect(await runReminder(testEnv,paused.parent.deviceId)).toBe(false);
+  expect(await runReminder(testEnv,optedOut.parent.deviceId)).toBe(true);
+ });
+ it.each(['never','before Start','after Start'] as const)('alerts for an offline nursery after Pause then Start (connection alerts toggled: %s)',async(toggleTiming)=>{
+  const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
+  await call('listener/heartbeat',listener,{listenerId:listener.deviceId,timestamp:new Date().toISOString(),monitoring:true,powerConnected:true,state:'quiet',episodes:[]});
+  await flushConnections(testEnv);
+  const toggle=async()=>{for(const enabled of [false,true])expect((await call('connection-alerts',parent,{enabled})).status).toBe(200);};
+  const start=Date.now(),clock=vi.spyOn(Date,'now');
+  try {
+   clock.mockReturnValue(start+5000);await command(parent,false);
+   if(toggleTiming==='before Start')await toggle();
+   clock.mockReturnValue(start+60000);await command(parent,true);
+   if(toggleTiming==='after Start')await toggle();
+   clock.mockReturnValue(start+240000);mockPush();await flushConnections(testEnv);await flushConnections(testEnv);
+   expect(pushRequests).toHaveLength(1);
+  } finally {clock.mockRestore();}
+ });
+ it('does not let a retried Start undo a newer Pause',async()=>{
+  const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
+  await call('listener/heartbeat',listener,{listenerId:listener.deviceId,timestamp:new Date().toISOString(),monitoring:true,powerConnected:true,state:'quiet',episodes:[]});
+  await flushConnections(testEnv);
+  const started=await command(parent,true);await command(parent,false);await command(parent,true,started.id);
+  const clock=vi.spyOn(Date,'now').mockReturnValue(Date.now()+240000);
+  try{await flushConnections(testEnv);await flushConnections(testEnv);expect(pushRequests).toHaveLength(0);}
+  finally{clock.mockRestore();}
+ });
+ it.each([true,false])('does not backfill a dismissal that a later Start replaced (alerts enabled: %s)',async(enabled)=>{
+  const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
+  await call('listener/heartbeat',listener,{listenerId:listener.deviceId,timestamp:new Date().toISOString(),monitoring:true,powerConnected:true,state:'quiet',episodes:[]});
+  await flushConnections(testEnv);
+  await command(parent,false);
+  // The previous Worker kept the dismissal when Start followed.
+  const dismissed=await env.DB.prepare("SELECT * FROM connection_notices WHERE state='offline' AND status='cancelled'").first<{id:string;observed_at:string;created_at:number}>();
+  await command(parent,true);
+  expect((await call('connection-alerts',parent,{enabled})).status).toBe(200);
+  await env.DB.prepare('ALTER TABLE connection_notices DROP COLUMN dismissed_by_pause').run();
+  await env.DB.prepare("INSERT INTO connection_notices(id,listener_id,parent_id,state,observed_at,created_at,status) VALUES(?,?,?,'offline',?,?,'cancelled')")
+   .bind(dismissed!.id,listener.deviceId,parent.deviceId,dismissed!.observed_at,dismissed!.created_at).run();
+  const migration=env.TEST_MIGRATIONS.find(m=>m.name.includes('0024_pause_dismissed_outages'))!;
+  await env.DB.batch(migration.queries.map(query=>env.DB.prepare(query)));
+  expect(await env.DB.prepare('SELECT dismissed_by_pause FROM connection_notices WHERE id=?').bind(dismissed!.id).first('dismissed_by_pause')).toBe(enabled?null:0);
+  const clock=vi.spyOn(Date,'now').mockReturnValue(Date.now()+240000);
+  try{
+   if(!enabled){
+    await flushConnections(testEnv);expect(pushRequests).toHaveLength(0);
+    expect((await call('connection-alerts',parent,{enabled:true})).status).toBe(200);
+   }
+   mockPush();await flushConnections(testEnv);await flushConnections(testEnv);
+   expect(pushRequests).toHaveLength(1);
+  }finally{clock.mockRestore();}
+ });
  it('suppresses the last heartbeat even if Pause precedes the connection-loss threshold',async()=>{
   const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
   const beat={listenerId:listener.deviceId,timestamp:new Date().toISOString(),monitoring:true,powerConnected:true,state:'quiet',episodes:[]};
