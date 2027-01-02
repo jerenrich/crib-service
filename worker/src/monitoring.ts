@@ -57,6 +57,11 @@ export async function requestMonitoring(env:Env,device:Device,value:Record<strin
    ON CONFLICT(listener_id,state,observed_at) DO UPDATE SET status='cancelled',lease_until=NULL,dismissed_by_pause=1
    WHERE connection_notices.parent_id=excluded.parent_id`)
    .bind(crypto.randomUUID(),now,pair.parent_id,pair.listener_id,pair.created_at,enabled,id,claim),
+  // A later Start asks for cover again, so the dismissed outage may alert as new.
+  // The claim prevents a retried old Start from undoing a newer Pause.
+  env.DB.prepare(`DELETE FROM connection_notices WHERE parent_id=? AND listener_id=? AND state='offline' AND dismissed_by_pause=1
+   AND EXISTS(SELECT 1 FROM monitoring_commands WHERE id=? AND claim_id=? AND enabled=1)`)
+   .bind(pair.parent_id,pair.listener_id,id,claim),
   env.DB.prepare(`UPDATE events SET resolved_at=COALESCE(resolved_at,?)
    WHERE parent_id=? AND listener_id=? AND json_extract(payload,'$.type')='listener_disconnected'
    AND json_extract(payload,'$.cryStartedAt')=(SELECT received_at FROM heartbeats WHERE listener_id=?)
