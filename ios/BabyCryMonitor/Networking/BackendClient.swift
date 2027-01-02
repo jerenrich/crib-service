@@ -8,6 +8,7 @@ struct ParentStatus: Codable, Sendable {
     var caregiverDuty: CaregiverDuty? = nil
     var snoozedBy: UUID? = nil
     var watchPushRegistered: Bool?
+    var watchPushTokenHash: String? = nil
     var phonePushRegistered: Bool?
     var silentWatchAlarmsEnabled: Bool? = nil
     var alarmMethods: AlarmMethods? = nil
