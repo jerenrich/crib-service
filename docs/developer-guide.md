@@ -431,7 +431,11 @@ iOS protection-attribute verification has not been run in this follow-up.
 
 ## Tests and validation commands
 
-Run `scripts/check.sh` before every PR. It runs the shared Swift, Worker and iOS unit tests, running independent parts in parallel on temporary simulators that it deletes afterwards. Logs go to `.build/check-logs`. Add `--ui` to include the iOS UI tests. Set `CRIB_CHECK_DEVICE` if the `iPhone 18 Pro` simulator type is not installed. The [Test Worker workflow](../.github/workflows/test-worker.yml) runs the Worker type checks and tests on every pull request; GitHub does not test the iOS app.
+Run `scripts/check.sh` before every PR. It runs the shared Swift, Worker and iOS unit tests, running independent parts in parallel. Logs go to `.build/check-logs`. Add `--ui` to include the iOS UI tests, or use `--only TEST...` to run just the named iOS test classes or tests. Set `CRIB_CHECK_DEVICE` if the `iPhone 18 Pro` simulator type is not installed. The [Test Worker workflow](../.github/workflows/test-worker.yml) runs the Worker type checks and tests on every pull request; GitHub does not test the iOS app.
+
+Only one `scripts/check.sh` runs at a time on a Mac, because overlapping runs overload it and make timing-sensitive tests fail. Other runs, including those in other worktrees, wait and say which run they are waiting for. The queue is a lock on `~/Library/Caches/crib-service/check.lock`, which the system releases even if a run is killed. Running `xcodebuild test` directly skips the queue.
+
+The script keeps up to two simulators, `Crib check 1` and `Crib check 2`, and shuts them down after each run. Before testing, it removes the app and resets the keychain. Don't use these simulators for anything else. It is safe to delete them: the next run creates new ones.
 
 To run the checks individually, from repository root:
 
@@ -444,11 +448,8 @@ xcodebuild -project ios/BabyCryMonitor.xcodeproj -scheme BabyCryMonitor \
   -destination 'generic/platform=iOS' -derivedDataPath /tmp/BabyCryBuild \
   CODE_SIGNING_ALLOWED=NO build
 
-# Unit tests and onboarding/role/UI integration on your installed simulator
-xcrun simctl list devices available
-xcodebuild -project ios/BabyCryMonitor.xcodeproj -scheme BabyCryMonitor \
-  -destination 'platform=iOS Simulator,name=iPhone 18 Pro' \
-  -derivedDataPath /tmp/BabyCryTests test
+# Selected iOS unit or UI tests, by class, test or Class/test
+scripts/check.sh --only AppModelTests OnboardingUITests/testTimelineOverviewFilteringAndDetails
 
 # Worker: real local D1, mocked APNs boundary
 cd worker
@@ -459,7 +460,7 @@ npm audit
 npx wrangler deploy --dry-run --outdir /tmp/BabyCryWorkerBuild
 ```
 
-Use a simulator name installed on your machine. Keep default ad hoc simulator signing enabled when running tests: Keychain access fails on an unsigned installed app. `CODE_SIGNING_ALLOWED=NO` above is only for compiling the physical-device target without provisioning. In a restricted execution environment, SwiftPM may need `--disable-sandbox` and `CLANG_MODULE_CACHE_PATH` / `SWIFTPM_MODULECACHE_OVERRIDE` set to writable temporary paths. Xcode macro plugins and simulator services also need permission to run outside a nested sandbox. Normal Terminal/Xcode usage needs no workaround.
+Keep default ad hoc simulator signing enabled when running tests: Keychain access fails on an unsigned installed app. `CODE_SIGNING_ALLOWED=NO` above is only for compiling the physical-device target without provisioning. In a restricted execution environment, SwiftPM may need `--disable-sandbox` and `CLANG_MODULE_CACHE_PATH` / `SWIFTPM_MODULECACHE_OVERRIDE` set to writable temporary paths. Xcode macro plugins and simulator services also need permission to run outside a nested sandbox. Normal Terminal/Xcode usage needs no workaround.
 
 iOS tests also verify real file outbox persistence, corruption reporting, and exclusion from backup. The Data Protection attribute assertion runs only on physical iOS: simulator files use the macOS filesystem.
 
