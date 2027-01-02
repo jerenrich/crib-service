@@ -135,6 +135,8 @@ import UIKit
     private(set) var captureTestStatus: String?
     private(set) var captureTestRunning = false
     @ObservationIgnored private var captureTestTask: Task<Void, Never>?
+    /// The last foreground restore of voice-processing capture; tests await it.
+    @ObservationIgnored private(set) var voiceProcessingRestoreTask: Task<Void, Never>?
     @ObservationIgnored var captureTestTiming = (segment: Duration.seconds(15), total: Duration.seconds(120))
     var changingCaregiverDuty = false
     var caregiverInvite: PairingCode?
@@ -748,9 +750,10 @@ import UIKit
             // lose the ability to resume while the nursery phone is locked.
             detectionPaused = false
             if microphoneActive { audioChanged(.active) }
-            // In the foreground, start ready for remote nursery sound: a locked
-            // Listener cannot switch into voice processing later.
-            else { try await audio.start(idleVoiceProcessing: appActive) }
+            // Start ready for remote nursery sound: a locked Listener cannot
+            // switch into voice processing later. In the background iOS may
+            // refuse it; capture then runs in measurement until the app is open.
+            else { try await audio.start(idleVoiceProcessing: true) }
             guard revision == environmentRevision, control == controlGeneration,
                   deadline.map({ currentTime() < $0 }) ?? true else { audio.stop(); return }
             engine.markMonitoring(true); persist()
@@ -1185,6 +1188,12 @@ import UIKit
         audio.setClassificationAppActive(active)
         appActive = active
         if !active { stopWatchTest() }
+        // A locked recovery may have rebuilt capture in measurement. Opening
+        // the app is the chance to get remote Play working while locked again,
+        // in Standby too, since its microphone stays live.
+        if active, role == .listener, microphoneActive, !nurserySound.playing, !captureTestRunning {
+            voiceProcessingRestoreTask = Task { [audio] in await audio.restoreIdleVoiceProcessing() }
+        }
         synchronizeLiveSound()
         observeBackgroundBenchmark()
         if active, role == .parent, defaults === UserDefaults.standard, #available(iOS 26.0, *) {
@@ -1269,7 +1278,7 @@ import UIKit
         switch failure {
         case nil: return nil
         case "backgroundBlocked":
-            return "The nursery iPhone is locked, and iOS would not let it start sound. Start the sound on the nursery iPhone once; after that, Play from here works while it stays locked."
+            return "The nursery iPhone is locked, and iOS would not let it start sound. Open the app on the nursery iPhone, or start the sound there; Play from here then works while it stays locked."
         default: return "The nursery could not apply that sound change. Try again on the nursery iPhone."
         }
     }
@@ -1296,7 +1305,7 @@ import UIKit
             logSoundCommand(phase: "failed", id: commandID, request: request, origin: origin,
                             reason: blocked ? "background_blocked" : "playback_failed", startedAt: started, error: error)
             nurserySoundError = blocked
-                ? "iOS would not start nursery sound while this iPhone was locked. Start it here; Play from the Parent then works while locked."
+                ? "iOS would not start nursery sound while this iPhone was locked. Opening the app here usually lets Play from the Parent work while locked; if it fails again, start the sound here."
                 : "Could not play nursery sound. Check the speaker on the nursery iPhone and try again."
         }
         changingNurserySound = false; soundOperationID = nil; activeRemoteSoundCommand = nil
@@ -1947,8 +1956,10 @@ import UIKit
         // screen on: a locked Listener cannot switch into voice processing.
         let order: [AudioCaptureTestMode] = [.measurement, .voiceProcessing]
         var step = 0
+        // Restore rather than clear, so keep-awake (RootView) survives the test.
+        let keptAwake = UIApplication.shared.isIdleTimerDisabled
         UIApplication.shared.isIdleTimerDisabled = true
-        defer { UIApplication.shared.isIdleTimerDisabled = false }
+        defer { UIApplication.shared.isIdleTimerDisabled = keptAwake }
         log.soundAnalysis.captureTest(phase: "start", testID: testID, mode: nil, result: nil, failure: nil, appActive: appActive,
                                       microphoneMode: Self.microphoneModeName)
         while !Task.isCancelled, monitoring, !nurserySound.playing {
@@ -1976,7 +1987,9 @@ import UIKit
             try? await Task.sleep(for: captureTestTiming.segment)
         }
         let completed = started.duration(to: .now) >= captureTestTiming.total
-        let restored = monitoring && !nurserySound.playing ? try? await audio.setCaptureTestMode(nil) : nil
+        // Standby keeps the microphone live, so restore there too. A restore that
+        // still fails is retried when the app next comes to the foreground.
+        let restored = microphoneActive && !nurserySound.playing ? try? await audio.setCaptureTestMode(nil) : nil
         log.soundAnalysis.captureTest(phase: completed ? "end" : "cancelled", testID: testID, mode: nil, result: restored,
                                       failure: nil, appActive: appActive)
         captureTestStatus = completed ? "Finished. Export sound analysis to compare." : "Stopped early."

@@ -19,9 +19,33 @@ struct NurseryAudioFailure: Error {
     /// iOS refused to reconfigure the session while this app was in the
     /// background ('!int'). Measurement capture cannot switch to voice
     /// processing on a locked Listener; nursery sound must start on it instead.
-    var blockedInBackground: Bool {
-        let error = underlying as NSError
+    var blockedInBackground: Bool { Self.isBackgroundRefusal(underlying) }
+    static func isBackgroundRefusal(_ error: any Error) -> Bool {
+        let error = error as NSError
         return error.domain == NSOSStatusErrorDomain && error.code == AVAudioSession.ErrorCode.cannotInterruptOthers.rawValue
+    }
+}
+
+/// Which idle capture mode the next graph build uses, kept apart from the
+/// audio session so it can be tested. `desired` is what the last Start asked
+/// for and survives a locked fallback; `testOverride` is the Diagnostics A/B
+/// segment, kept across recovery rebuilds until the test ends, a sound starts
+/// or the app restores voice processing; `built` is what the graph has now.
+struct IdleCaptureModePlan: Equatable, Sendable {
+    var desired = false
+    var testOverride: Bool?
+    private(set) var built = false
+    /// Every rebuild aims for this, so one locked recovery in .measurement
+    /// does not keep capture there for the rest of the night.
+    var target: Bool { testOverride ?? desired }
+    mutating func beginBuild() { built = target }
+    /// iOS refused voice processing; measurement is known to activate locked.
+    mutating func fellBack() { built = false }
+    /// True when idle capture runs in measurement although a Start asked for
+    /// voice processing, so opening the app should rebuild it. Restoring ends
+    /// any A/B segment the test could not restore itself.
+    func needsRestore(capturing: Bool, soundPlaying: Bool, voiceProcessingRunning: Bool) -> Bool {
+        capturing && !soundPlaying && desired && !voiceProcessingRunning
     }
 }
 
@@ -37,10 +61,16 @@ protocol AudioCaptureDriving: Sendable {
     func setSound(_ state: NurserySoundState, capture: Bool, generation: Int) async throws
     func pause(generation: Int) async
     func stop(generation: Int) async
-    func setCaptureTestMode(_ mode: AudioCaptureTestMode, generation: Int) async throws -> AudioCaptureTestResult
+    /// nil mode ends the test and returns to the mode the last Start chose.
+    func setCaptureTestMode(_ mode: AudioCaptureTestMode?, generation: Int) async throws -> AudioCaptureTestResult
+    var needsIdleVoiceProcessingRestore: Bool { get async }
+    /// nil when capture already matches the Start's mode or cannot change now.
+    func restoreIdleVoiceProcessing(generation: Int) async throws -> Bool?
 }
 extension AudioCaptureDriving {
-    func setCaptureTestMode(_ mode: AudioCaptureTestMode, generation: Int) async throws -> AudioCaptureTestResult {
+    var needsIdleVoiceProcessingRestore: Bool { get async { false } }
+    func restoreIdleVoiceProcessing(generation: Int) async throws -> Bool? { nil }
+    func setCaptureTestMode(_ mode: AudioCaptureTestMode?, generation: Int) async throws -> AudioCaptureTestResult {
         throw AudioError.unavailable
     }
 }
@@ -64,8 +94,12 @@ extension AudioCaptureDriving {
     func setNurserySound(_ request: NurserySoundRequest, commandID: UUID?) async throws
     /// Diagnostics A/B test only. nil restores the mode the last Start chose.
     func setCaptureTestMode(_ mode: AudioCaptureTestMode?) async throws -> AudioCaptureTestResult
+    /// In the foreground, switches idle capture back to voice processing after
+    /// a locked recovery had to use measurement.
+    func restoreIdleVoiceProcessing() async
 }
 extension AudioLevelProviding {
+    func restoreIdleVoiceProcessing() async {}
     func setCaptureTestMode(_ mode: AudioCaptureTestMode?) async throws -> AudioCaptureTestResult { throw AudioError.unavailable }
     var calibrationAudio: CalibrationAudioRecording? { nil }
     var onClassification: ((SoundClassificationEvent) -> Void)? { get { nil } set {} }
@@ -103,10 +137,8 @@ extension AudioLevelProviding {
     private let otherAudioPollInterval: Duration
     private let otherAudioResumeDelay: Duration
     private let reactivationRetryDelays: [Duration]
-    private let isForeground: @MainActor () -> Bool
-    /// The last Start asked for voice-processing capture. Recovery keeps it
-    /// only in the foreground: a locked Listener reactivates in .measurement,
-    /// the configuration known to activate in the background.
+    /// The last Start asked for voice-processing capture. Recovery asks for it
+    /// too; while locked the driver falls back to .measurement when iOS refuses.
     private var wantsIdleVoiceProcessing = false
     private var otherAudioTask: Task<Void, Never>?
     /// When other audio was last seen while paused. Resume needs a quiet stretch,
@@ -134,8 +166,7 @@ extension AudioLevelProviding {
     init(driver: (any AudioCaptureDriving)? = nil, currentTime: @escaping () -> ContinuousClock.Instant = { .now },
          sampleStream: AsyncStream<AudioLevelSample>? = nil, otherAudioPlaying: (@MainActor () -> Bool)? = nil,
          otherAudioPollInterval: Duration = .milliseconds(250), otherAudioResumeDelay: Duration = .seconds(5),
-         reactivationRetryDelays: [Duration] = [.seconds(1), .seconds(3), .seconds(10)],
-         isForeground: (@MainActor () -> Bool)? = nil) {
+         reactivationRetryDelays: [Duration] = [.seconds(1), .seconds(3), .seconds(10)]) {
         let pair = AsyncStream<AudioLevelSample>.makeStream(bufferingPolicy: .bufferingNewest(16))
         let classifications = AsyncStream<SoundClassificationEvent>.makeStream(bufferingPolicy: .bufferingNewest(64))
         levels = sampleStream ?? pair.stream
@@ -152,10 +183,6 @@ extension AudioLevelProviding {
         self.otherAudioPollInterval = otherAudioPollInterval
         self.otherAudioResumeDelay = otherAudioResumeDelay
         self.reactivationRetryDelays = reactivationRetryDelays
-        // An injected driver has no real session; tests opt in explicitly.
-        if let isForeground { self.isForeground = isForeground }
-        else if driver == nil { self.isForeground = { UIApplication.shared.applicationState == .active } }
-        else { self.isForeground = { false } }
         classificationTask = Task { [weak self] in
             for await event in classifications.stream {
                 guard !Task.isCancelled else { break }
@@ -187,7 +214,7 @@ extension AudioLevelProviding {
         defer { if configuringGeneration == expected { configuringGeneration = nil } }
         do {
             let voiceProcessing = try await driver.activate(generation: expected, clearSound: false,
-                                                            idleVoiceProcessing: idleVoiceProcessing && isForeground())
+                                                            idleVoiceProcessing: idleVoiceProcessing)
             logCaptureMode(voiceProcessing, requested: idleVoiceProcessing)
             guard generation == expected, wantsMonitoring else { throw CancellationError() }
             try Task.checkCancellation()
@@ -274,7 +301,7 @@ extension AudioLevelProviding {
                 guard expected == generation else { throw CancellationError() }
             }
             playback = next; armSoundTimer(generation: expected)
-            if reconfiguringCapture, wantsMonitoring { reportActive() }
+            if reconfiguringCapture || restorePending, wantsMonitoring { reportActive() }
             guard expected == generation else { throw CancellationError() }
             if newPlayback, next.state.playing {
                 if previous.state.playing { logStop(previous, phase: "stopped", reason: "replaced") }
@@ -320,26 +347,72 @@ extension AudioLevelProviding {
         generation += 1; let expected = generation
         configuringGeneration = expected
         defer { if configuringGeneration == expected { configuringGeneration = nil } }
-        let target = mode ?? (wantsIdleVoiceProcessing ? .voiceProcessing : .measurement)
-        let result = try await driver.setCaptureTestMode(target, generation: expected)
-        guard generation == expected, wantsMonitoring else { throw CancellationError() }
-        return result
+        do {
+            let result = try await driver.setCaptureTestMode(mode, generation: expected)
+            guard generation == expected, wantsMonitoring else { throw CancellationError() }
+            return result
+        } catch {
+            // Both the requested and the fallback build failed, so capture is
+            // down. Recover it as after a lost route instead of leaving it deaf.
+            guard generation == expected, wantsMonitoring, !(error is CancellationError) else { throw error }
+            log?.record("audio_capture_restore_failed", code: 1, error: error)
+            report(.recovering("Audio route changed. Recovering microphone…"))
+            if await retryReactivation(generation: expected) { reportActive() }
+            else if generation == expected, wantsMonitoring {
+                wantsMonitoring = false
+                report(.failed("Microphone unavailable. Open the app to restart monitoring."))
+            }
+            throw error
+        }
     }
-    private var recoveryVoiceProcessing: Bool { wantsIdleVoiceProcessing && isForeground() }
+    func restoreIdleVoiceProcessing() async {
+        guard wantsMonitoring, wantsIdleVoiceProcessing, !interrupted, !nurseryState.playing,
+              configuringGeneration == nil else { return }
+        generation += 1; let expected = generation
+        configuringGeneration = expected
+        defer { if configuringGeneration == expected { configuringGeneration = nil } }
+        guard await driver.needsIdleVoiceProcessingRestore, generation == expected, wantsMonitoring else { return }
+        // A person opened the app: as for Start and Play, its own session change
+        // must not count toward the configuration-recovery limit.
+        configurationRecoveryAttempts = 0
+        // Detection is suspended during every graph rebuild. An operation that
+        // supersedes this one reports active when it ends (restorePending).
+        report(.recovering("Updating microphone…")); restorePending = true
+        do {
+            let voiceProcessing = try await driver.restoreIdleVoiceProcessing(generation: expected)
+            guard generation == expected, wantsMonitoring else { return }
+            if let voiceProcessing { logCaptureMode(voiceProcessing, requested: true) }
+            reportActive()
+        } catch {
+            // The rebuild tore capture down. Reactivate as after a lost route.
+            guard generation == expected, wantsMonitoring, !(error is CancellationError) else { return }
+            log?.record("audio_capture_restore_failed", error: error)
+            report(.recovering("Audio route changed. Recovering microphone…"))
+            if await retryReactivation(generation: expected) { reportActive(); return }
+            guard generation == expected, wantsMonitoring else { return }
+            wantsMonitoring = false
+            report(.failed("Microphone unavailable. Open the app to restart monitoring."))
+        }
+    }
     /// Code 1: voice processing, ready for remote sound while locked.
     /// 0 after asking for it: measurement, so remote Play needs the nursery
-    /// iPhone until sound is started there. Not recorded for calibration.
+    /// iPhone until the app is opened or sound is started there. Not recorded
+    /// for calibration.
     private func logCaptureMode(_ voiceProcessing: Bool, requested: Bool) {
         guard requested else { return }
         log?.record("audio_capture_mode", code: voiceProcessing ? 1 : 0)
     }
+    /// A foreground restore reported .recovering; whoever reports next ends it.
+    private var restorePending = false
     private func report(_ status: AudioCaptureStatus) {
+        restorePending = false
         reported = .other
         onStatus?(status)
     }
     /// The mixable capture session keeps recording while another app plays,
     /// and that playback reaches the microphone. Detection must not score it.
     private func reportActive() {
+        restorePending = false
         let paused = otherAudioPlaying()
         if paused { log?.record("audio_other_playing"); otherAudioLastSeen = currentTime() }
         onStatus?(paused ? .otherAudio : .active)
@@ -387,7 +460,7 @@ extension AudioLevelProviding {
             guard generation == expected, wantsMonitoring else { return false }
             do {
                 let voiceProcessing = try await driver.activate(generation: expected, clearSound: true,
-                                                                idleVoiceProcessing: recoveryVoiceProcessing)
+                                                                idleVoiceProcessing: wantsIdleVoiceProcessing)
                 guard generation == expected, wantsMonitoring else { return false }
                 logCaptureMode(voiceProcessing, requested: wantsIdleVoiceProcessing)
                 log?.record("audio_reactivation_recovered", code: index + 1)
@@ -582,7 +655,7 @@ extension AudioLevelProviding {
         guard expected == generation else { return }
         do {
             let voiceProcessing = try await driver.activate(generation: expected, clearSound: true,
-                                                            idleVoiceProcessing: recoveryVoiceProcessing)
+                                                            idleVoiceProcessing: wantsIdleVoiceProcessing)
             guard generation == expected, wantsMonitoring else { return }
             logCaptureMode(voiceProcessing, requested: wantsIdleVoiceProcessing)
             logStop(stopped, phase: "stopped", reason: stopReason)
@@ -619,8 +692,9 @@ private actor AudioCaptureDriver: AudioCaptureDriving {
     /// when no sound plays. iOS refuses to switch a locked Listener from
     /// .measurement to .voiceChat ('!int'), but a remote Play into an existing
     /// voice-processing graph only schedules a buffer and needs no session change.
-    private var idleVoiceProcessing = false
-    private var voiceProcessing: Bool { sound != nil || (captureEnabled && idleVoiceProcessing) }
+    private var mode = IdleCaptureModePlan()
+    private var voiceProcessing: Bool { sound != nil || (captureEnabled && mode.built) }
+    private var voiceProcessingRunning: Bool { engine.isRunning && engine.inputNode.isVoiceProcessingEnabled }
     init(continuation: AsyncStream<AudioLevelSample>.Continuation,
          classificationControl: SoundClassificationControl,
          classificationEvents: AsyncStream<SoundClassificationEvent>.Continuation,
@@ -649,17 +723,32 @@ private actor AudioCaptureDriver: AudioCaptureDriving {
         try Task.checkCancellation()
         guard requested >= generation else { throw CancellationError() }; generation = requested
         if clearSound { sound = nil }
-        captureEnabled = true; idleVoiceProcessing = requestedVoiceProcessing
+        captureEnabled = true; mode.desired = requestedVoiceProcessing
         try rebuild()
         return voiceProcessing
     }
-    private func rebuild(cancellable: Bool = true) throws {
-        do { try build(cancellable: cancellable) }
-        catch where sound == nil && captureEnabled && idleVoiceProcessing && !(error is CancellationError) {
+    var needsIdleVoiceProcessingRestore: Bool {
+        mode.needsRestore(capturing: captureEnabled, soundPlaying: sound != nil, voiceProcessingRunning: voiceProcessingRunning)
+    }
+    /// Rebuilds an idle measurement graph in voice processing when a Start
+    /// asked for it but a rebuild had to fall back. nil when nothing changed.
+    func restoreIdleVoiceProcessing(generation requested: Int) throws -> Bool? {
+        guard requested >= generation else { throw CancellationError() }; generation = requested
+        guard needsIdleVoiceProcessingRestore else { return nil }
+        mode.testOverride = nil
+        try rebuild(cancellable: false)
+        return voiceProcessing
+    }
+    /// Returns the voice-processing error when it fell back to measurement.
+    @discardableResult private func rebuild(cancellable: Bool = true) throws -> (any Error)? {
+        mode.beginBuild()
+        do { try build(cancellable: cancellable); return nil }
+        catch where sound == nil && captureEnabled && mode.built && !(error is CancellationError) {
             // Measurement capture is the configuration known to activate while
             // locked. Monitoring matters more than remote sound start.
-            idleVoiceProcessing = false
+            mode.fellBack()
             try build(cancellable: cancellable)
+            return error
         }
     }
     private func build(cancellable: Bool) throws {
@@ -691,7 +780,11 @@ private actor AudioCaptureDriver: AudioCaptureDriving {
             stage = .engine
             engine.prepare(); try engine.start(); player?.play()
         } catch {
-            tearDown(); deactivateSession()
+            tearDown()
+            // A session-stage refusal ('!int') left the active session as it was.
+            // Keeping it active keeps the background audio assertion, so the
+            // measurement fallback can rebuild while locked.
+            if !(stage == .session && NurseryAudioFailure.isBackgroundRefusal(error)) { deactivateSession() }
             if error is CancellationError || error is NurseryAudioFailure { throw error }
             throw NurseryAudioFailure(stage: stage, underlying: error)
         }
@@ -704,6 +797,8 @@ private actor AudioCaptureDriver: AudioCaptureDriving {
         let captureChanged = captureEnabled != capture
         captureEnabled = capture
         sound = state.playing ? state.settings : nil
+        // A sound ends any A/B segment: the test stops and may not restore.
+        if state.playing { mode.testOverride = nil }
         do {
             if !state.playing {
                 player?.stop()
@@ -736,26 +831,22 @@ private actor AudioCaptureDriver: AudioCaptureDriving {
         player.stop(); sound = nil
         return true
     }
-    func setCaptureTestMode(_ mode: AudioCaptureTestMode, generation requested: Int) throws -> AudioCaptureTestResult {
+    func setCaptureTestMode(_ testMode: AudioCaptureTestMode?, generation requested: Int) throws -> AudioCaptureTestResult {
         guard requested >= generation else { throw CancellationError() }; generation = requested
         guard captureEnabled, sound == nil else { throw AudioError.unavailable }
-        let processing = engine.isRunning && engine.inputNode.isVoiceProcessingEnabled
+        // Recovery rebuilds keep the segment's mode, so the markers stay true.
+        mode.testOverride = testMode.map { $0 != .measurement }
         var rebuilt = false, failure: String?
-        switch mode {
-        case .measurement:
-            if processing || !engine.isRunning { idleVoiceProcessing = false; try build(cancellable: false); rebuilt = true }
-        case .voiceProcessing, .bypassed:
-            if !processing {
-                idleVoiceProcessing = true; rebuilt = true
-                do { try build(cancellable: false) } catch {
-                    // Expected while locked ('!int'). Keep monitoring in measurement.
-                    let underlying = ((error as? NurseryAudioFailure)?.underlying ?? error) as NSError
-                    failure = "\(underlying.domain):\(underlying.code)"
-                    idleVoiceProcessing = false; try build(cancellable: false)
-                }
+        if !engine.isRunning || voiceProcessingRunning != mode.target {
+            rebuilt = true
+            // A refused voice-processing segment is expected while locked
+            // ('!int'). Monitoring continues in measurement.
+            if let error = try rebuild(cancellable: false) {
+                let underlying = ((error as? NurseryAudioFailure)?.underlying ?? error) as NSError
+                failure = "\(underlying.domain):\(underlying.code)"
             }
-            if engine.inputNode.isVoiceProcessingEnabled { engine.inputNode.isVoiceProcessingBypassed = mode == .bypassed }
         }
+        if engine.inputNode.isVoiceProcessingEnabled { engine.inputNode.isVoiceProcessingBypassed = testMode == .bypassed }
         let input = engine.inputNode
         return AudioCaptureTestResult(voiceProcessing: input.isVoiceProcessingEnabled,
                                       bypassed: input.isVoiceProcessingEnabled && input.isVoiceProcessingBypassed,
@@ -810,7 +901,7 @@ private actor AudioCaptureDriver: AudioCaptureDriving {
     }
     func stop(generation requested: Int) {
         guard requested >= generation else { return }; generation = requested
-        captureEnabled = false; sound = nil; idleVoiceProcessing = false
+        captureEnabled = false; sound = nil; mode = IdleCaptureModePlan()
         tearDown(); deactivateSession()
     }
     private func tearDown() {
