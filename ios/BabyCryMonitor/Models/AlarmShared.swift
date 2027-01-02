@@ -92,15 +92,19 @@ struct AlarmSnapshot: Codable, Equatable, Sendable {
             var snapshot = self
             // Republishing app settings must not restore a snooze the extension
             // already cleared. A new or pending acknowledgement is a different snooze.
-            if localMutedUntil != nil, !acknowledgementPending, let stoppedBefore,
-               let acknowledgementsSyncedAt, let saved = Self.load(from: directory),
-               !saved.acknowledgementPending, saved.localMutedUntil == nil,
-               saved.stoppedBefore == stoppedBefore, saved.acknowledgementsSyncedAt == acknowledgementsSyncedAt {
+            if localMutedUntil != nil, Self.load(from: directory)?.clearedSnooze(stoppedBefore: stoppedBefore,
+                acknowledgementsSyncedAt: acknowledgementsSyncedAt, acknowledgementPending: acknowledgementPending) == true {
                 snapshot.localMutedUntil = nil
             }
             try snapshot.write(to: url)
             return snapshot
         }
+    }
+
+    func clearedSnooze(stoppedBefore: Date?, acknowledgementsSyncedAt: Date?, acknowledgementPending: Bool) -> Bool {
+        guard !self.acknowledgementPending, localMutedUntil == nil, !acknowledgementPending,
+              let stoppedBefore, let acknowledgementsSyncedAt else { return false }
+        return self.stoppedBefore == stoppedBefore && self.acknowledgementsSyncedAt == acknowledgementsSyncedAt
     }
 
     @discardableResult

@@ -408,6 +408,12 @@ import UIKit
         defer { publishSnapshot() }
         guard enabled || records.contains(where: { $0.eventID == eventID }) else { return }
         let now = Date(), tappedAt = min(actedAt ?? now, now), until = tappedAt.addingTimeInterval(duration)
+        if defaults.object(forKey: "silentCryAlarmMutedUntil") != nil,
+           AlarmSnapshot.load()?.clearedSnooze(stoppedBefore: defaults.object(forKey: "silentCryAlarmStoppedBefore") as? Date,
+               acknowledgementsSyncedAt: defaults.object(forKey: "silentCryAlarmAcknowledgementsSyncedAt") as? Date,
+               acknowledgementPending: !(defaults.stringArray(forKey: pendingKey) ?? []).isEmpty) == true {
+            defaults.removeObject(forKey: "silentCryAlarmMutedUntil")
+        }
         guard SilentCryAlarmSnooze(defaults: defaults).apply(eventID: eventID, duration: duration, now: tappedAt) else { return }
         if until > now {
             revision += 1

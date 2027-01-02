@@ -136,6 +136,39 @@ final class AlarmSharedTests: XCTestCase {
         }
     }
 
+    @MainActor func testShorterSnoozeDoesNotInheritAnExtensionClearedDeadline() throws {
+        let suite = "AlarmSharedTests.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let stopped = now.addingTimeInterval(-20)
+        let snooze = SilentCryAlarmSnooze(defaults: defaults)
+        XCTAssertTrue(snooze.apply(eventID: UUID(), duration: 900, now: stopped))
+        defaults.set([], forKey: "silentCryAlarmPendingAcknowledgements")
+        defaults.set(stopped, forKey: "silentCryAlarmAcknowledgementsSyncedAt")
+        let muted = try XCTUnwrap(defaults.object(forKey: "silentCryAlarmMutedUntil") as? Date)
+        var snoozed = snapshot(muted: muted, stopped: stopped)
+        snoozed.acknowledgementsSyncedAt = stopped
+        try snoozed.save(to: directory)
+        let outage = try XCTUnwrap(SilentCryAlarmRequest(payload: payload(["alarmExtension": true, "type": "listener_disconnected"]), now: now))
+        XCTAssertFalse(snoozed.clearedSnooze(stoppedBefore: stopped, acknowledgementsSyncedAt: stopped, acknowledgementPending: false))
+        XCTAssertTrue(try AlarmSnapshot.clearEndedSnooze(for: outage, matching: snoozed, now: now, in: directory))
+        let saved = try XCTUnwrap(AlarmSnapshot.load(from: directory))
+        XCTAssertFalse(saved.clearedSnooze(stoppedBefore: stopped, acknowledgementsSyncedAt: stopped, acknowledgementPending: true))
+        XCTAssertFalse(saved.clearedSnooze(stoppedBefore: stopped, acknowledgementsSyncedAt: now, acknowledgementPending: false))
+
+        if saved.clearedSnooze(stoppedBefore: defaults.object(forKey: "silentCryAlarmStoppedBefore") as? Date,
+            acknowledgementsSyncedAt: defaults.object(forKey: "silentCryAlarmAcknowledgementsSyncedAt") as? Date,
+            acknowledgementPending: !(defaults.stringArray(forKey: "silentCryAlarmPendingAcknowledgements") ?? []).isEmpty) {
+            defaults.removeObject(forKey: "silentCryAlarmMutedUntil")
+        }
+        XCTAssertTrue(snooze.apply(eventID: UUID(), duration: 60, now: now))
+        XCTAssertEqual(defaults.object(forKey: "silentCryAlarmMutedUntil") as? Date, now.addingTimeInterval(60))
+    }
+
     func testOutageDoesNotClearAShortRecentlySyncedOrPendingSnooze() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
