@@ -118,6 +118,11 @@ export async function flushConnections(env:Env,requestId=crypto.randomUUID()) {
   .bind(Date.now()).run();
  // Recovery updates status/history quietly, including notices queued by older versions.
  await env.DB.prepare("UPDATE connection_notices SET status='cancelled',lease_until=NULL WHERE state='online' AND status IN ('pending','blocked')").run();
+ // changed_at identifies the stop transition even if more stopped heartbeats arrive.
+ await env.DB.prepare(`UPDATE connection_notices SET status='cancelled',lease_until=NULL
+  WHERE state='stopped' AND status IN ('pending','blocked') AND NOT EXISTS(
+   SELECT 1 FROM connection_states s WHERE s.listener_id=connection_notices.listener_id
+    AND s.state='stopped' AND s.changed_at=connection_notices.observed_at)`).run();
  const bothAccepted="delivery_state IS NOT NULL AND json_extract(delivery_state,'$.phone')='sent' AND json_extract(delivery_state,'$.watch')='sent'";
  const interrupted=await env.DB.prepare(`UPDATE connection_notices SET status=CASE WHEN ${bothAccepted} THEN 'sent' ELSE 'uncertain' END,
   sent_at=CASE WHEN ${bothAccepted} THEN COALESCE(sent_at,?) ELSE sent_at END,lease_until=NULL
@@ -134,13 +139,14 @@ export async function flushConnections(env:Env,requestId=crypto.randomUUID()) {
   const record=(outcome:Outcome,operation:'dispatch'|'dispatch_skip'='dispatch')=>recordDiagnostic(env,{requestId,started,operation,stage,outcome,eventRef,target,httpStatus:result?.httpStatus,attempt,details:latency.details});
   try {
   const claimNow=Date.now();
-  const notice=await latency.read<{id:string;parent_id:string;listener_id:string;state:string;created_at:number;attempts:number;lease_until:number;delivery_state:string|null}>('claim_ms',env.DB.prepare(`UPDATE connection_notices SET status='sending',lease_until=?,attempts=attempts+1,delivery_state=COALESCE(delivery_state,CASE WHEN EXISTS(SELECT 1 FROM devices WHERE id=connection_notices.parent_id AND push_token IS NOT NULL AND watch_push_token IS NOT NULL) THEN '{"phone":"pending","watch":"pending"}' ELSE NULL END) WHERE id=? AND status IN ('pending','blocked') AND next_attempt<=? RETURNING *`)
+  const notice=await latency.read<{id:string;parent_id:string;listener_id:string;state:string;observed_at:string;created_at:number;attempts:number;lease_until:number;delivery_state:string|null}>('claim_ms',env.DB.prepare(`UPDATE connection_notices SET status='sending',lease_until=?,attempts=attempts+1,delivery_state=COALESCE(delivery_state,CASE WHEN EXISTS(SELECT 1 FROM devices WHERE id=connection_notices.parent_id AND push_token IS NOT NULL AND watch_push_token IS NOT NULL) THEN '{"phone":"pending","watch":"pending"}' ELSE NULL END) WHERE id=? AND status IN ('pending','blocked') AND next_attempt<=? RETURNING *`)
    .bind(claimNow+30000,id,claimNow));
   if(!notice){latency.details.exit_reason='not_pending';await record('claim_skipped','dispatch_skip');continue;}
   attempt=notice.attempts;stage='storage';
-  const context=await latency.read<{push_token:string|null;watch_push_token:string|null;connection_alerts:number;received_at:string;metadata:string;deliberately_stopped:number}>('destination_ms',env.DB.prepare(`SELECT d.push_token,d.watch_push_token,d.connection_alerts,h.received_at,h.metadata,
+  const context=await latency.read<{push_token:string|null;watch_push_token:string|null;connection_alerts:number;received_at:string;metadata:string;stopped_at:string|null;deliberately_stopped:number}>('destination_ms',env.DB.prepare(`SELECT d.push_token,d.watch_push_token,d.connection_alerts,h.received_at,h.metadata,s.changed_at AS stopped_at,
    ${stoppedMonitoringForSQL('d.id','h.listener_id')} AS deliberately_stopped
    FROM pairs p JOIN devices d ON d.id=p.parent_id JOIN heartbeats h ON h.listener_id=p.listener_id
+   LEFT JOIN connection_states s ON s.listener_id=p.listener_id AND s.state='stopped'
    WHERE p.parent_id=? AND p.listener_id=?`).bind(Date.now(),notice.parent_id,notice.listener_id)
    );
   const dispatchNow=Date.now();
@@ -152,7 +158,8 @@ export async function flushConnections(env:Env,requestId=crypto.randomUUID()) {
    latency.details.exit_reason='not_pending';await record('claim_skipped','dispatch_skip');continue;
   }
   const current=context?(coveringHeartbeat(context.metadata)?(dispatchNow-Date.parse(context.received_at)>180000?'offline':'online'):'stopped'):null;
-  if((notice.state!=='offline'&&notice.state!=='stopped')||!context?.connection_alerts||context.deliberately_stopped||current!==notice.state||dispatchNow-notice.created_at>600000){
+  if((notice.state!=='offline'&&notice.state!=='stopped')||!context?.connection_alerts||context.deliberately_stopped||current!==notice.state
+   ||(notice.state==='stopped'&&context.stopped_at!==notice.observed_at)||dispatchNow-notice.created_at>600000){
    await latency.db('outcome_storage_ms',()=>env.DB.prepare("UPDATE connection_notices SET status='cancelled',lease_until=NULL WHERE id=? AND status='sending' AND attempts=?").bind(id,notice.attempts).run());
    await record('notice_cancelled','dispatch_skip');continue;
   }
