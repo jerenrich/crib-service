@@ -46,6 +46,8 @@ import Observation
     func receive(_ value: WatchCryAlert, snapshot: WatchSnapshot? = nil, deliveredAt: Date? = nil) {
         guard snapshot?.notificationIsInactive(value, deliveredAt: deliveredAt) != true else { return }
         guard !isSuppressed(value) else { return }
+        if let alert, !alert.isTest, !value.isTest,
+           alert.episodeId == value.episodeId, value.createdAt < alert.createdAt { return }
         localAlert = (value, deliveredAt ?? currentTime())
         alert = value
     }
