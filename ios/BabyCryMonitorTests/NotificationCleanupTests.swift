@@ -115,5 +115,21 @@ final class NotificationCleanupTests: XCTestCase {
         let connection = content(); connection.categoryIdentifier = "listener-connection"
         XCTAssertFalse(stale(connection, at: cutoff))
     }
+    func testWatchRealSnoozeCleanupPreservesReminderUntilServerSettlesEpisode() {
+        let episode = UUID(), test = UUID(), checkedAt = Date()
+        let old = content(episode: episode), reminder = content(episode: episode)
+        let testAlert = content(isTest: true, event: test)
+        let afterDuplicateSnooze = NotificationRelevance(cryEpisodeIDs: [episode], testEventIDs: [test])
+        let afterAcceptedSnooze = NotificationRelevance(testEventIDs: [test])
+
+        func removals(using relevance: NotificationRelevance) -> [UNMutableNotificationContent] {
+            [old, reminder, testAlert].filter {
+                NotificationCleanup.isIrrelevant($0, deliveredAt: checkedAt, using: relevance, deliveredBefore: checkedAt)
+            }
+        }
+
+        XCTAssertEqual(removals(using: afterDuplicateSnooze), [])
+        XCTAssertEqual(removals(using: afterAcceptedSnooze), [old, reminder])
+    }
 }
 #endif

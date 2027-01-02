@@ -40,6 +40,12 @@ import UserNotifications
             self?.log.record("watch_command_queued")
             self?.send(command, durable: true)
         }
+        alertState.dismissTestNotification = { [weak self] testEventID in
+            Task { [weak self] in
+                await NotificationCleanup.dismissCryingAlerts(testEventID: testEventID,
+                    beforeRemoving: { self?.recordDeliveredNotifications($0) }, log: self?.log)
+            }
+        }
         alertSetup.sendRegistration = { [weak self] command in
             self?.send(command, durable: true) ?? false
         }
@@ -186,12 +192,7 @@ import UserNotifications
     }
     @discardableResult func handleNotification(_ value: WatchCryAlert, acknowledging: Bool,
                                               deliveredAt: Date? = nil) -> Bool {
-        guard alertState.handleNotification(value, acknowledging: acknowledging,
-                                           snapshot: snapshot, deliveredAt: deliveredAt) else { return false }
-        if acknowledging {
-            Task { [weak self] in await NotificationCleanup.dismissCryingAlerts(testEventID: value.isTest ? value.eventId : nil, beforeRemoving: { self?.recordDeliveredNotifications($0) }, log: self?.log) }
-        }
-        return true
+        alertState.handleNotification(value, acknowledging: acknowledging, snapshot: snapshot, deliveredAt: deliveredAt)
     }
     func resumeAlerts() {
         guard let until = snapshot.alertsMutedUntil, until > Date() else { return }
@@ -205,7 +206,6 @@ import UserNotifications
     func acknowledge() {
         if let alert {
             log.watchAlert(WatchAlertTrace(alert: alert, phase: .acknowledged))
-            Task { [weak self] in await NotificationCleanup.dismissCryingAlerts(testEventID: alert.isTest ? alert.eventId : nil, beforeRemoving: { self?.recordDeliveredNotifications($0) }, log: self?.log) }
         }
         log.record("watch_acknowledgement_requested"); alertState.acknowledgeCurrent()
     }

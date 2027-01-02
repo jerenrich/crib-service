@@ -138,6 +138,7 @@ final class WatchAlertStateTests: XCTestCase {
         let state = fixture.makeState()
         let (old, delivered, resolved) = notificationFixture()
         let current = fixture.alert()
+        state.dismissTestNotification = { _ in XCTFail("An inactive notification must not trigger cleanup") }
         state.receive(current)
         state.receive(old, snapshot: resolved, deliveredAt: delivered)
         XCTAssertEqual(state.alert, current)
@@ -265,15 +266,39 @@ final class WatchAlertStateTests: XCTestCase {
         state.acceptAlert(from: WatchSnapshot(statusAvailable: true, alertsMutedUntil: Date()))
         let current = fixture.alert()
         state.receive(current)
+        var dismissals: [UUID] = []
+        state.dismissTestNotification = { dismissals.append($0) }
 
         // Notification Center can retain an episode already acknowledged in the app.
         state.handleNotification(old, acknowledging: true)
 
+        XCTAssertTrue(dismissals.isEmpty, "Duplicate Snooze must not remove newer real notifications")
         XCTAssertEqual(state.alert, current)
         XCTAssertEqual(fixture.commands.map(\.eventId), [old.eventId])
         XCTAssertFalse(state.acknowledgementPending)
         state.acceptAlert(from: WatchSnapshot(alert: current))
         XCTAssertEqual(state.alert, current)
+    }
+
+    @MainActor func testWatchSnoozeWithStaleStateDefersCleanupForSameEpisodeReminder() throws {
+        let fixture = try Fixture()
+        fixture.activated = true
+        let state = fixture.makeState()
+        let current = fixture.alert()
+        let earlier = current.createdAt.addingTimeInterval(-120)
+        let old = WatchCryAlert(eventId: UUID(), episodeId: current.episodeId, startedAt: current.startedAt,
+                               createdAt: earlier, duration: current.duration, isTest: false)
+        let snapshot = WatchSnapshot(parentMode: true, paired: true, statusAvailable: true,
+                                     notificationRelevance: NotificationRelevance(cryEpisodeIDs: [current.episodeId]),
+                                     notificationsCheckedAt: current.createdAt, alert: current)
+        state.receive(current, deliveredAt: current.createdAt)
+        var dismissals: [UUID] = []
+        state.dismissTestNotification = { dismissals.append($0) }
+
+        XCTAssertTrue(state.handleNotification(old, acknowledging: true, snapshot: snapshot, deliveredAt: earlier))
+
+        XCTAssertEqual(fixture.commands.map(\.eventId), [old.eventId])
+        XCTAssertTrue(dismissals.isEmpty, "A queued real Snooze must wait for server relevance before removing notifications")
     }
 
     @MainActor func testSnoozingOlderNotificationClearsEveryCryingEpisode() throws {
@@ -392,7 +417,10 @@ final class WatchAlertStateTests: XCTestCase {
         let current = fixture.alert()
         state.receive(current)
         let test = WatchCryAlert(eventId: UUID(), episodeId: UUID(), startedAt: Date(), createdAt: Date(), duration: 5, isTest: true)
+        var dismissals: [UUID] = []
+        state.dismissTestNotification = { dismissals.append($0) }
         state.handleNotification(test, acknowledging: true)
+        XCTAssertEqual(dismissals, [test.eventId])
         XCTAssertEqual(state.alert, current)
     }
 
