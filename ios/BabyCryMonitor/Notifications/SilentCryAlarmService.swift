@@ -271,12 +271,8 @@ import UIKit
             backend.session = Self.alertSession
             backend.requestTimeout = SilentCryAlarmExecutionBudget.requestTimeout
             stage = .acknowledgements
-            // A pending Snooze takes a separate short sync path. Never continue
-            // into status/fallback/scheduling from this same callback.
-            if !(defaults.stringArray(forKey: pendingKey) ?? []).isEmpty {
-                record("started")
-                await flushAcknowledgements(using: backend, limit: 1)
-                trace("ack_pending", request.eventID); return reject(.acknowledgementPending)
+            if let reason = await pendingSnoozeRejection(for: request, using: backend, onFlush: { record("started") }) {
+                trace("ack_pending", request.eventID); return reject(reason)
             }
             let snapshot: SilentCryAlarmStatusSnapshot<ParentStatus>?
             do {
@@ -450,6 +446,16 @@ import UIKit
         } else if command.isTest == nil {
             snoozeLocally(eventID: eventID, duration: record.snoozeDuration, actedAt: command.issuedAt)
         }
+    }
+
+    func pendingSnoozeRejection(for request: SilentCryAlarmRequest, using client: any BackendServing,
+                                onFlush: () -> Void) async -> SilentCryAlarmRequest.Rejection? {
+        guard !request.isTest, !(defaults.stringArray(forKey: pendingKey) ?? []).isEmpty else { return nil }
+        // Real pushes take a separate short sync path while Snooze is pending,
+        // without continuing into status/fallback/scheduling from this callback.
+        onFlush()
+        await flushAcknowledgements(using: client, limit: 1)
+        return .acknowledgementPending
     }
 
     func flushAcknowledgements(using client: any BackendServing, limit: Int = 2) async {

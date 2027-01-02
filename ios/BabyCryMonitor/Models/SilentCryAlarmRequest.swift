@@ -138,7 +138,7 @@ struct SilentCryAlarmRequest: Sendable {
     func fallbackIneligibilityReason(enabled: Bool, acknowledgementPending: Bool,
         localMutedUntil: Date?, stoppedBefore: Date?, syncedAt: Date? = nil, evidence: ServerEvidence?, now: Date) -> Rejection? {
         if !enabled { return .disabled }
-        if acknowledgementPending { return .acknowledgementPending }
+        if !isTest, acknowledgementPending { return .acknowledgementPending }
         if !(-5...Self.maximumPushAge).contains(now.timeIntervalSince(createdAt)) { return .stale }
         if !isTest, (localMutedUntil ?? .distantPast) > now,
            !endedSnooze(until: localMutedUntil, from: stoppedBefore, syncedAt: syncedAt, evidence: evidence) { return .locallyMuted }

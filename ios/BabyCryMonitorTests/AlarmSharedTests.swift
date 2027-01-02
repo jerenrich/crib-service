@@ -84,6 +84,14 @@ final class AlarmSharedTests: XCTestCase {
         XCTAssertEqual(snapshot().ineligibilityReason(for: request, now: now.addingTimeInterval(61)), .stale)
     }
 
+    func testExtensionDoesNotBlockTestPushDuringPendingRealSnooze() throws {
+        let test = try XCTUnwrap(SilentCryAlarmRequest(payload: payload(["alarmExtension": true, "isTest": true]), now: now))
+        let real = try XCTUnwrap(SilentCryAlarmRequest(payload: payload(["alarmExtension": true]), now: now))
+        let snoozed = snapshot(pending: true, muted: now.addingTimeInterval(60), stopped: now)
+        XCTAssertNil(snoozed.ineligibilityReason(for: test, now: now))
+        XCTAssertEqual(snoozed.ineligibilityReason(for: real, now: now), .acknowledgementPending)
+    }
+
     func testConnectionProblemThatEndedALongSnoozeStillRaisesTheAlarm() throws {
         func reason(_ type: String, tapped: Double, length: Double, synced: Double? = nil, serverLength: Double? = nil, pending: Bool = false) throws -> SilentCryAlarmRequest.Rejection? {
             let request = try XCTUnwrap(SilentCryAlarmRequest(payload: payload(["alarmExtension": true, "type": type]), now: now))
@@ -332,6 +340,42 @@ final class AlarmSharedTests: XCTestCase {
     }
 
     #if !canImport(MonitorCore)
+    @MainActor func testAppWakeDoesNotBlockTestPushDuringPendingRealSnooze() async throws {
+        guard #available(iOS 26.0, *) else { throw XCTSkip("AlarmKit requires iOS 26") }
+        let suite = "AlarmSharedTests.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let service = SilentCryAlarmService(defaults: defaults)
+        let backend = WatchIntegrationTests.Backend(DeviceCredential(deviceId: UUID(), secret: "parent", role: .parent, registered: true))
+        let snooze = SilentCryAlarmSnooze(defaults: defaults)
+        let snoozed = UUID(), next = UUID()
+        let test = try XCTUnwrap(SilentCryAlarmRequest(payload: payload(["silentCryAlarm": true, "isTest": true]), now: now))
+        let real = try XCTUnwrap(SilentCryAlarmRequest(payload: payload(["silentCryAlarm": true]), now: now))
+
+        let empty = await service.pendingSnoozeRejection(for: real, using: backend) { XCTFail("Nothing to flush") }
+        XCTAssertNil(empty)
+        XCTAssertTrue(snooze.apply(eventID: snoozed, duration: 60, now: now))
+        XCTAssertTrue(snooze.apply(eventID: next, duration: 60, now: now))
+
+        await backend.fail(true)
+        let testRejection = await service.pendingSnoozeRejection(for: test, using: backend) {}
+        XCTAssertNil(testRejection)
+        let attemptsAfterTest = await backend.acknowledgementAttempts
+        XCTAssertEqual(attemptsAfterTest, [])
+
+        let offline = await service.pendingSnoozeRejection(for: real, using: backend) {}
+        XCTAssertEqual(offline, .acknowledgementPending)
+        XCTAssertEqual(snooze.actedAt(snoozed), now)
+
+        await backend.fail(false)
+        let realRejection = await service.pendingSnoozeRejection(for: real, using: backend) {}
+        XCTAssertEqual(realRejection, .acknowledgementPending, "The real push stays suppressed even after sync")
+        let sent = await backend.acknowledgements
+        XCTAssertEqual(sent, [snoozed])
+        XCTAssertNil(snooze.actedAt(snoozed))
+        XCTAssertEqual(snooze.actedAt(next), now, "App wake flushes only one acknowledgement")
+    }
+
     func testStatusDecodesAlarmMethods() throws {
         let decoder = JSONDecoder()
         let methods = try decoder.decode(ParentStatus.AlarmMethods.self, from: Data(#"{"appWake":false,"extension":true}"#.utf8))
