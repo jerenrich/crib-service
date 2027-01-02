@@ -305,6 +305,7 @@ import UIKit
             }
             if let snapshot {
                 reconcile(snapshot.value, checkedAt: snapshot.checkedAt)
+                publishSnapshot()
             }
             stage = .eligibility
             let reason: SilentCryAlarmRequest.Rejection?
