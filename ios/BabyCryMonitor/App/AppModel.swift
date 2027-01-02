@@ -185,6 +185,8 @@ import UIKit
     private(set) var captureTestRunning = false
     @ObservationIgnored private var captureTestTask: Task<Void, Never>?
     @ObservationIgnored var captureTestTiming = (segment: Duration.seconds(15), total: Duration.seconds(120))
+    @ObservationIgnored var captureTestClock: @MainActor () -> ContinuousClock.Instant = { .now }
+    @ObservationIgnored var nurserySoundConfirmationTimeout = Duration.seconds(8)
     var changingCaregiverDuty = false
     var caregiverInvite: PairingCode?
     var caregiverError: String?
@@ -1597,8 +1599,8 @@ import UIKit
             pendingSoundRequest = request; pendingSoundStartedAt = .now
             logSoundCommand(phase: "requested", id: command.id, request: request, origin: "remote")
             soundCommandTimeout?.cancel()
-            soundCommandTimeout = Task { [weak self] in
-                do { try await Task.sleep(for: .seconds(8)) } catch { return }
+            soundCommandTimeout = Task { [weak self, timeout = nurserySoundConfirmationTimeout] in
+                do { try await Task.sleep(for: timeout) } catch { return }
                 guard self?.pendingSoundCommand == command.id else { return }
                 self?.finishNurserySoundCommand(error: "Sound change was not confirmed. Check the nursery iPhone before trying again.", phase: "timed_out", reason: "confirmation_timeout")
             }
@@ -2512,7 +2514,7 @@ import UIKit
     }
     func stopCaptureTest() { captureTestTask?.cancel() }
     private func runCaptureTest() async {
-        let testID = UUID(), started = ContinuousClock.now
+        let testID = UUID(), started = captureTestClock()
         // Bypass raised the quiet floor to about -40 dBFS on J14 (10 Nov), so
         // the test compares measurement with voice processing only. Keep the
         // screen on: a locked Listener cannot switch into voice processing.
@@ -2523,7 +2525,7 @@ import UIKit
         log.soundAnalysis.captureTest(phase: "start", testID: testID, mode: nil, result: nil, failure: nil, appActive: appActive,
                                       microphoneMode: Self.microphoneModeName)
         while !Task.isCancelled, monitoring, !nurserySound.playing {
-            let elapsed = started.duration(to: .now)
+            let elapsed = started.duration(to: captureTestClock())
             guard elapsed < captureTestTiming.total else { break }
             let mode: AudioCaptureTestMode
             if appActive { mode = order[step % order.count]; step += 1 }
@@ -2546,7 +2548,7 @@ import UIKit
             }
             try? await Task.sleep(for: captureTestTiming.segment)
         }
-        let completed = started.duration(to: .now) >= captureTestTiming.total
+        let completed = started.duration(to: captureTestClock()) >= captureTestTiming.total
         let restored = monitoring && !nurserySound.playing ? try? await audio.setCaptureTestMode(nil) : nil
         log.soundAnalysis.captureTest(phase: completed ? "end" : "cancelled", testID: testID, mode: nil, result: restored,
                                       failure: nil, appActive: appActive)

@@ -416,9 +416,13 @@ final class AppModelTests: XCTestCase {
         let fixture = try Fixture(); fixture.model.selectRole(.parent); await fixture.model.refreshParent()
         fixture.liveSound.onConnectionChange?(true)
         fixture.liveSound.onNurserySoundUpdate?(.init(state: .init(), controlToken: UUID()))
+        XCTAssertEqual(fixture.model.nurserySoundConfirmationTimeout, .seconds(8))
+        fixture.model.nurserySoundConfirmationTimeout = .milliseconds(50)
         await fixture.model.changeNurserySound(.init(settings: .init(), action: .play))
         let timed = try XCTUnwrap(fixture.liveSound.soundCommands.last?.id)
-        let finished = await eventually(timeout: .seconds(9)) { !fixture.model.changingNurserySound }; XCTAssertTrue(finished)
+        let finished = await eventually { !fixture.model.changingNurserySound }; XCTAssertTrue(finished)
+        // The next command must fail on its own, not time out first on a slow Mac.
+        fixture.model.nurserySoundConfirmationTimeout = .seconds(8)
         XCTAssertTrue(fixture.model.log.lines.contains { $0.contains("phase=timed_out") && $0.contains("command_id=\(timed.uuidString.lowercased())") && $0.contains("reason=confirmation_timeout") })
         fixture.liveSound.commandError = URLError(.timedOut, userInfo: [NSURLErrorFailingURLStringErrorKey: "https://private-host/private-token"])
         fixture.liveSound.onNurserySoundUpdate?(.init(state: .init(), controlToken: UUID()))
@@ -1051,9 +1055,15 @@ final class AppModelTests: XCTestCase {
     }
     @MainActor func testOtherAppAudioPausesDetectionUntilItStopsWithoutReleasingCapture() async throws {
         let driver = AudioDriver()
-        var otherAudio = true
-        let audio = AudioLevelMonitor(driver: driver, otherAudioPlaying: { otherAudio },
-                                      otherAudioPollInterval: .milliseconds(10), otherAudioResumeDelay: .milliseconds(150))
+        var otherAudio = true, polls = 0, clock = ContinuousClock.now
+        // Only the test moves this clock, so a slow Mac cannot stretch a gap past the resume delay.
+        let audio = AudioLevelMonitor(driver: driver, currentTime: { clock }, otherAudioPlaying: { polls += 1; return otherAudio },
+                                      otherAudioPollInterval: .milliseconds(10))
+        func set(otherAudio playing: Bool, after gap: Duration) async -> Bool {
+            otherAudio = playing; clock = clock.advanced(by: gap)
+            let seen = polls
+            return await eventually { polls > seen }
+        }
         var statuses: [String] = []
         audio.onStatus = { status in
             switch status {
@@ -1070,14 +1080,15 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(statuses, ["other"])
         // A pulsing sound (Find My) has short gaps; they must not resume detection.
         for _ in 0..<3 {
-            otherAudio = false; try await Task.sleep(for: .milliseconds(50))
-            otherAudio = true; try await Task.sleep(for: .milliseconds(30))
+            let gap = await set(otherAudio: false, after: .seconds(4)); XCTAssertTrue(gap)
+            let pulse = await set(otherAudio: true, after: .milliseconds(500)); XCTAssertTrue(pulse)
         }
         XCTAssertEqual(statuses, ["other"], "Gaps shorter than the resume delay keep detection paused")
         XCTAssertTrue(audio.otherAudioPlayingNow)
-        otherAudio = false
-        let quiet = await eventually { !audio.otherAudioPlayingNow }
-        XCTAssertTrue(quiet, "Reports the sound stopped before detection resumes")
+        let quiet = await set(otherAudio: false, after: .seconds(1)); XCTAssertTrue(quiet)
+        XCTAssertFalse(audio.otherAudioPlayingNow, "Reports the sound stopped before detection resumes")
+        XCTAssertEqual(statuses, ["other"])
+        clock = clock.advanced(by: .seconds(4))
         let resumed = await eventually { statuses.last == "active" }; XCTAssertTrue(resumed)
         otherAudio = true
         let paused = await eventually { statuses.last == "other" }; XCTAssertTrue(paused)
@@ -1364,14 +1375,17 @@ final class AppModelTests: XCTestCase {
     @MainActor func testCaptureTestCyclesModesAndRestores() async throws {
         let fixture = try Fixture()
         await fixture.model.start()
-        fixture.model.captureTestTiming = (segment: .milliseconds(5), total: .milliseconds(80))
+        // Each mode change stands for one 15-second segment, however slowly the test runs.
+        XCTAssertEqual(fixture.model.captureTestTiming.segment, .seconds(15))
+        let start = ContinuousClock.now
+        fixture.model.captureTestClock = { start.advanced(by: .seconds(15 * fixture.audio.captureTestModes.count)) }
+        fixture.model.captureTestTiming.segment = .milliseconds(1)
         fixture.model.startCaptureTest()
         XCTAssertTrue(fixture.model.captureTestRunning)
         let finished = await eventually { !fixture.model.captureTestRunning }
         XCTAssertTrue(finished)
         let modes = fixture.audio.captureTestModes
-        XCTAssertEqual(Array(modes.prefix(3)), [.measurement, .voiceProcessing, .measurement])
-        XCTAssertEqual(modes.last, .some(nil))
+        XCTAssertEqual(modes, (0..<4).flatMap { _ in [.measurement, .voiceProcessing] } + [nil])
         XCTAssertEqual(fixture.model.captureTestStatus, "Finished. Export sound analysis to compare.")
         fixture.model.stop()
     }
@@ -2098,7 +2112,7 @@ final class AppModelTests: XCTestCase {
         XCTAssertTrue(sent.isEmpty)
         let beats = await fixture.backend.beats
         XCTAssertTrue(beats.contains { $0.monitoring })
-        let delivered = await eventually(timeout: .seconds(10)) {
+        let delivered = await eventually {
             await advance(to: fixture.time.now.timeIntervalSince(started) + 1)
             return fixture.model.snapshot.pending.isEmpty
         }
@@ -2167,7 +2181,7 @@ final class AppModelTests: XCTestCase {
         }
         XCTAssertTrue(covered, "Until the Parent has the stop alert, the server must not treat this as a Stop")
         await fixture.backend.configure(sendFail: false)
-        let uploaded = await eventually(timeout: .seconds(5)) {
+        let uploaded = await eventually {
             fixture.time.now = fixture.time.now.addingTimeInterval(30)
             await fixture.model.tick()
             return !fixture.model.snapshot.pending.contains { $0.alert.isMonitoringFailure }
@@ -2189,7 +2203,7 @@ final class AppModelTests: XCTestCase {
         let fixture = try Fixture(automaticallyStart: true)
         await fixture.model.start()
         fixture.time.now = fixture.time.now.addingTimeInterval(4)
-        let sent = await eventually(timeout: .seconds(5)) { await fixture.backend.sent.contains { $0.isMonitoringFailure } }
+        let sent = await eventually { await fixture.backend.sent.contains { $0.isMonitoringFailure } }
         XCTAssertTrue(sent)
         let log = fixture.model.log.export
         let queued = try XCTUnwrap(log.range(of: "monitoring_failure_alert_queued"))
@@ -3536,7 +3550,7 @@ final class AppModelTests: XCTestCase {
         XCTAssertFalse(fixture.model.sendingTestPush)
     }
 
-    @MainActor private func eventually(timeout: Duration = .seconds(3), _ condition: () async -> Bool) async -> Bool {
+    @MainActor private func eventually(timeout: Duration = .seconds(20), _ condition: () async -> Bool) async -> Bool {
         let deadline = ContinuousClock.now.advanced(by: timeout)
         while ContinuousClock.now < deadline {
             if await condition() { return true }
@@ -4192,7 +4206,7 @@ final class AppModelTests: XCTestCase {
         let fixture = try Fixture(automaticallyStart: true)
         await fixture.model.start()
         fixture.time.now = fixture.time.now.addingTimeInterval(4)
-        let sent = await eventually(timeout: .seconds(5)) { await fixture.backend.sent.contains { $0.isMonitoringFailure } }
+        let sent = await eventually { await fixture.backend.sent.contains { $0.isMonitoringFailure } }
         XCTAssertTrue(sent)
         let requests = await fixture.backend.monitoringRequests
         XCTAssertFalse(requests.contains { !$0.0 }, "The stall must not report a Stop that would retire alerts")
