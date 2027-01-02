@@ -148,6 +148,18 @@ import Observation
         if let error { entry += " " + Self.errorDetails(error) }
         append(entry)
     }
+    /// A caregiver role, availability or escalation change made on this iPhone.
+    /// Only the changed fields are written; `revision` matches the server's row.
+    func caregiverDuty(phase: String, revision: Int, primaryIsSelf: Bool? = nil, secondaryEnabled: Bool? = nil,
+                       escalationSeconds: Int? = nil, error: (any Error)? = nil) {
+        guard ["requested", "confirmed", "failed"].contains(phase) else { return }
+        var entry = "caregiver_duty phase=\(phase) revision=\(revision)"
+        if let primaryIsSelf { entry += " primary=\(primaryIsSelf ? "self" : "other")" }
+        if let secondaryEnabled { entry += " secondary_enabled=\(secondaryEnabled)" }
+        if let escalationSeconds { entry += " escalation_seconds=\(escalationSeconds)" }
+        if let error { entry += " " + Self.errorDetails(error) }
+        append(entry)
+    }
     /// The app's version and, when the build supplied one, the commit it was built from.
     private static var buildFields: String {
         let os = ProcessInfo.processInfo.operatingSystemVersion
@@ -278,7 +290,7 @@ import Observation
     func network(operation: String, outcome: String, status: Int? = nil, requestID: UUID? = nil,
                  elapsedMS: Int, storageUnavailable: Bool = false, error: (any Error)? = nil, eventID: UUID? = nil, benchmarkAttempt: UUID? = nil, serverDiagnosticMS: Int? = nil, diagnosticState: String? = nil,
                  metrics: DiagnosticNetworkTiming? = nil, clock: DiagnosticClockSample? = nil, monotonic: Bool = false, clientRequestID: UUID? = nil) {
-        let operations: Set<String> = ["alarm_scheduled", "alarm_attempts", "alarm_settings", "alert_test_status", "register", "pairing_create", "pairing_claim", "push_token", "watch_token", "heartbeat", "alert", "status", "timeline", "monitoring", "monitoring_complete", "settings", "acknowledge", "test_push", "connection_preferences", "unpair", "delete_device", "resume_alerts", "stop_alerts"]
+        let operations: Set<String> = ["alarm_scheduled", "alarm_attempts", "alarm_settings", "alert_test_status", "register", "pairing_create", "pairing_claim", "push_token", "watch_token", "heartbeat", "alert", "status", "timeline", "monitoring", "monitoring_complete", "caregiver_duty", "settings", "acknowledge", "test_push", "connection_preferences", "unpair", "delete_device", "resume_alerts", "stop_alerts"]
         guard operations.contains(operation), ["ok", "http_error", "transport_error", "decode_error", "encode_error", "cancelled", "invalid_response"].contains(outcome) else { return }
         if operation == "status" {
             benchmark.requestFinished(benchmarkAttempt, outcome: outcome, requestID: requestID, status: status, elapsedMS: elapsedMS)

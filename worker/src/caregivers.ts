@@ -9,6 +9,8 @@ import {scheduleReminders} from './reminders';
 import {revokeLiveSound} from './live-sound';
 
 const missingTokenGraceMs=120000;
+// An unanswered alert repeats every few seconds, so one this recent is still live.
+const liveAlertMs=60000;
 
 export interface Family {owner_id:string;partner_id:string|null;pair_created_at:number;primary_id:string;escalation_seconds:number;revision:number}
 interface Caregiver {id:string;caregiver_name:string;secondary_enabled:number;push_token:string|null;watch_push_token:string|null;silent_watch_alarms:number;alarm_app_wake:number;alarm_extension:number;alarm_receipts_version?:number}
@@ -170,9 +172,18 @@ export async function dispatchFamilyEvent(env:Env,eventId:string,requestId=crypt
  const caregivers=(await env.DB.prepare('SELECT * FROM devices WHERE id=? OR id=?').bind(f.owner_id,f.partner_id).all<Caregiver>()).results;
  let plan=claimed.caregiver_plan?JSON.parse(claimed.caregiver_plan) as Plan:null;
  if(!plan){
-  const first=await env.DB.prepare('SELECT caregiver_plan,created_at FROM events WHERE parent_id=? AND episode_id=? AND caregiver_plan IS NOT NULL ORDER BY created_at ASC,event_id ASC LIMIT 1').bind(event.parent_id,event.episode_id).first<{caregiver_plan:string|null;created_at:number}>();
+  const [first,unanswered]=await Promise.all([
+   env.DB.prepare('SELECT caregiver_plan,created_at FROM events WHERE parent_id=? AND episode_id=? AND caregiver_plan IS NOT NULL ORDER BY created_at ASC,event_id ASC LIMIT 1').bind(event.parent_id,event.episode_id).first<{caregiver_plan:string|null;created_at:number}>(),
+   // A microphone restart (nursery sound, route change) splits one cry into two
+   // episodes. While the earlier alert is still unanswered, keep its deadline:
+   // a new episode must not make the secondary caregiver wait all over again.
+   env.DB.prepare(`SELECT MIN(json_extract(caregiver_plan,'$.started')) AS started FROM events
+    WHERE parent_id=? AND listener_id=? AND episode_id<>? AND caregiver_plan IS NOT NULL
+     AND acknowledged_at IS NULL AND resolved_at IS NULL AND created_at>=?`)
+    .bind(event.parent_id,event.listener_id,event.episode_id,Math.max(f.pair_created_at,now-liveAlertMs)).first<number>('started')
+  ]);
   const secondary=caregivers.find(d=>d.id!==f.primary_id);
-  plan=first?.caregiver_plan?JSON.parse(first.caregiver_plan) as Plan:{primary:f.primary_id,secondary:secondary?.secondary_enabled===1?secondary.id:null,after:f.escalation_seconds,started:now};
+  plan=first?.caregiver_plan?JSON.parse(first.caregiver_plan) as Plan:{primary:f.primary_id,secondary:secondary?.secondary_enabled===1?secondary.id:null,after:f.escalation_seconds,started:Math.min(unanswered??now,now)};
   // A disconnect can repair the episode while this read is in flight. Never
   // overwrite that repair with a plan from an earlier family revision.
   const saved=await env.DB.prepare(`UPDATE events SET caregiver_plan=? WHERE event_id=? AND claim_id=?

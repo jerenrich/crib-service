@@ -101,32 +101,41 @@ export async function flushConnections(env:Env,requestId=crypto.randomUUID()) {
   try {await dispatchEvent(env,outage.id,requestId);}
   finally {await scheduleReminders(env,outage.parent_id);}
  }
- // Retire obsolete outage episodes before pending/recovery work can deliver them.
- await env.DB.prepare(`UPDATE events SET resolved_at=COALESCE(resolved_at,?)
+ const bothAccepted="delivery_state IS NOT NULL AND json_extract(delivery_state,'$.phone')='sent' AND json_extract(delivery_state,'$.watch')='sent'";
+ // One batch, in order: each statement used to cost its own round trip, and cron
+ // can run far from the database, where a slow spell stretched them to half a minute.
+ const upkeep=await env.DB.batch<{id:string;attempts:number;status:string}>([
+  // Retire obsolete outage episodes before pending/recovery work can deliver them.
+  env.DB.prepare(`UPDATE events SET resolved_at=COALESCE(resolved_at,?)
   WHERE resolved_at IS NULL AND json_extract(payload,'$.type')='listener_disconnected' AND NOT EXISTS(
    SELECT 1 FROM pairs p JOIN devices d ON d.id=p.parent_id JOIN heartbeats h ON h.listener_id=p.listener_id
    WHERE p.parent_id=events.parent_id AND p.listener_id=events.listener_id AND d.connection_alerts=1
-    AND ${coveringHeartbeatSQL()} AND h.received_at=json_extract(events.payload,'$.cryStartedAt'))`).bind(new Date(now).toISOString()).run();
- await env.DB.prepare(`UPDATE connection_notices SET status='cancelled',lease_until=NULL WHERE state='offline'
+    AND ${coveringHeartbeatSQL()} AND h.received_at=json_extract(events.payload,'$.cryStartedAt'))`).bind(new Date(now).toISOString()),
+  env.DB.prepare(`UPDATE connection_notices SET status='cancelled',lease_until=NULL WHERE state='offline'
   AND NOT EXISTS(SELECT 1 FROM pairs p JOIN devices d ON d.id=p.parent_id JOIN heartbeats h ON h.listener_id=p.listener_id
    WHERE p.parent_id=connection_notices.parent_id AND p.listener_id=connection_notices.listener_id
     AND d.connection_alerts=1 AND ${coveringHeartbeatSQL()}
-    AND h.received_at=connection_notices.observed_at)`).run();
- // A person's Stop/Pause also cancels queued legacy notices before any retry.
- await env.DB.prepare(`UPDATE connection_notices SET status='cancelled',lease_until=NULL
+    AND h.received_at=connection_notices.observed_at)`),
+  // A person's Stop/Pause also cancels queued legacy notices before any retry.
+  env.DB.prepare(`UPDATE connection_notices SET status='cancelled',lease_until=NULL
   WHERE status IN ('pending','blocked') AND ${stoppedMonitoringForSQL('connection_notices.parent_id','connection_notices.listener_id')}`)
-  .bind(Date.now()).run();
- // Recovery updates status/history quietly, including notices queued by older versions.
- await env.DB.prepare("UPDATE connection_notices SET status='cancelled',lease_until=NULL WHERE state='online' AND status IN ('pending','blocked')").run();
- // changed_at identifies the stop transition even if more stopped heartbeats arrive.
- await env.DB.prepare(`UPDATE connection_notices SET status='cancelled',lease_until=NULL
+   .bind(Date.now()),
+  // Recovery updates status/history quietly, including notices queued by older versions.
+  env.DB.prepare("UPDATE connection_notices SET status='cancelled',lease_until=NULL WHERE state='online' AND status IN ('pending','blocked')"),
+  // changed_at identifies the stop transition even if more stopped heartbeats arrive.
+  env.DB.prepare(`UPDATE connection_notices SET status='cancelled',lease_until=NULL
   WHERE state='stopped' AND status IN ('pending','blocked') AND NOT EXISTS(
    SELECT 1 FROM connection_states s WHERE s.listener_id=connection_notices.listener_id
-    AND s.state='stopped' AND s.changed_at=connection_notices.observed_at)`).run();
- const bothAccepted="delivery_state IS NOT NULL AND json_extract(delivery_state,'$.phone')='sent' AND json_extract(delivery_state,'$.watch')='sent'";
- const interrupted=await env.DB.prepare(`UPDATE connection_notices SET status=CASE WHEN ${bothAccepted} THEN 'sent' ELSE 'uncertain' END,
+    AND s.state='stopped' AND s.changed_at=connection_notices.observed_at)`),
+  env.DB.prepare(`DELETE FROM connection_notices WHERE (state<>'offline' OR status='cancelled') AND created_at<?
+  AND NOT (state='offline' AND status='cancelled' AND EXISTS(SELECT 1 FROM pairs p JOIN heartbeats h ON h.listener_id=p.listener_id
+   WHERE p.parent_id=connection_notices.parent_id AND p.listener_id=connection_notices.listener_id AND h.received_at=connection_notices.observed_at))`)
+   .bind(now-7*86400000),
+  env.DB.prepare(`UPDATE connection_notices SET status=CASE WHEN ${bothAccepted} THEN 'sent' ELSE 'uncertain' END,
   sent_at=CASE WHEN ${bothAccepted} THEN COALESCE(sent_at,?) ELSE sent_at END,lease_until=NULL
-  WHERE state<>'offline' AND status='sending' AND lease_until<? RETURNING id,attempts,status`).bind(new Date(now).toISOString(),now).all<{id:string;attempts:number;status:string}>();
+  WHERE state<>'offline' AND status='sending' AND lease_until<? RETURNING id,attempts,status`).bind(new Date(now).toISOString(),now)
+ ]);
+ const interrupted=upkeep[upkeep.length-1];
  for(const notice of interrupted.results){
   let eventRef:string|undefined;try{eventRef=await eventReference(env,notice.id);}catch{/* Best effort. */}
   await recordDiagnostic(env,{requestId,started:now,operation:notice.status==='sent'?'dispatch_outcome':'dispatch',stage:'claim',outcome:notice.status==='sent'?'sent':'dispatch_interrupted',eventRef,attempt:notice.attempts,details:{dispatch_source:'connection'}});
@@ -190,8 +199,4 @@ export async function flushConnections(env:Env,requestId=crypto.randomUUID()) {
   await record(result.reason??result.status);
   }catch(error){latency.failure(error);await record('internal_error');throw error;}
  }
- await env.DB.prepare(`DELETE FROM connection_notices WHERE (state<>'offline' OR status='cancelled') AND created_at<?
-  AND NOT (state='offline' AND status='cancelled' AND EXISTS(SELECT 1 FROM pairs p JOIN heartbeats h ON h.listener_id=p.listener_id
-   WHERE p.parent_id=connection_notices.parent_id AND p.listener_id=connection_notices.listener_id AND h.received_at=connection_notices.observed_at))`)
-  .bind(now-7*86400000).run();
 }
