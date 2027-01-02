@@ -1701,17 +1701,90 @@ final class AppModelTests: XCTestCase {
         let now = fixture.time.now
         let real = RemoteAlert(eventId: UUID(), episodeId: UUID(), cryStartedAt: now, durationSeconds: 5, createdAt: now, status: "sent", acknowledgedAt: nil, isTest: false)
         let test = RemoteAlert(eventId: UUID(), episodeId: UUID(), cryStartedAt: now, durationSeconds: 5, createdAt: now, status: "sent", acknowledgedAt: nil, isTest: true)
-        let status = ParentStatus(paired: true, alerts: [test,real], configuration: MonitoringConfiguration())
-        await fixture.backend.setStatus(status); fixture.model.parentStatus = status
+        fixture.model.parentStatus = ParentStatus(paired: true, alerts: [test,real], configuration: MonitoringConfiguration())
+        let relevance = NotificationRelevance(testEventIDs: [test.eventId])
+        await fixture.backend.setStatus(ParentStatus(paired: true, alerts: [test], configuration: MonitoringConfiguration(),
+                                                     notificationRelevance: relevance))
         XCTAssertEqual(fixture.model.activeAlert?.id, real.eventId)
         _ = await fixture.model.acknowledge(real.eventId)
+        XCTAssertEqual(fixture.notifications.cleanupCalls.map { $0.0 }, [relevance])
+        XCTAssertEqual(fixture.notifications.cleanupCalls.first?.1, now)
         _ = await fixture.model.acknowledge(test.eventId)
-        XCTAssertEqual(fixture.notifications.dismissals.count, 2)
-        XCTAssertNil(fixture.notifications.dismissals[0])
-        XCTAssertEqual(fixture.notifications.dismissals[1], test.eventId)
+        XCTAssertEqual(fixture.notifications.dismissals, [test.eventId])
         var resolved = real; resolved.resolvedAt = now
         fixture.model.parentStatus?.alerts = [resolved,test]
         XCTAssertNil(fixture.model.activeAlert)
+    }
+
+    @MainActor func testDuplicateSnoozePreservesActiveNotificationWhenAlreadyAcknowledged() async throws {
+        try await checkDuplicateSnoozePreservesActiveNotification(staleStatus: false)
+    }
+
+    @MainActor func testDuplicateSnoozePreservesActiveNotificationWithStaleStatus() async throws {
+        try await checkDuplicateSnoozePreservesActiveNotification(staleStatus: true)
+    }
+
+    @MainActor private func checkDuplicateSnoozePreservesActiveNotification(staleStatus: Bool) async throws {
+        let fixture = try Fixture(), now = fixture.time.now
+        fixture.model.role = .parent; fixture.model.paired = true
+        let earlier = now.addingTimeInterval(-180)
+        let old = RemoteAlert(eventId: UUID(), episodeId: UUID(), cryStartedAt: earlier, durationSeconds: 5,
+                              createdAt: earlier, status: "sent", acknowledgedAt: now.addingTimeInterval(-120), isTest: false)
+        let active = RemoteAlert(eventId: UUID(), episodeId: staleStatus ? old.episodeId : UUID(), cryStartedAt: now, durationSeconds: 5,
+                                 createdAt: now, status: "sent", acknowledgedAt: nil, isTest: false)
+        let relevance = NotificationRelevance(cryEpisodeIDs: [active.episodeId])
+        let status = ParentStatus(paired: true, alertsMutedUntil: now.addingTimeInterval(-60), alerts: [active, old],
+                                  configuration: MonitoringConfiguration(), notificationRelevance: relevance)
+        await fixture.backend.setStatus(status)
+        fixture.model.parentStatus = status
+        if staleStatus {
+            fixture.model.parentStatus?.alerts = [
+                RemoteAlert(eventId: old.eventId, episodeId: old.episodeId, cryStartedAt: earlier, durationSeconds: 5,
+                            createdAt: earlier, status: "sent", acknowledgedAt: nil, isTest: false)
+            ]
+        }
+
+        let succeeded = await fixture.model.acknowledge(old.eventId)
+
+        XCTAssertTrue(succeeded)
+        XCTAssertEqual(fixture.model.activeAlert?.eventId, active.eventId)
+        XCTAssertEqual(fixture.model.parentStatus?.alertsMutedUntil, status.alertsMutedUntil)
+        XCTAssertFalse(fixture.notifications.dismissals.contains(nil), "Duplicate Snooze must not dismiss all real notifications")
+        XCTAssertEqual(fixture.notifications.cleanupCalls.map { $0.0 }, [relevance])
+    }
+
+    @MainActor func testRealSnoozeDoesNotCleanUpWithoutNotificationRelevance() async throws {
+        let fixture = try Fixture(), now = fixture.time.now
+        fixture.model.role = .parent; fixture.model.paired = true
+        let real = RemoteAlert(eventId: UUID(), episodeId: UUID(), cryStartedAt: now, durationSeconds: 5, createdAt: now,
+                               status: "sent", acknowledgedAt: nil, isTest: false)
+        let status = ParentStatus(paired: true, alerts: [real], configuration: MonitoringConfiguration())
+        fixture.model.parentStatus = status
+        await fixture.backend.setStatus(status)
+
+        let succeeded = await fixture.model.acknowledge(real.eventId)
+
+        XCTAssertTrue(succeeded)
+        XCTAssertTrue(fixture.notifications.dismissals.isEmpty)
+        XCTAssertTrue(fixture.notifications.cleanupCalls.isEmpty)
+    }
+
+    @MainActor func testRealSnoozeDoesNotCleanUpAfterFailedAcknowledgementOrRefresh() async throws {
+        for acknowledgementFails in [true, false] {
+            let fixture = try Fixture(), now = fixture.time.now
+            fixture.model.role = .parent; fixture.model.paired = true
+            let real = RemoteAlert(eventId: UUID(), episodeId: UUID(), cryStartedAt: now, durationSeconds: 5, createdAt: now,
+                                   status: "sent", acknowledgedAt: nil, isTest: false)
+            fixture.model.parentStatus = ParentStatus(paired: true, alerts: [real], configuration: MonitoringConfiguration())
+            await fixture.backend.setSnoozeFailure(acknowledgementFails)
+            await fixture.backend.setStatusFailure(!acknowledgementFails)
+
+            let succeeded = await fixture.model.acknowledge(real.eventId)
+
+            XCTAssertFalse(succeeded)
+            XCTAssertTrue(fixture.notifications.dismissals.isEmpty)
+            XCTAssertTrue(fixture.notifications.cleanupCalls.isEmpty)
+        }
     }
 
     @MainActor func testResumeAlertsRefreshesConfirmedDeadlineAndKeepsMonitoringActive() async throws {
