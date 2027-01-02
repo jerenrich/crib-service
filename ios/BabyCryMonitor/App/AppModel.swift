@@ -1786,7 +1786,9 @@ import UIKit
         // Detection has been off for a minute without anyone pausing it. Once the
         // sound has stopped, detection is only waiting out its resume delay; an
         // alert then would arrive after the problem ended (and wake AlarmKit).
-        if otherAudioPaused, !detectionPaused, audio.otherAudioPlayingNow,
+        // Sampled every tick so the check consumes what the monitor heard.
+        let otherAudioHeard = audio.otherAudioHeardSinceLastCheck()
+        if otherAudioPaused, !detectionPaused, otherAudioHeard,
            let since = otherAudioSince, now.timeIntervalSince(since) >= 60 {
             reportUnexpectedStop(reason: CryAlert.otherAudioReason)
         }

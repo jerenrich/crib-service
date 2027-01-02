@@ -1084,9 +1084,9 @@ final class AppModelTests: XCTestCase {
             let pulse = await set(otherAudio: true, after: .milliseconds(500)); XCTAssertTrue(pulse)
         }
         XCTAssertEqual(statuses, ["other"], "Gaps shorter than the resume delay keep detection paused")
-        XCTAssertTrue(audio.otherAudioPlayingNow)
+        XCTAssertTrue(audio.otherAudioHeardSinceLastCheck())
         let quiet = await set(otherAudio: false, after: .seconds(1)); XCTAssertTrue(quiet)
-        XCTAssertFalse(audio.otherAudioPlayingNow, "Reports the sound stopped before detection resumes")
+        XCTAssertFalse(audio.otherAudioHeardSinceLastCheck(), "Reports the sound stopped before detection resumes")
         XCTAssertEqual(statuses, ["other"])
         clock = clock.advanced(by: .seconds(4))
         let resumed = await eventually { statuses.last == "active" }; XCTAssertTrue(resumed)
@@ -2267,6 +2267,7 @@ final class AppModelTests: XCTestCase {
         }
         var permissionGranted = true
         var otherAudioPlayingNow = true
+        func otherAudioHeardSinceLastCheck() -> Bool { otherAudioPlayingNow }
         var recoveryGate: RequestGate?
         var startFailure: Error?
         var recoveringOnStartFailure = false
