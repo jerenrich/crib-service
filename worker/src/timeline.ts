@@ -36,14 +36,16 @@ export function heartbeatTimeline(env:Env,pair:Pair,beat:Heartbeat,previous:{rec
   events.push({id:`restored:${previous.received_at}`,kind:'connection_restored',occurredAt:stamp,endAt:previous.received_at});
  }
  // Never describe the first observation as an exact start/stop time.
- const observedKind=beat.monitoring?'monitoring_observed':beat.detectionPaused?'detection_paused_observed':beat.microphoneActive?'standby_observed':'stopped_observed';
+ const [observedKind,coverageKind]=beat.monitoring?['monitoring_observed','coverage_active']:
+  beat.detectionPaused?['detection_paused_observed','coverage_stopped']:
+  beat.microphoneActive?['standby_observed','coverage_standby']:['stopped_observed','coverage_stopped'];
  const stateRecorded=!old||old.monitoring!==beat.monitoring||old.microphoneActive!==beat.microphoneActive||old.detectionPaused!==beat.detectionPaused||Boolean(previous&&now-Date.parse(previous.received_at)>180000);
  if(stateRecorded){
   // Two heartbeats in one millisecond share this id; the later state replaces
   // the earlier one (see the conflict clause below), as in the heartbeats row.
   events.push({id:`state:${stamp}`,kind:observedKind,occurredAt:stamp});
  }
- events.push({id:`coverage:${Math.floor(now/hour)}`,kind:beat.monitoring?'coverage_active':beat.microphoneActive?'coverage_standby':'coverage_stopped',occurredAt:stamp});
+ events.push({id:`coverage:${Math.floor(now/hour)}`,kind:coverageKind,occurredAt:stamp});
  if(old&&!(beat.timelineEvents?.length)) {
   if(old.powerConnected!==beat.powerConnected)events.push({id:`power:${stamp}`,kind:beat.powerConnected?'power_connected':'power_disconnected',occurredAt:stamp});
  }
