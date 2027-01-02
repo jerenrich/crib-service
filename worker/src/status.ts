@@ -30,9 +30,14 @@ export async function saveHeartbeat(env:Env,device:Device,value:Record<string,un
   AND EXISTS(SELECT 1 FROM resolved_episodes r JOIN pairs p ON p.parent_id=r.parent_id AND p.listener_id=r.listener_id AND p.created_at=r.pair_created_at
    WHERE r.parent_id=events.parent_id AND r.listener_id=events.listener_id AND r.episode_id=events.episode_id)`)
   .bind(new Date(observedAt).toISOString(),pair.parent_id,pair.listener_id);
- const online=env.DB.prepare("INSERT INTO connection_states(listener_id,state,changed_at) SELECT ?,'online',? WHERE EXISTS(SELECT 1 FROM pairs WHERE parent_id=? AND listener_id=? AND created_at=?) ON CONFLICT DO NOTHING").bind(device.id,new Date(observedAt).toISOString(),pair.parent_id,pair.listener_id,pair.created_at);
+ // Persist recovery with the heartbeat so cron can distinguish another stop
+ // even when it never sees this heartbeat. A detection pause still has coverage.
+ const online=env.DB.prepare(`INSERT INTO connection_states(listener_id,state,changed_at)
+  SELECT ?,'online',? WHERE EXISTS(SELECT 1 FROM pairs WHERE parent_id=? AND listener_id=? AND created_at=?)
+  ON CONFLICT(listener_id) DO UPDATE SET state=excluded.state,changed_at=excluded.changed_at
+  WHERE connection_states.state<>'online'`).bind(device.id,new Date(observedAt).toISOString(),pair.parent_id,pair.listener_id,pair.created_at);
  type Parent={config:string;alerts_muted_until:number;unconfirmed_stop:number|null};
- const result=await latency.confirmedWrite<unknown,Parent>('heartbeat',()=>env.DB.batch([heartbeatWrite,...heartbeatTimeline(env,pair,heartbeat,previous,observedAt),...resolutionWrites,...(resolutions.length?[retire]:[]),...(heartbeat.monitoring?[online]:[]),
+ const result=await latency.confirmedWrite<unknown,Parent>('heartbeat',()=>env.DB.batch([heartbeatWrite,...heartbeatTimeline(env,pair,heartbeat,previous,observedAt),...resolutionWrites,...(resolutions.length?[retire]:[]),...(heartbeat.monitoring||heartbeat.detectionPaused!=null?[online]:[]),
   env.DB.prepare("UPDATE events SET resolved_at=COALESCE(resolved_at,?) WHERE parent_id=? AND listener_id=? AND resolved_at IS NULL AND json_extract(payload,'$.type')='listener_disconnected' AND EXISTS(SELECT 1 FROM heartbeats h WHERE h.listener_id=events.listener_id AND json_extract(h.metadata,'$.__heartbeatReceipt')=?)").bind(new Date(observedAt).toISOString(),pair.parent_id,pair.listener_id,receiptID),
   // Monitoring after an applied Stop counts as Start, even without the Start report.
   ...(heartbeat.monitoring?[heartbeatStartStatement(env,pair,observedAt)]:[]),

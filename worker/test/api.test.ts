@@ -307,6 +307,75 @@ describe('connection alerts, readiness and replacement',()=>{
   expect(await runReminder(testEnv,parent.deviceId)).toBe(false);
   expect(pushRequests).toHaveLength(1);
  });
+ it('sends a second nursery stop notice when recovery and the stop fall between cron runs',async()=>{
+  const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
+  const start=Date.now(),clock=vi.spyOn(Date,'now').mockReturnValue(start);
+  expect((await call('listener/heartbeat',listener,beat(listener))).status).toBe(200);
+  clock.mockReturnValue(start+1000);
+  expect((await call('listener/heartbeat',listener,beat(listener,false))).status).toBe(200);
+  await flushConnections(testEnv);
+  clock.mockReturnValue(start+17000);
+  mockPush();await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(1);
+
+  clock.mockReturnValue(start+18000);
+  expect((await call('listener/heartbeat',listener,beat(listener))).status).toBe(200);
+  clock.mockReturnValue(start+19000);
+  expect((await call('listener/heartbeat',listener,beat(listener,false))).status).toBe(200);
+  await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(1);
+  clock.mockReturnValue(start+35000);
+  mockPush();await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(2);
+  expect(new Headers(pushRequests[1].init?.headers).get('apns-id')).not.toBe(new Headers(pushRequests[0].init?.headers).get('apns-id'));
+ });
+ it.each(['monitoring','detection pause'] as const)('honors the second nursery stop grace period when %s recovery and the stop fall between cron runs',async(recovery)=>{
+  const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
+  const start=Date.now(),clock=vi.spyOn(Date,'now').mockReturnValue(start);
+  expect((await call('listener/heartbeat',listener,beat(listener))).status).toBe(200);
+  clock.mockReturnValue(start+1000);
+  expect((await call('listener/heartbeat',listener,beat(listener,false))).status).toBe(200);
+  await flushConnections(testEnv);
+  const first=await env.DB.prepare("SELECT id FROM connection_notices WHERE state='stopped'").first<string>('id');
+  expect(first).toEqual(expect.any(String));
+
+  clock.mockReturnValue(start+5000);
+  const covering=recovery==='monitoring'?beat(listener):{...beat(listener,false),microphoneActive:true,detectionPaused:'other_audio'};
+  expect((await call('listener/heartbeat',listener,covering)).status).toBe(200);
+  clock.mockReturnValue(start+10000);
+  expect((await call('listener/heartbeat',listener,beat(listener,false))).status).toBe(200);
+  clock.mockReturnValue(start+17000);
+  mockPush();await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(0);
+  expect(await env.DB.prepare('SELECT status FROM connection_notices WHERE id=?').bind(first).first('status')).toBe('cancelled');
+  clock.mockReturnValue(start+33000);
+  await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(1);
+  expect(new Headers(pushRequests[0].init?.headers).get('apns-id')).not.toBe(first);
+ });
+ it('allows an unexpected nursery stop after a Pause and recovery between cron runs',async()=>{
+  const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
+  const start=Date.now(),clock=vi.spyOn(Date,'now').mockReturnValue(start);
+  expect((await call('listener/heartbeat',listener,beat(listener))).status).toBe(200);
+  clock.mockReturnValue(start+1000);
+  expect((await call('monitoring',listener,{id:crypto.randomUUID(),enabled:false})).status).toBe(200);
+  clock.mockReturnValue(start+2000);
+  expect((await call('listener/heartbeat',listener,beat(listener,false))).status).toBe(200);
+  await flushConnections(testEnv);
+  expect(await env.DB.prepare('SELECT state,dismissed_by_pause FROM connection_notices').all()).toMatchObject({results:[{state:'offline',dismissed_by_pause:1}]});
+  expect(pushRequests).toHaveLength(0);
+
+  clock.mockReturnValue(start+32000);
+  expect((await call('listener/heartbeat',listener,beat(listener))).status).toBe(200);
+  clock.mockReturnValue(start+33000);
+  expect((await call('listener/heartbeat',listener,beat(listener,false))).status).toBe(200);
+  await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(0);
+  clock.mockReturnValue(start+49000);
+  mockPush();await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(1);
+  expect(JSON.parse(String(pushRequests[0].init?.body)).connectionState).toBe('stopped');
+ });
  it('rechecks the stop transition after claiming a retry for a stopped notice',async()=>{
   const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
   await call('listener/heartbeat',listener,beat(listener));await flushConnections(testEnv);
