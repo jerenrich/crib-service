@@ -204,6 +204,7 @@ import UIKit
     @ObservationIgnored private let keychain: any CredentialStoring
     @ObservationIgnored private let makeClient: (URL, DeviceCredential) -> any BackendServing
     @ObservationIgnored private let currentTime: () -> Date
+    @ObservationIgnored private let cancelTestAlarm: (UUID) -> Void
     @ObservationIgnored private var settingsGeneration = 0
     @ObservationIgnored private var monitoringGeneration = 0
     @ObservationIgnored private let heartbeatJitter: () -> Double
@@ -273,6 +274,7 @@ import UIKit
          keychain: any CredentialStoring = KeychainStore(),
          makeClient: @escaping (URL, DeviceCredential) -> any BackendServing = { BackendClient(baseURL: $0, credential: $1) },
          currentTime: @escaping () -> Date = Date.init,
+         cancelTestAlarm: ((UUID) -> Void)? = nil,
           heartbeatJitter: @escaping () -> Double = { Double.random(in: 0.9...1.1) }, automaticallyStart: Bool = true) {
         self.refreshExperiment = automaticallyStart ? .shared : nil
         self.defaults = defaults; self.audio = audio; self.connectivity = connectivity; self.log = log
@@ -280,6 +282,11 @@ import UIKit
         self.notifications = notifications; self.keychain = keychain; self.makeClient = makeClient
         self.watch = PhoneWatchBridge(enabled: automaticallyStart)
         self.currentTime = currentTime; self.heartbeatJitter = heartbeatJitter
+        self.cancelTestAlarm = cancelTestAlarm ?? { episodeID in
+            if #available(iOS 26.0, *), defaults === UserDefaults.standard {
+                SilentCryAlarmService.shared.cancelTestAlarms(episodeID: episodeID)
+            }
+        }
         self.lastConnectivityAvailable = connectivity.available
         self.tracksInactivityRestart = automaticallyStart
         #if DEBUG
@@ -2481,11 +2488,12 @@ import UIKit
         guard role != nil, paired, !acknowledgingAlert, !resumingAlerts, extendingSnooze == nil, !stoppingAlerts, !managingDevice else { return false }
         acknowledgingAlert = true; defer { acknowledgingAlert = false }
         if let alert = parentStatus?.alerts?.first(where: { $0.eventId == id }) {
-            if #available(iOS 26.0, *), defaults === UserDefaults.standard {
-                if alert.isTest == true { SilentCryAlarmService.shared.cancelTestAlarms() }
-                else { SilentCryAlarmService.shared.snoozeLocally(eventID: id, duration: configuration.snoozeDuration) }
+            if alert.isTest == true {
+                cancelTestAlarm(alert.episodeId)
+                await notifications.dismissCryingAlerts(testEventID: id)
+            } else if #available(iOS 26.0, *), defaults === UserDefaults.standard {
+                SilentCryAlarmService.shared.snoozeLocally(eventID: id, duration: configuration.snoozeDuration)
             }
-            if alert.isTest == true { await notifications.dismissCryingAlerts(testEventID: id) }
         }
         let revision = environmentRevision
         do {

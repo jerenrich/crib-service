@@ -1730,6 +1730,58 @@ final class AppModelTests: XCTestCase {
         XCTAssertNil(fixture.model.activeAlert)
     }
 
+    @MainActor func testSnoozingRetainedIPhoneTestWithoutAlarmPreservesNewerTestAlarm() async throws {
+        try await checkIPhoneTestSnooze(hasAlarm: false)
+    }
+
+    @MainActor func testSnoozingIPhoneTestCancelsOnlyItsAlarm() async throws {
+        try await checkIPhoneTestSnooze()
+    }
+
+    @MainActor func testSnoozingLaterIPhoneTestRoundCancelsItsFirstRoundAlarm() async throws {
+        try await checkIPhoneTestSnooze(laterRound: true)
+    }
+
+    @MainActor func testSnoozingIPhoneTestStillAcknowledgesIfAlarmCancellationFails() async throws {
+        try await checkIPhoneTestSnooze(cancellationFails: true)
+    }
+
+    @MainActor private func checkIPhoneTestSnooze(hasAlarm: Bool = true, laterRound: Bool = false, cancellationFails: Bool = false) async throws {
+        guard #available(iOS 26.0, *) else { throw XCTSkip("Silent crying alarms require iOS 26.") }
+        var service: SilentCryAlarmService?
+        let fixture = try Fixture(cancelTestAlarm: { service?.cancelTestAlarms(episodeID: $0) })
+        fixture.model.role = .parent; fixture.model.paired = true
+        let now = fixture.time.now
+        let older = RemoteAlert(eventId: UUID(), episodeId: UUID(), cryStartedAt: now.addingTimeInterval(-30),
+            durationSeconds: 0, createdAt: now.addingTimeInterval(-30), status: "sent", acknowledgedAt: nil, isTest: true)
+        let newer = SilentAlarmRecord(episodeID: UUID(), eventID: UUID(), snoozeDuration: 60,
+            scheduledAt: now.addingTimeInterval(-5), isTest: true)
+        let real = SilentAlarmRecord(episodeID: UUID(), eventID: UUID(), snoozeDuration: 60, scheduledAt: now)
+        var records = [newer, real]
+        if hasAlarm {
+            records.append(SilentAlarmRecord(episodeID: older.episodeId, eventID: laterRound ? UUID() : older.eventId,
+                snoozeDuration: 60, scheduledAt: older.createdAt.addingTimeInterval(laterRound ? -30 : 0), isTest: true))
+        }
+        fixture.defaults.set(try JSONEncoder().encode(records), forKey: "silentCryAlarmRecords")
+        var active = records.map(\.episodeID), attempted: [UUID] = []
+        service = SilentCryAlarmService(defaults: fixture.defaults, activeAlarmIDs: { active }, cancelAlarm: { id in
+            attempted.append(id)
+            if cancellationFails { throw URLError(.unknown) }
+            active.removeAll { $0 == id }
+        })
+        fixture.model.parentStatus = ParentStatus(paired: true, alerts: [older], configuration: MonitoringConfiguration())
+
+        let acknowledged = await fixture.model.acknowledge(older.eventId)
+
+        XCTAssertTrue(acknowledged)
+        XCTAssertTrue(active.contains(newer.episodeID), "Snoozing a retained test notification must preserve newer test alarms.")
+        XCTAssertTrue(active.contains(real.episodeID))
+        XCTAssertEqual(active.contains(older.episodeId), cancellationFails)
+        XCTAssertEqual(attempted, hasAlarm ? [older.episodeId] : [], "Only the alarm for the tapped test may be cancelled.")
+        XCTAssertEqual(fixture.notifications.dismissals, [older.eventId])
+        XCTAssertNil(fixture.defaults.object(forKey: "silentCryAlarmMutedUntil"))
+    }
+
     @MainActor func testDuplicateSnoozePreservesActiveNotificationWhenAlreadyAcknowledged() async throws {
         try await checkDuplicateSnoozePreservesActiveNotification(staleStatus: false)
     }
@@ -2555,7 +2607,7 @@ final class AppModelTests: XCTestCase {
         let parent: DeviceCredential
         final class Time { var now = Date() }
         let time: Time
-        init(pending: Bool = false, automaticallyStart: Bool = false, logEvents: [String] = [], snapshotData: Data? = nil, heartbeatJitter: @escaping () -> Double = { 1 }, localWarnings: Bool = false, audioService: (any AudioLevelProviding)? = nil, configureDefaults: (UserDefaults, DeviceCredential) -> Void = { _, _ in }) throws {
+        init(pending: Bool = false, automaticallyStart: Bool = false, logEvents: [String] = [], snapshotData: Data? = nil, heartbeatJitter: @escaping () -> Double = { 1 }, localWarnings: Bool = false, audioService: (any AudioLevelProviding)? = nil, cancelTestAlarm: ((UUID) -> Void)? = nil, configureDefaults: (UserDefaults, DeviceCredential) -> Void = { _, _ in }) throws {
             suite = "AppModelTests.\(UUID())"
             defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
             directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -2582,7 +2634,8 @@ final class AppModelTests: XCTestCase {
             for event in logEvents { log.record(event) }
             model = AppModel(defaults: defaults, metadataStore: store, log: log, audio: audioService ?? audio, liveSound: liveSound, connectivity: connectivity,
                              notifications: notifications, keychain: Credentials(listener: listener, parent: parent),
-                             makeClient: { _, _ in backend }, currentTime: { time.now }, heartbeatJitter: heartbeatJitter, automaticallyStart: automaticallyStart)
+                             makeClient: { _, _ in backend }, currentTime: { time.now }, cancelTestAlarm: cancelTestAlarm,
+                             heartbeatJitter: heartbeatJitter, automaticallyStart: automaticallyStart)
             // Tests model an iPhone with a passcode unless they say otherwise, whatever the simulator reports.
             model.passcodeSetOverride = true
         }
