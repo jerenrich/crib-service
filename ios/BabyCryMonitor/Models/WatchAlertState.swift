@@ -6,6 +6,7 @@ import Observation
     private(set) var alert: WatchCryAlert?
     var acknowledgementPending: Bool { !pendingAcknowledgements.isEmpty }
     @ObservationIgnored var sendAcknowledgement: ((WatchCommand) -> Void)?
+    @ObservationIgnored var dismissTestNotification: ((UUID) -> Void)?
     @ObservationIgnored private let defaults: UserDefaults
     private var localAlert: (value: WatchCryAlert, receivedAt: Date)?
     private var acknowledgedEpisodes: [UUID]
@@ -88,6 +89,7 @@ import Observation
         }
         persist()
         retryPendingAcknowledgement()
+        if value.isTest { dismissTestNotification?(value.eventId) }
     }
 
     func acceptAlert(from value: WatchSnapshot) {
