@@ -420,7 +420,15 @@ import UIKit
         }
 
         mergeExtensionAttempts()
-        guard let record = records.first(where: { $0.eventID == eventID }) else { return }
+        guard let record = records.first(where: { $0.eventID == eventID }) else {
+            // Each round of a repeating test has its own event, but its alarm keeps the
+            // event that started it. Stop test alarms the tap could refer to, never a
+            // test alarm scheduled after it.
+            guard command.isTest == true else { return }
+            let ids = Set(records.filter { $0.isTest == true && $0.scheduledAt <= command.issuedAt }.map(\.episodeID))
+            if !ids.isEmpty { cancel(ids, reason: "test_stopped", operation: "cancel_tests") }
+            return
+        }
         if record.isTest == true {
             cancel([record.episodeID], reason: "test_stopped", operation: "cancel_tests")
         } else if command.isTest == nil {

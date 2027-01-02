@@ -228,6 +228,27 @@ final class WatchIntegrationTests: XCTestCase {
         XCTAssertNil(fixture.defaults.object(forKey: "silentCryAlarmMutedUntil"))
     }
 
+    @MainActor func testWatchStopTestOnLaterRoundCancelsAlarmFromFirstRound() throws {
+        guard #available(iOS 26.0, *) else { throw XCTSkip("Silent crying alarms require iOS 26.") }
+        let fixture = try Fixture()
+        fixture.defaults.set(true, forKey: "silentWatchAlarmsEnabled")
+        // Later rounds of one test share its episode but have new event IDs. The
+        // alarm already running keeps the event of the round that scheduled it.
+        let now = Date(), laterRound = UUID()
+        let real = SilentAlarmRecord(episodeID: UUID(), eventID: UUID(), snoozeDuration: 60, scheduledAt: now.addingTimeInterval(-30))
+        let test = SilentAlarmRecord(episodeID: UUID(), eventID: UUID(), snoozeDuration: 60, scheduledAt: now.addingTimeInterval(-30), isTest: true)
+        fixture.defaults.set(try JSONEncoder().encode([real, test]), forKey: "silentCryAlarmRecords")
+        var active: Set = [real.episodeID, test.episodeID]
+        let service = SilentCryAlarmService(defaults: fixture.defaults,
+            activeAlarmIDs: { Array(active) }, cancelAlarm: { active.remove($0) })
+
+        service.receiveWatchSnooze(WatchCommand(kind: .acknowledge, issuedAt: now, eventId: laterRound, isTest: true),
+            eventID: laterRound, duration: test.snoozeDuration)
+
+        XCTAssertEqual(active, [real.episodeID], "Snoozing a later round must stop the test alarm, never a real one.")
+        XCTAssertNil(fixture.defaults.object(forKey: "silentCryAlarmMutedUntil"))
+    }
+
     @MainActor func testLegacyWatchStopTestOnlyAttemptsMatchingAlarmWhenCancellationFails() throws {
         guard #available(iOS 26.0, *) else { throw XCTSkip("Silent crying alarms require iOS 26.") }
         let fixture = try Fixture()
