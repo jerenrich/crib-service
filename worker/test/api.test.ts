@@ -5465,6 +5465,43 @@ describe('two caregiver families',()=>{
   expect((await status(parent)).alerts).toHaveLength(0);expect((await status(partner)).alerts).toHaveLength(1);
  });
 
+ const repeatingPhoneTest={alarmKit:false,phone:true,watch:false,repeatInterval:5,count:3,
+  sharedCollapseIDs:false,distinctRequestIDs:false,coalesceRepeats:false,groupNotifications:false,phoneHeadStartMS:0};
+
+ it('lets the nursery view and stop an invited caregiver’s repeating test after its first push',async()=>{
+  const {parent,partner,listener}=await family();await tokens(partner,'c');
+  expect(await (await call('alert-test',listener,undefined,'GET')).json()).toEqual({session:null});
+  const id=crypto.randomUUID(),now=Date.now(),clock=vi.spyOn(Date,'now').mockReturnValue(now);
+  expect((await call('alert-test',partner,{id,configuration:repeatingPhoneTest})).status).toBe(200);
+  const pair=await env.DB.prepare('SELECT created_at FROM pairs WHERE parent_id=?').bind(parent.deviceId).first<{created_at:number}>();
+  const stub=env.ALERT_TESTS.get(env.ALERT_TESTS.idFromName(`${parent.deviceId}|${listener.deviceId}|${pair!.created_at}|${partner.deviceId}`));
+  clock.mockReturnValue(now+10000);
+  mockPush();expect(await runDurableObjectAlarm(stub)).toBe(true);
+  expect(pushRequests.map(r=>r.url)).toEqual([expect.stringContaining('c'.repeat(64))]);
+  expect.soft(await (await call('alert-test',listener,undefined,'GET')).json()).toMatchObject({session:{id,state:'running',completedCount:1}});
+  expect.soft(await (await call('alert-test/stop',listener,{id})).json()).toMatchObject({session:{id,state:'stopped',nextAt:null}});
+  clock.mockReturnValue(now+15000);
+  await runDurableObjectAlarm(stub);
+  expect(pushRequests).toHaveLength(1);
+ });
+
+ it('lets the nursery stop either caregiver’s test by ID and ignores a stale stop',async()=>{
+  const {parent,partner,listener}=await family();await tokens(parent,'a');await tokens(partner,'c');
+  const partnerId=crypto.randomUUID(),ownerId=crypto.randomUUID(),now=Date.now(),clock=vi.spyOn(Date,'now').mockReturnValue(now);
+  expect((await call('alert-test',partner,{id:partnerId,configuration:repeatingPhoneTest})).status).toBe(200);
+  clock.mockReturnValue(now+1000);
+  expect((await call('alert-test',parent,{id:ownerId,configuration:repeatingPhoneTest})).status).toBe(200);
+  expect(await (await call('alert-test',listener,undefined,'GET')).json()).toMatchObject({session:{id:ownerId,state:'scheduled'}});
+  expect((await call('alert-test/stop',listener,{id:'not-a-uuid'})).status).toBe(400);
+  expect(await (await call('alert-test/stop',listener,{id:crypto.randomUUID()})).json()).toMatchObject({session:{id:ownerId,state:'scheduled'}});
+  expect(await (await call('alert-test',partner,undefined,'GET')).json()).toMatchObject({session:{id:partnerId,state:'scheduled'}});
+  expect(await (await call('alert-test/stop',listener,{id:ownerId})).json()).toMatchObject({session:{id:ownerId,state:'stopped'}});
+  expect(await (await call('alert-test',listener,undefined,'GET')).json()).toMatchObject({session:{id:partnerId,state:'scheduled'}});
+  expect(await (await call('alert-test/stop',listener,{id:crypto.randomUUID()})).json()).toMatchObject({session:{id:partnerId,state:'scheduled'}});
+  expect(await (await call('alert-test/stop',listener,{id:partnerId})).json()).toMatchObject({session:{id:partnerId,state:'stopped'}});
+  expect(await (await call('alert-test',listener,undefined,'GET')).json()).toMatchObject({session:{id:ownerId,state:'stopped'}});
+ });
+
  it('expires a family alert by its createdAt even when the upload arrives late',async()=>{
   const {parent,partner,listener}=await family();await tokens(parent,'a');await tokens(partner,'c');
   const pairedAt=Date.now()-30*3600000,createdAt=Date.now()-25*3600000;
