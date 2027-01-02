@@ -195,14 +195,78 @@ final class WatchIntegrationTests: XCTestCase {
         fixture.defaults.set(true, forKey: "silentWatchAlarmsEnabled")
         let real = SilentAlarmRecord(episodeID: UUID(), eventID: UUID(), snoozeDuration: 60, scheduledAt: Date())
         let test = SilentAlarmRecord(episodeID: UUID(), eventID: UUID(), snoozeDuration: 60, scheduledAt: Date(), isTest: true)
-        fixture.defaults.set(try JSONEncoder().encode([real, test]), forKey: "silentCryAlarmRecords")
-        var active: Set = [real.episodeID, test.episodeID]
+        let other = SilentAlarmRecord(episodeID: UUID(), eventID: UUID(), snoozeDuration: 60, scheduledAt: Date(), isTest: true)
+        fixture.defaults.set(try JSONEncoder().encode([real, test, other]), forKey: "silentCryAlarmRecords")
+        var active: Set = [real.episodeID, test.episodeID, other.episodeID]
         let service = SilentCryAlarmService(defaults: fixture.defaults,
             activeAlarmIDs: { Array(active) }, cancelAlarm: { active.remove($0) })
         service.receiveWatchSnooze(WatchCommand(kind: .acknowledge, eventId: test.eventID, isTest: true),
             eventID: test.eventID, duration: test.snoozeDuration)
 
-        XCTAssertEqual(active, [real.episodeID])
+        XCTAssertEqual(active, [real.episodeID, other.episodeID])
+        XCTAssertNil(fixture.defaults.object(forKey: "silentCryAlarmMutedUntil"))
+    }
+
+    @MainActor func testLateWatchStopTestPreservesNewerConfiguredTestAlarm() throws {
+        guard #available(iOS 26.0, *) else { throw XCTSkip("Silent crying alarms require iOS 26.") }
+        let fixture = try Fixture()
+        fixture.defaults.set(true, forKey: "silentWatchAlarmsEnabled")
+        let now = Date(), oldEventID = UUID()
+        let real = SilentAlarmRecord(episodeID: UUID(), eventID: UUID(), snoozeDuration: 60, scheduledAt: now)
+        let newer = SilentAlarmRecord(episodeID: UUID(), eventID: UUID(), snoozeDuration: 60, scheduledAt: now, isTest: true)
+        fixture.defaults.set(try JSONEncoder().encode([real, newer]), forKey: "silentCryAlarmRecords")
+        var active: Set = [real.episodeID, newer.episodeID]
+        let service = SilentCryAlarmService(defaults: fixture.defaults,
+            activeAlarmIDs: { Array(active) }, cancelAlarm: { active.remove($0) })
+
+        service.receiveWatchSnooze(
+            WatchCommand(kind: .acknowledge, issuedAt: now.addingTimeInterval(-30), eventId: oldEventID, isTest: true),
+            eventID: oldEventID, duration: newer.snoozeDuration)
+
+        XCTAssertTrue(active.contains(newer.episodeID), "A stale test Snooze must not cancel the newer test alarm.")
+        XCTAssertTrue(active.contains(real.episodeID))
+        XCTAssertNil(fixture.defaults.object(forKey: "silentCryAlarmMutedUntil"))
+    }
+
+    @MainActor func testWatchStopTestOnLaterRoundCancelsAlarmFromFirstRound() throws {
+        guard #available(iOS 26.0, *) else { throw XCTSkip("Silent crying alarms require iOS 26.") }
+        let fixture = try Fixture()
+        fixture.defaults.set(true, forKey: "silentWatchAlarmsEnabled")
+        // Later rounds of one test share its episode but have new event IDs. The
+        // alarm already running keeps the event of the round that scheduled it.
+        let now = Date(), laterRound = UUID()
+        let real = SilentAlarmRecord(episodeID: UUID(), eventID: UUID(), snoozeDuration: 60, scheduledAt: now.addingTimeInterval(-30))
+        let test = SilentAlarmRecord(episodeID: UUID(), eventID: UUID(), snoozeDuration: 60, scheduledAt: now.addingTimeInterval(-30), isTest: true)
+        fixture.defaults.set(try JSONEncoder().encode([real, test]), forKey: "silentCryAlarmRecords")
+        var active: Set = [real.episodeID, test.episodeID]
+        let service = SilentCryAlarmService(defaults: fixture.defaults,
+            activeAlarmIDs: { Array(active) }, cancelAlarm: { active.remove($0) })
+
+        service.receiveWatchSnooze(WatchCommand(kind: .acknowledge, issuedAt: now, eventId: laterRound, isTest: true),
+            eventID: laterRound, duration: test.snoozeDuration)
+
+        XCTAssertEqual(active, [real.episodeID], "Snoozing a later round must stop the test alarm, never a real one.")
+        XCTAssertNil(fixture.defaults.object(forKey: "silentCryAlarmMutedUntil"))
+    }
+
+    @MainActor func testLegacyWatchStopTestOnlyAttemptsMatchingAlarmWhenCancellationFails() throws {
+        guard #available(iOS 26.0, *) else { throw XCTSkip("Silent crying alarms require iOS 26.") }
+        let fixture = try Fixture()
+        fixture.defaults.set(true, forKey: "silentWatchAlarmsEnabled")
+        let test = SilentAlarmRecord(episodeID: UUID(), eventID: UUID(), snoozeDuration: 60, scheduledAt: Date(), isTest: true)
+        let other = SilentAlarmRecord(episodeID: UUID(), eventID: UUID(), snoozeDuration: 60, scheduledAt: Date(), isTest: true)
+        fixture.defaults.set(try JSONEncoder().encode([test, other]), forKey: "silentCryAlarmRecords")
+        var attempted: [UUID] = []
+        let service = SilentCryAlarmService(defaults: fixture.defaults,
+            activeAlarmIDs: { [other.episodeID, test.episodeID] }, cancelAlarm: {
+                attempted.append($0)
+                throw URLError(.unknown)
+            })
+
+        service.receiveWatchSnooze(WatchCommand(kind: .acknowledge, eventId: test.eventID),
+            eventID: test.eventID, duration: test.snoozeDuration)
+
+        XCTAssertEqual(attempted, [test.episodeID])
         XCTAssertNil(fixture.defaults.object(forKey: "silentCryAlarmMutedUntil"))
     }
 

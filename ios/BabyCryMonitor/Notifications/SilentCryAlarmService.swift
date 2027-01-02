@@ -414,18 +414,26 @@ import UIKit
 
     /// A Snooze tapped on the Watch can be relayed long after the tap, so it counts from then.
     func receiveWatchSnooze(_ command: WatchCommand, eventID: UUID, duration: Double) {
-        switch command.isTest {
-        case false?: snoozeLocally(eventID: eventID, duration: duration, actedAt: command.issuedAt)
-        case true?: cancelTestAlarms()
-        case nil: acknowledgeKnownEvent(eventID, actedAt: command.issuedAt)
+        if command.isTest == false {
+            snoozeLocally(eventID: eventID, duration: duration, actedAt: command.issuedAt)
+            return
         }
-    }
 
-    func acknowledgeKnownEvent(_ eventID: UUID, actedAt: Date? = nil) {
         mergeExtensionAttempts()
-        guard let record = records.first(where: { $0.eventID == eventID }) else { return }
-        guard record.isTest != true else { cancelTestAlarms(); return }
-        snoozeLocally(eventID: eventID, duration: record.snoozeDuration, actedAt: actedAt)
+        guard let record = records.first(where: { $0.eventID == eventID }) else {
+            // Each round of a repeating test has its own event, but its alarm keeps the
+            // event that started it. Stop test alarms the tap could refer to, never a
+            // test alarm scheduled after it.
+            guard command.isTest == true else { return }
+            let ids = Set(records.filter { $0.isTest == true && $0.scheduledAt <= command.issuedAt }.map(\.episodeID))
+            if !ids.isEmpty { cancel(ids, reason: "test_stopped", operation: "cancel_tests") }
+            return
+        }
+        if record.isTest == true {
+            cancel([record.episodeID], reason: "test_stopped", operation: "cancel_tests")
+        } else if command.isTest == nil {
+            snoozeLocally(eventID: eventID, duration: record.snoozeDuration, actedAt: command.issuedAt)
+        }
     }
 
     func flushAcknowledgements(using client: any BackendServing, limit: Int = 2) async {
