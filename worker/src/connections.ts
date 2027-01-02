@@ -51,7 +51,7 @@ export async function flushConnections(env:Env,requestId=crypto.randomUUID()) {
    if(active)await env.DB.prepare("INSERT INTO connection_states(listener_id,state,changed_at) SELECT ?,'online',? WHERE EXISTS(SELECT 1 FROM pairs p JOIN heartbeats h ON h.listener_id=p.listener_id WHERE p.parent_id=? AND p.listener_id=? AND h.received_at=?) ON CONFLICT DO NOTHING").bind(row.listener_id,row.received_at,row.parent_id,row.listener_id,row.received_at).run();
    continue;
   }
-  if(state==='offline')await timelineInsert(env,{parent_id:row.parent_id,listener_id:row.listener_id,created_at:row.pair_created_at},missingHeartbeat(row.received_at,offlineAfter)).run();
+  if(state==='offline')await timelineInsert(env,{parent_id:row.parent_id,listener_id:row.listener_id,created_at:row.pair_created_at},missingHeartbeat(row.received_at,offlineAfter),{currentHeartbeat:row.received_at}).run();
   if(state===row.state&&state!=='offline')continue;
   await env.DB.batch([
    // A stopped notice waits out the grace period (see stoppedNoticeGraceMs).

@@ -647,6 +647,48 @@ describe('connection alerts, readiness and replacement',()=>{
    vi.useRealTimers();
   }
  });
+ it('does not record a stale connection gap when a same-state heartbeat beats the cron insert',async()=>{
+  vi.useFakeTimers({toFake:['Date']});
+  try {
+   const t0=Date.UTC(2026,11,21,10,10,0);
+   vi.setSystemTime(t0);
+   const {parent,listener}=await paired();
+   expect((await call('connection-alerts',parent,{enabled:true,delaySeconds:60})).status).toBe(200);
+   expect((await call('listener/heartbeat',listener,beat(listener))).status).toBe(200);
+   await flushConnections(testEnv);
+
+   vi.setSystemTime(t0+75_000);
+   let release!:()=>void,entered!:()=>void;
+   const gate=new Promise<void>(r=>{release=r;}),ready=new Promise<void>(r=>{entered=r;});
+   const missingID=`missing:${new Date(t0).toISOString()}`;
+   const db=interceptDB(async(sql,args,method,execute)=>{
+    if(sql.startsWith('INSERT INTO timeline_events')&&args[0]===missingID&&method==='run'){entered();await gate;}
+    return execute();
+   });
+   const cron=flushConnections({...testEnv,DB:db});
+   try {
+    expect(await Promise.race([ready.then(()=>true),cron.then(()=>false)])).toBe(true);
+    expect((await call('listener/heartbeat',listener,beat(listener))).status).toBe(200);
+   } finally {
+    release();await cron;
+   }
+
+   async function activity(){
+    const response=await call('timeline',parent,undefined,'GET');
+    expect(response.status).toBe(200);
+    return await response.json() as {lastHeartbeat:string;events:import('../src/timeline').TimelineEvent[]};
+   }
+   const afterCron=await activity();
+   vi.setSystemTime(t0+90_000);
+   expect((await call('listener/heartbeat',listener,beat(listener))).status).toBe(200);
+   const afterNextBeat=await activity();
+   expect(afterCron.lastHeartbeat).toBe(new Date(t0+75_000).toISOString());
+   expect(afterNextBeat.lastHeartbeat).toBe(new Date(t0+90_000).toISOString());
+   expect([afterCron,afterNextBeat].map(page=>page.events.filter(e=>e.kind==='heartbeat_missing'||e.kind==='connection_restored').map(e=>e.id))).toEqual([[],[]]);
+  } finally {
+   vi.useRealTimers();
+  }
+ });
  it('looks for a restored-connection row only after a gap of at least a minute',async()=>{
   const {listener}=await paired();
   await call('listener/heartbeat',listener,beat(listener));
