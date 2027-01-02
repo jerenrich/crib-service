@@ -3071,6 +3071,56 @@ final class AppModelTests: XCTestCase {
         XCTAssertTrue(fixture.model.needsRestart)
         fixture.model.stop()
     }
+    @MainActor func testNurserySoundRestartInStandbyAddsNoTimelineEntries() async throws {
+        let fixture = try Fixture(); await fixture.model.start()
+        try await remoteCommand(false, fixture: fixture)
+        let before = fixture.model.snapshot.timelineEvents.map(\.id)
+        fixture.audio.onStatus?(.recovering("Updating nursery speaker and microphone…"))
+        fixture.time.now = fixture.time.now.addingTimeInterval(0.03)
+        fixture.audio.onStatus?(.active)
+        XCTAssertTrue(fixture.model.standby)
+        fixture.time.now = fixture.time.now.addingTimeInterval(5); await fixture.model.tick()
+        XCTAssertEqual(fixture.model.snapshot.timelineEvents.map(\.id), before)
+        fixture.model.stop()
+    }
+    @MainActor func testLastingStandbyInterruptionIsReportedFromWhenItBegan() async throws {
+        let fixture = try Fixture(); await fixture.model.start()
+        try await remoteCommand(false, fixture: fixture)
+        let known = Set(fixture.model.snapshot.timelineEvents.map(\.id))
+        let lost = fixture.time.now
+        fixture.audio.onStatus?(.recovering("Audio interrupted"))
+        fixture.time.now = lost.addingTimeInterval(3); await fixture.model.tick()
+        let reported = await eventually { await fixture.backend.beats.last?.microphoneActive == false }
+        XCTAssertTrue(reported, "The server must still learn that Standby lost the microphone")
+        fixture.time.now = lost.addingTimeInterval(10)
+        fixture.audio.onStatus?(.active)
+        let added = fixture.model.snapshot.timelineEvents.filter { !known.contains($0.id) }
+        XCTAssertEqual(added.map(\.kind), ["audio_interrupted", "monitoring_paused"])
+        XCTAssertEqual(added.map(\.occurredAt), [lost, lost.addingTimeInterval(10)])
+        fixture.model.stop()
+    }
+    @MainActor func testNurserySoundRestartWhileMonitoringStillEndsAndResumesCoverage() async throws {
+        let fixture = try Fixture(); await fixture.model.start()
+        let known = Set(fixture.model.snapshot.timelineEvents.map(\.id))
+        fixture.audio.onStatus?(.recovering("Updating nursery speaker and microphone…")); fixture.audio.onStatus?(.active)
+        XCTAssertEqual(fixture.model.snapshot.timelineEvents.filter { !known.contains($0.id) }.map(\.kind), ["audio_interrupted", "audio_resumed"])
+        XCTAssertTrue(fixture.model.monitoring)
+        fixture.model.stop()
+    }
+    @MainActor func testSwappingCaregiverRolesIsLoggedOnThisPhone() async throws {
+        let fixture = try Fixture()
+        fixture.model.role = .parent; fixture.model.paired = true
+        let me = UUID(), other = UUID()
+        fixture.model.parentStatus = ParentStatus(paired: true, caregiverDuty: CaregiverDuty(myId: me, primaryId: me, revision: 39, escalationSeconds: 120, caregivers: [
+            .init(id: me, name: "Private", secondaryEnabled: true, phoneRegistered: true, watchRegistered: true),
+            .init(id: other, name: "Private", secondaryEnabled: true, phoneRegistered: true, watchRegistered: true)]), configuration: MonitoringConfiguration())
+        await fixture.model.updateCaregiverDuty(primaryId: other)
+        let lines = fixture.model.log.lines.filter { $0.contains("caregiver_duty phase=") }
+        XCTAssertTrue(lines.first?.hasSuffix("caregiver_duty phase=requested revision=39 primary=other") == true)
+        // The fixture's backend has no caregiver support, so the change fails.
+        XCTAssertTrue(lines.last?.contains("caregiver_duty phase=failed revision=39 primary=other") == true)
+        XCTAssertFalse(lines.contains { $0.contains(other.uuidString.lowercased()) || $0.contains("Private") })
+    }
     @MainActor func testPausingAnOffListenerDoesNotStartItsMicrophone() async throws {
         let fixture = try Fixture()
         try await remoteCommand(false, fixture: fixture)

@@ -135,6 +135,20 @@ describe('connection alerts, readiness and replacement',()=>{
   expect(pushRequests).toHaveLength(1);
   expect(await env.DB.prepare('SELECT attempts,status FROM connection_notices').first()).toMatchObject({attempts:1,status:'pending'});
  });
+ it('checks an idle connection in few database round trips',async()=>{
+  const {listener}=await paired();await call('listener/heartbeat',listener,beat(listener));await flushConnections(testEnv);
+  let trips=0;const count=<T extends object>(target:T):T=>new Proxy(target,{get(object,key){
+   const value=Reflect.get(object,key);if(typeof value!=='function')return value;
+   if(key==='batch')return (...args:unknown[])=>{trips++;return value.apply(object,args);};
+   if(key==='prepare')return (sql:string)=>{const statement=value.call(object,sql);
+    for(const method of ['run','all','first'] as const){const run=statement[method].bind(statement);statement[method]=(...args:unknown[])=>{trips++;return run(...args);};}
+    const bind=statement.bind.bind(statement);statement.bind=(...args:unknown[])=>{const bound=bind(...args);
+     for(const method of ['run','all','first'] as const){const run=bound[method].bind(bound);bound[method]=(...rest:unknown[])=>{trips++;return run(...rest);};}return bound;};
+    return statement;};
+   return value.bind(object);}});
+  await flushConnections({...testEnv,DB:count(testEnv.DB)});
+  expect(trips).toBeLessThanOrEqual(4);
+ });
  it('gives later notices fresh leases after an earlier send takes time',async()=>{
   for(const token of ['ab','cd']){
    const {parent,listener}=await paired();await call('device/push-token',parent,{token:token.repeat(32)});
@@ -5105,6 +5119,34 @@ describe('two caregiver families',()=>{
   expect(Date.parse((await status(partner)).alertsMutedUntil)).toBeGreaterThan(advanced);
   expect((await status(parent)).snoozedBy).toBe(partner.deviceId);
   const before=pushRequests.length;expect(await runReminder(testEnv,parent.deviceId)).toBe(true);expect(pushRequests).toHaveLength(before);
+ });
+ it('keeps the escalation deadline when unanswered crying continues as a new episode',async()=>{
+  const {parent,partner,listener}=await family();await tokens(parent,'a');await tokens(partner,'c');
+  const start=Date.now();vi.spyOn(Date,'now').mockReturnValue(start);
+  const at=(ms:number)=>vi.mocked(Date.now).mockReturnValue(start+ms);
+  const planned=async(id:string)=>JSON.parse((await env.DB.prepare('SELECT caregiver_plan FROM events WHERE event_id=?').bind(id).first<string>('caregiver_plan'))!);
+  const toPartner=()=>pushRequests.filter(p=>p.url.includes('c'.repeat(64))||p.url.includes('d'.repeat(64)));
+  const first=alert(listener);mockPush(200,2);await call('listener/event',listener,first);
+  at(90000);mockPush(200,2);await runReminder(testEnv,parent.deviceId);
+  // Playing a nursery sound restarts the microphone: same cry, new episode.
+  at(95000);const second={...alert(listener),createdAt:new Date(start+95000).toISOString()};
+  mockPush(200,2);await call('listener/event',listener,second);
+  expect((await planned(second.eventId)).started).toBe((await planned(first.eventId)).started);
+  expect(toPartner()).toHaveLength(0);
+  at(121000);mockPush(200,4);await runReminder(testEnv,parent.deviceId);
+  expect(toPartner()).toHaveLength(2);
+ });
+ it.each(['acknowledged','settled','stale'] as const)('starts a new escalation timer after an earlier alert was %s',async(earlier)=>{
+  const {parent,partner,listener}=await family();await tokens(parent,'a');await tokens(partner,'c');
+  const start=Date.now();vi.spyOn(Date,'now').mockReturnValue(start);
+  const first=alert(listener);mockPush(200,2);await call('listener/event',listener,first);
+  const column={acknowledged:'acknowledged_at',settled:'resolved_at',stale:null}[earlier];
+  if(column)await env.DB.prepare(`UPDATE events SET ${column}=? WHERE event_id=?`).bind(new Date(start).toISOString(),first.eventId).run();
+  const later=start+(earlier==='stale'?120000:30000);vi.mocked(Date.now).mockReturnValue(later);
+  const second={...alert(listener),createdAt:new Date(later).toISOString()};
+  mockPush(200,2);await call('listener/event',listener,second);
+  const plan=JSON.parse((await env.DB.prepare('SELECT caregiver_plan FROM events WHERE event_id=?').bind(second.eventId).first<string>('caregiver_plan'))!);
+  expect(plan.started).toBe(later);
  });
  it('honors secondary opt-out immediately, allows a new primary, and revokes only the departing partner',async()=>{
   const {parent,partner,listener}=await family();await tokens(parent,'a');await tokens(partner,'c');

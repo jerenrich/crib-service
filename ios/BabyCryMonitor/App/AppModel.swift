@@ -148,6 +148,10 @@ import UIKit
     @ObservationIgnored private var reregistrationRetryAt: Date?
     @ObservationIgnored private var monitoringFailureQueued = false
     @ObservationIgnored private var recoveringSince: Date?
+    /// Standby lost the microphone at this time and has not reported it yet. Playing
+    /// a nursery sound restarts audio for a moment; that is not an interruption.
+    @ObservationIgnored private var standbyInterruptedAt: Date?
+    private static let briefStandbyInterruption: TimeInterval = 2
     var managingDevice = false
     var changingConnectionAlerts = false
     private(set) var localConnectionWarningEnabled: Bool
@@ -1230,6 +1234,7 @@ import UIKit
             return
         }
         let wasActive = monitoring || recoveringAudio || microphoneActive
+        let wasStandby = standby
         let wasRecovering = recoveringAudio
         let wasMonitoring = monitoring
         let wasOtherAudio = otherAudioPaused
@@ -1248,12 +1253,15 @@ import UIKit
             audioStatus = standby ? "Standby · Microphone on · Cry alerts off" : "Microphone active"
             engine.markMonitoring(monitoring); lastSampleAt = currentTime(); lastHeartbeatAt = .distantPast
             needsRestart = false; error = nil
-            if !wasActive || wasRecovering || monitoring != wasMonitoring {
+            reportStandbyInterruptionIfDue()
+            let uninterruptedStandby = standby && standbyInterruptedAt != nil
+            standbyInterruptedAt = nil
+            if !uninterruptedStandby, !wasActive || wasRecovering || monitoring != wasMonitoring {
                 engine.recordTimeline(standby ? "monitoring_paused" : wasOtherAudio ? "detection_resumed" : wasRecovering ? "audio_resumed" : "monitoring_started", at: currentTime()); persist()
             }
             queueHeartbeat()
         case .stopped:
-            recoveringSince = nil
+            recoveringSince = nil; standbyInterruptedAt = nil
             detectionPaused = false
             audioStatus = "Stopped"
             if wasActive { engine.recordTimeline("monitoring_stopped", at: currentTime()) }
@@ -1264,12 +1272,16 @@ import UIKit
             // Suspend detection so the missing audio never extends an episode.
             recoveringAudio = true; audioStatus = message; needsRestart = false
             if !wasRecovering { recoveringSince = currentTime() }
-            if wasActive && !wasRecovering { engine.recordTimeline("audio_interrupted", at: currentTime()) }
+            if wasStandby { standbyInterruptedAt = currentTime() }
+            else if wasActive && !wasRecovering { engine.recordTimeline("audio_interrupted", at: currentTime()) }
             engine.suspend(); persist()
-            log.record("audio_recovering"); queueHeartbeat()
+            log.record("audio_recovering")
+            // Standby reports a lost microphone only once it lasts; see `tick`.
+            if standbyInterruptedAt == nil { queueHeartbeat() }
         case .failed(let message):
             audioStatus = message
-            if wasActive { engine.recordTimeline("audio_interrupted", at: currentTime()) }
+            if wasActive { engine.recordTimeline("audio_interrupted", at: standbyInterruptedAt ?? currentTime()) }
+            standbyInterruptedAt = nil
             engine.suspend(); persist()
             error = message; needsRestart = true; recoveringSince = nil
             log.record("audio_interrupted")
@@ -1278,7 +1290,7 @@ import UIKit
         case .otherAudio:
             // Keep the microphone (and Standby) as they are; only detection pauses.
             // Heartbeats continue, reporting the reason to servers that accept it.
-            recoveringSince = nil
+            recoveringSince = nil; standbyInterruptedAt = nil
             microphoneActive = true; otherAudioPaused = true
             if !wasOtherAudio { otherAudioSince = currentTime() }
             meter = Array(repeating: -100, count: SoundLevelFrame.barCount); currentDBFS = -100; cryTrack.reset()
@@ -1290,6 +1302,11 @@ import UIKit
             queueHeartbeat()
         }
         synchronizeLiveSound()
+    }
+    private func reportStandbyInterruptionIfDue() {
+        guard let since = standbyInterruptedAt, currentTime().timeIntervalSince(since) >= Self.briefStandbyInterruption else { return }
+        standbyInterruptedAt = nil
+        engine.recordTimeline("audio_interrupted", at: since); persist(); queueHeartbeat()
     }
     private func consume(_ sample: AudioLevelSample) {
         guard sample.isValid else { return }
@@ -1825,6 +1842,7 @@ import UIKit
         guard !managingDevice else { return }
         checkMonitoringControlDeadline()
         renewUnlockWhileOpenWithoutPasscode()
+        reportStandbyInterruptionIfDue()
         scheduleHeartbeatIfDue()
         guard connectivity.available else {
             deliveryStatus = connectivity.checked ? "Internet unavailable. Alerts cannot currently be delivered." : "Checking connectivity…"
@@ -2942,14 +2960,22 @@ extension AppModel {
         changingCaregiverDuty = true; caregiverError = nil
         defer { changingCaregiverDuty = false }
         let revision = environmentRevision
+        // Who receives alerts first is worth a record of its own on this iPhone.
+        let record = { [log] (phase: String, dutyRevision: Int, error: (any Error)?) in
+            log.caregiverDuty(phase: phase, revision: dutyRevision, primaryIsSelf: primaryId.map { $0 == duty.myId },
+                              secondaryEnabled: secondaryEnabled, escalationSeconds: escalationSeconds, error: error)
+        }
+        record("requested", duty.revision, nil)
         do {
             let client = try await registeredClient()
             let confirmed = try await client.updateDuty(DutyUpdate(revision: duty.revision, primaryId: primaryId,
                 caregiverId: caregiverId, secondaryEnabled: secondaryEnabled, escalationSeconds: escalationSeconds))
             guard revision == environmentRevision else { return }
+            record("confirmed", confirmed.revision, nil)
             parentStatus?.caregiverDuty = confirmed
             await refreshParent()
         } catch {
+            record("failed", duty.revision, error)
             guard revision == environmentRevision else { return }
             await refreshParent()
             caregiverError = error.localizedDescription
