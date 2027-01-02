@@ -96,7 +96,9 @@ import Observation
         if let serverHash = snapshot.watchPushTokenHash {
             confirmed = serverHash == tokenHash
         } else {
-            confirmed = snapshot.message == nil && (confirmedTokenHash == nil || confirmedTokenHash == tokenHash)
+            // An older Worker, or a token it cannot read, sends no hash. A message may report a
+            // failed upload, so it blocks a first confirmation but never undoes an earlier one.
+            confirmed = confirmedTokenHash == tokenHash || (confirmedTokenHash == nil && snapshot.message == nil)
         }
         if snapshot.parentMode && snapshot.watchPushRegistered && confirmed {
             confirmedTokenHash = tokenHash

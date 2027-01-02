@@ -85,6 +85,26 @@ final class WatchAlertSetupTests: XCTestCase {
         XCTAssertEqual(setup.phase, .syncing)
     }
 
+    @MainActor func testMessageWithoutHashKeepsConfirmedTokenRegistered() {
+        let setup = WatchAlertSetup()
+        setup.sendRegistration = { _ in true }
+        setup.updateAuthorization(true)
+        setup.receivedToken("abc")
+        var snapshot = WatchSnapshot(parentMode: true, watchPushRegistered: true)
+        setup.accept(snapshot)
+        XCTAssertEqual(setup.phase, .registered)
+
+        snapshot.message = "Alerts resumed."
+        setup.accept(snapshot)
+        XCTAssertEqual(setup.phase, .registered, "A message about something else must not undo a confirmed registration")
+
+        setup.receivedToken("new")
+        snapshot.message = "Watch sync pending."
+        setup.accept(snapshot)
+        XCTAssertEqual(setup.phase, .blocked)
+        XCTAssertEqual(setup.detail, snapshot.message)
+    }
+
     @MainActor func testOnlyMatchingPreviousOrReplacementHashConfirmsCurrentToken() {
         let setup = WatchAlertSetup()
         setup.sendRegistration = { _ in true }
