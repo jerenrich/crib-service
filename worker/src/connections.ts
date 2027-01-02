@@ -31,7 +31,7 @@ export async function connectionPreferences(env:Env,device:Device,value:Record<s
  return {ok:true};
 }
 
-// Cron owns connection health, independently of either app being foregrounded.
+// Cron detects stops and outages; a covering heartbeat records recovery.
 // Atomic transition + unique notice key prevents duplicate notices across cron runs.
 export async function flushConnections(env:Env,requestId=crypto.randomUUID()) {
  const now=Date.now();
