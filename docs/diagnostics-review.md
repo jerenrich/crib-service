@@ -1,5 +1,121 @@
 # Logging and diagnostics review
 
+## Running total for stop-start crying — 24 December 2026
+
+Crying that keeps pausing could stay under the 75% full-window and 80% recent
+rules for as long as it lasted: 5 seconds on and 2 off never alerted. Cry scores
+now also alert when qualifying time adds up to one observation window within
+three (30 seconds within 90), with a qualifying latest score. Windows under
+30 seconds still need 30 within 90; longer ones scale. Volume does not
+use this rule: replayed on the November and December logs, similar volume
+totals added about ten times as many alerts. The window rules are unchanged.
+
+The total survives the quiet reset, but a capture gap clears it, and crying in an
+episode that alerted never counts towards a later total. While an episode
+confirmed this way still adds up, any qualifying score keeps it open; otherwise
+bursts too short to be recent activity would settle it mid-cry.
+
+CSV markers add `running_total_span=3.00`, and classifier alert rows say
+`alert_rule=window` or `alert_rule=running_total`. The calibration lab replays
+runs without the marker with the rule off.
+
+## Full-window coverage lowered to 75% — 24 December 2026
+
+An audible cry of about 2.5 minutes raised no alert. With a 30-second window its
+best full-window coverage was 75% by volume and 77% by cry score, each under the
+80% rule. The full window now needs 75%. The latest five seconds still need 80%
+and a qualifying latest reading, and the detectors still qualify independently.
+A 5-second window is all recent activity, so it still needs 80%. That cry met the
+new volume rule exactly, so a burstier one can still miss. CSV markers record
+`required_fraction=0.75` and add `recent_fraction=0.80`; the calibration lab
+replays earlier runs at the fraction they logged. Older sections below describe
+the policy in effect at their dates.
+
+## Journal retention tiers, control provenance and launch context — 29 November 2026
+
+A review of the logs against recent incident work found five gaps. None of the changes adds audio, payloads, names, addresses or device identities, and none uploads a device log.
+
+**Server journal retention.** The journal's 10,000-row bound spanned about 23 hours in production, although rows are meant to last seven days. Of those rows 93% were fast routine successes (5,131 heartbeats, 2,790 status polls, 1,388 cron completions); only about 690 were anything else, such as alerts, dispatches, monitoring commands and failures. Migration `0021_journal_retention_tiers.sql` replaces the insert trigger:
+
+- A `heartbeat`, `status` or `maintenance` row with outcome `ok` and `elapsed_ms` under 2,000 still leaves once 10,000 newer entries exist.
+- Every other row, including slow and failed heartbeats, stays until the minute cron's seven-day expiry.
+- A hard bound removes any row once 70,000 newer entries exist (about seven days at the current rate), so a cron outage or a failure storm can't grow the table without limit.
+
+At the measured rate this keeps about 5,000 more rows, roughly 5 MB. The worst case is 70,000 rows, reached only if nearly every row for days is a non-routine one. The trigger reads at most 32 rows by primary key per insert. A routine row can outlive its window if the sequence skips more than 32 numbers at exactly that point; the other two bounds still remove it. Apply the migration before or with the Worker deploy; no Worker code depends on it.
+
+**Who made a control request.** `monitoring_commands` rows all end as `applied`, so they can't show which phone paused or resumed. API journal rows for `monitoring`, `settings`, `acknowledge`, `stop_alerts`, `resume_alerts` and `connection_preferences` now carry `details.actor`: `listener`, `owner`, `partner`, or `parent` when no second caregiver has joined. It is a role label like the existing caregiver `member` field, never a device identifier or name. Match a journal row to its command by time:
+
+```sql
+SELECT datetime(recorded_at/1000, 'unixepoch') AS utc, operation, outcome, http_status,
+       json_extract(details, '$.actor') AS actor
+FROM diagnostics
+WHERE operation IN ('monitoring', 'acknowledge', 'stop_alerts', 'resume_alerts', 'settings')
+ORDER BY sequence;
+```
+
+**Monitoring changes in the device logs.** The Listener's `monitoring_started`, `monitoring_paused` and `monitoring_stopped` lines now say where the change came from:
+
+- `source=local` is a tap on the nursery iPhone, `source=remote` a command from a caregiver's iPhone (with its `command_id`), and `source=automatic` a stop nobody asked for.
+- `monitoring_stopped` adds `reason=user|role_change|unpair|pairing_changed|audio_stalled`.
+- `monitoring_command phase=received|applied|not_applied role=listener enabled=… command_id=…` brackets each remote command, so a Start that failed without starting the microphone still leaves lines.
+
+A caregiver's iPhone writes `monitoring_command role=parent` with `phase=requested`, `accepted` (the server stored it), `confirmed` (a fresh heartbeat showed the requested state), `timed_out`, `failed` or `unpaired`. `phase=gated` is an ordinary Start refused near the Listener's restart (see Start gate); the hold sends a normal request. The command UUID is the same in the Parent's lines, the Listener's lines and `monitoring_commands.id`. A request the server rejects logs `failed` and then `timed_out`, because the rejection ends the wait at once.
+
+**Launch, exit and device conditions.** Each launch adds one line after `app_launched`:
+
+`launch_context app_state=active|inactive|background protected_data=… role=… paired=… monitoring_interrupted=… [monitoring_last_observed_at=…] low_power=… thermal=0–3 version=… build=… build_ref=… os=…`
+
+- `app_state=background` is a launch by iOS (a push, a refresh or a relaunch) with nobody opening the app.
+- `monitoring_interrupted=true` means monitoring was on when the previous process last saved its state, and `monitoring_last_observed_at` is that time: the latest moment the old process is known to have been monitoring.
+- `build_ref` is the commit passed as `CRIB_BUILD_REF` when the app was built (see the developer guide). It is `unknown` otherwise. The export header carries it too.
+- `app_terminating` is written when iOS ends the app in an orderly way, which includes closing it in the app switcher. A crash, a memory kill or an iPhone restart leaves no such line, so its absence before the next `app_launched` separates the two.
+- `memory_warning` (at most one line a minute) precedes most memory kills.
+- `thermal_state code=0–3` and `low_power_mode code=0|1` record each change after launch. Heat and Low Power Mode both restrict background work.
+
+**Phantom power event.** After a relaunch on the charger the Listener added "connected to power" to the timeline, because its first battery reading was compared with a default of "not connected". The first reading is now the starting state. The server still records a real change across a relaunch by comparing heartbeats.
+
+Validation: 491 Worker tests and both TypeScript checks pass, including new tests for the three retention rules and the role label. The iOS unit tests cover the new lines, their fixed vocabularies and the once-only command lines. Nothing here is deployed or installed: the migration and Worker need a deploy, and the device lines need a new build on each iPhone. `app_terminating`, `memory_warning` and the thermal and Low Power lines are driven by iOS callbacks that the simulator tests don't trigger, so they are unverified on a device.
+
+## Listener inactivity restart tracking — 29 November 2026
+
+On 28 November at 23:10:18 J14 went offline for 14 minutes. It was iOS's inactivity reboot, not a Crib or Wi-Fi fault: an iPhone that hasn't been unlocked for about 72 hours restarts itself. The system log shows `AppleSEPKeyStore ... notifying user space of inactivity reboot`, then `SpringBoard ... Received device inactivity notification. Rebooting...`. Before the first unlock after a restart the iPhone joins no Wi-Fi (`allowAutoJoinBeforeFirstUnlock FALSE`) and Crib can't launch, so J14 stayed dark until it was unlocked at 23:24:31. Its last unlock was when monitoring was started on it at 25 November 23:09:33. Every pause and resume after that came from the Parent, and the restart came 72 h 45 s later.
+
+Crib now tracks unlocks to predict the restart as the last unlock plus 72 hours. Each line holds only timestamps and fixed tokens:
+
+- `device_unlocked source=observed|foreground predicted_restart_at=… remaining_s=…`. `observed` is iOS's protected-data notification, which also arrives while Crib runs in the background. `foreground` counts only until the process has received a lock or unlock notification: locking J14 with Crib open briefly reports the app active right after the lock. Unlock and lock lines are written on the Listener only.
+- `device_locked predicted_restart_at=… remaining_s=…`
+- `device_active passcode=none opened=1|0 predicted_restart_at=…` on a Listener with no passcode. iOS sends no protected-data notifications there, so the rules above would keep the first foreground for good and warn about an iPhone that is in use. Each time Crib is opened it asks whether a passcode exists (`LAContext.canEvaluatePolicy`, which shows nothing; only a definite "no passcode" counts). Without one, opening Crib always renews the unlock (`opened=1`), and Crib staying on screen renews it once an hour (`opened=0`), checked against the app's real active state. Heartbeats report it as `foreground`. Use of the iPhone outside Crib can't be seen, so the prediction can still be early, and whether iOS restarts an iPhone with no passcode at all is not established.
+- `inactivity_restart_state boot_at=… last_unlock_at=… last_unlock_source=…` at each launch. `boot` means no unlock has been seen since the boot, so the boot time is used as a safe lower bound.
+- `device_booted boot_at=… previous_boot_at=… last_unlock_at=… predicted_restart_at=… prediction_error_s=…` after a restart, where a positive error means the restart came after the prediction.
+
+A missed unlock makes the prediction early, never late. A `foreground` unlock can make it late by however long the iPhone was already unlocked. A new Crib process (after an update, say) keeps a stored unlock that has no later lock for 15 minutes, as the same unlocked session; after that it takes its first foreground as a new unlock, since the stored session has probably ended unseen. Listener heartbeats carry `inactivityRestart` (last unlock, its source and the boot time) once the server advertises `unlock-tracking`. The Worker validates and stores it with the heartbeat; nothing acts on it yet. Verified on J14 on 29 November between 08:35 and 08:41: background Face ID unlocks and locks were all recorded, and the lock-time foreground blip was ignored.
+
+**Warnings and the restart alarm.** The Worker predicts the restart as the last unlock + 72 h, and the warnings treat it as 15 minutes earlier. Each caregiver iPhone sends `X-Crib-Time-Zone`, stored as `devices.time_zone`. Waking hours are 07:30–21:30 in that zone.
+- **When warnings go out.** Every minute, while the Listener is actively monitoring (not paused) and reported a real unlock (`observed` or `foreground`, never `boot`), cron may send each caregiver's iPhone one or two warnings:
+  - a heads-up at the latest waking moment at least 3 h before the deadline and no more than 24 h before it;
+  - a reminder in the last hour, if that falls in waking hours.
+  Nothing is sent in quiet hours, to an iPhone without a stored time zone, or for a Listener that has been silent for over 5 minutes. `restart_warnings` sends each warning once per predicted restart, so a new unlock cancels pending warnings by moving the prediction. A row still `sending` 2 minutes after it was claimed was abandoned mid-send and is sent again (so a push whose result could not be recorded can arrive twice). The heads-up moment is snapped to the start of its minute, so a once-a-minute cron run always falls inside the last waking minute.
+- **How warnings look.** They're `interruption-level: active` banners on the iPhone only (`thread-id listener-restart`, `type listener_restart_warning`), so Sleep Focus can hold them. Diagnostics rows use `operation=restart_warning` with `restart_warning=heads_up|reminder`.
+- **The restart alarm.** If the Listener's last heartbeat came within 20 minutes of its predicted restart, the outage alarm skips the Parent's connection alert delay. It fires once the outage is detected (about 3 minutes), as `listener_disconnected` with `reason: inactivity_restart` and the title "Nursery iPhone restarted".
+- **Test mode.** The Listener's Diagnostics has **Restart warning test**. For 40 minutes its heartbeats report an unlock 71 h 40 min ago, so a reminder arrives within a minute in waking hours. Closing Crib in the app switcher during the test exercises the restart alarm. The real unlock record is untouched, and a relaunch ends the test.
+
+**Start gate.** Status reports `listenerRestartAt`, which is the predicted restart minus the margin; boot placeholders count here. When that's under 18 hours away, the Parent's main screen (and the bedtime setup's last step) shows a red notice, "The nursery iPhone needs unlocking. iOS restarts it around HH:MM. Unlock it first, then start monitoring here.", and Start becomes **Hold to start now, until HH:MM**: a 2-second press-and-hold that sends the normal command. A deadline that has passed still gates, because a wrong prediction is an early one and the restart is still ahead; the notice then says the iPhone may restart at any time and the button reads **Hold to start anyway**. An ordinary Start request in the window is refused and logged as `phase=gated`. The Listener sends a heartbeat as soon as it sees an unlock, so after someone unlocks it the Parent's next status moves the restart days away and the ordinary Start comes back. While monitoring inside the same window, the main screen keeps the notice, with "Unlock it so monitoring doesn't stop then." as its second line. The notice therefore stays put through Start, Pause and a pending command, and the live chart's height doesn't change; only an unlock, or the window opening, adds or removes it.
+
+An earlier build offered "Resume when it's unlocked" (`POST /v1/monitoring/resume-on-unlock`, table `resume_on_unlock`, migrations 0019 and 0022). It was removed in favor of unlocking first; the endpoint now answers 404, and migration 0023 dropped the table.
+
+Pausing is never gated. Starting on the Listener itself needs no gate, because doing so unlocks it.
+
+**At-home reminders.** On every authenticated request except crying-alert uploads, the Worker stores a keyed HMAC of the device's network in `devices.network_v4` or `devices.network_v6` (migration 0020), with the time it was seen. For IPv4 it hashes the address; for IPv6, the /64 prefix. Raw addresses are never stored, and the hash is rewritten at most every 2 minutes unless it changes. A caregiver counts as home when their iPhone and the Listener were both seen on the same network, in either family, within the last 15 minutes.
+- **Home caregivers:** up to 3 reminders (`home:1` to `home:3`, 2 hours apart) from 18 hours before the deadline. The first one, on arrival, says they're on the home Wi-Fi.
+- **Away caregivers:** the timed heads-up only when no caregiver is home. For this, home means seen on the Listener's network within 35 minutes (longer than the 30-minute check-in interval, so a backgrounded app doesn't look away between check-ins), on an iPhone that can be warned: one with a stored time zone and a push token. A sighting older than 15 minutes holds the heads-up back only while the away caregiver will still be in waking hours 20 minutes later, so it can't push the heads-up into quiet hours.
+- **Everyone:** the final-hour reminder.
+All of these stay in waking hours and need monitoring to be on.
+
+When a caregiver's network hasn't been seen for 15 minutes inside that window, cron sends at most one silent check-in push every 30 minutes (`networkCheckIn`, `apns-push-type: background`, priority 5, tracked in `devices.network_check_in_at`). The Parent answers it with one status request. These pushes are logged with `dispatch_source=network_check_in`. Limits:
+- A caregiver on cellular at home looks away, and gets the timed reminders instead.
+- iOS may hold back background pushes, and a force-quit app doesn't receive them.
+- "Home" means the same network, not the nursery.
+
 ## Watch inactive notification presentation — 6 November 2026
 
 Opening a custom Watch notification requests fresh Parent status. The visible
@@ -230,7 +346,7 @@ Caregiver phone and Watch pushes now carry the same validated `diagnosticRef` an
 
 The dispatch collects at most 16 diagnostic observations and begins its journal batch only after APNs attempts, destination receipt writes, and the aggregate outcome have finished or failed. Production attaches that batch to the Worker or Durable Object background lifetime. Direct callers without a background lifetime flush afterward. A slow or failed diagnostic batch cannot consume the lease for a remaining destination. Per-destination `elapsed_ms` is frozen from a monotonic clock before the journal is queued; `recorded_at` remains the persistence time. A functional receipt failure retains the known `push_outcome` with a storage error, without authorizing a replay. Journal loss remains possible during storage outages or process termination and is not proof of failed delivery.
 
-Invite, join, and duty requests use `caregiver_invite`, `caregiver_join`, and `caregiver_duty`. Duty/removal request rows retain bounded revision, role, escalation preference, and repaired-event count where available. Event-scoped `caregiver_routing` rows distinguish initial plan creation, departed-member fallback, family-change retries, missing tokens, disabled secondary delivery, retained receipts, failed eligibility, and claim/lease rejection. Ordinary reminders do not add another plan-creation row when they inherit an existing episode plan. New fields pass through the same strict allowlist and seven-day / 10,000-row journal limits; no migration is needed.
+Invite, join, and duty requests use `caregiver_invite`, `caregiver_join`, and `caregiver_duty`. Duty/removal request rows retain bounded revision, role, escalation preference, and repaired-event count where available. Event-scoped `caregiver_routing` rows distinguish initial plan creation, departed-member fallback, family-change retries, missing tokens, disabled secondary delivery, retained receipts, failed eligibility, and claim/lease rejection. Ordinary reminders do not add another plan-creation row when they inherit an existing episode plan. New fields pass through the same strict allowlist and seven-day / 10,000-row journal limits; no migration is needed. The iPhone that makes a duty change also logs `caregiver_duty phase=requested|confirmed|failed` with the revision and only the changed fields (`primary=self|other`, never a name or device ID), so its log shows which phone asked. The server row's `member` names the caregiver being changed, not necessarily the sender.
 
 Local validation passed 434 Worker tests, both TypeScript checks, and the Worker bundle dry run. Coverage includes HMAC failure/delay, failed and stalled diagnostic writes, API and reminder background lifetimes, frozen durations, receipt-write failure evidence, both caregivers' phone/Watch correlation, retry attempts, routing decisions and private-input exclusion. These logging changes have not been deployed.
 

@@ -15,6 +15,14 @@ export async function latestMonitoringCommand(env:Env,pair:Pair,latency?:Latency
  const row=latency?await latency.read<Command>('reminder_control_ms',statement):await statement.first<Command>();
  return row?monitoringCommandRepresentation(row):null;
 }
+// The latest Stop that was requested but never took effect: the Listener reported
+// failure, or did not confirm before it expired. A later Start does not change
+// that the microphone kept running. Yields the time after which a heartbeat proves
+// it: a Stop can be applied until it expires, so an earlier heartbeat proves nothing.
+// Binds the current time in milliseconds; NULL when the latest Stop applied or may still apply.
+export const unconfirmedStopSQL=(pair='p')=>`(SELECT CASE WHEN m.status='failed' THEN m.created_at WHEN m.status='pending' AND m.expires_at<=? THEN m.expires_at END
+ FROM monitoring_commands m WHERE m.parent_id=${pair}.parent_id AND m.listener_id=${pair}.listener_id AND m.pair_created_at=${pair}.created_at
+ AND m.enabled=0 ORDER BY m.sequence DESC LIMIT 1)`;
 export async function requestMonitoring(env:Env,device:Device,value:Record<string,unknown>) {
  onlyKeys(value,['id','enabled']);const id=uuid(value.id);
  if(typeof value.enabled!=='boolean')throw new APIError(400,'Monitoring must be true or false.');
@@ -31,19 +39,29 @@ export async function requestMonitoring(env:Env,device:Device,value:Record<strin
    AND COALESCE(json_extract(payload,'$.isTest'),0)=0 AND ?=0
    AND EXISTS(SELECT 1 FROM monitoring_commands WHERE id=? AND claim_id=? AND parent_id=? AND listener_id=? AND enabled=0)`)
    .bind(new Date(now).toISOString(),pair.parent_id,pair.listener_id,enabled,id,claim,pair.parent_id,pair.listener_id),
+  // Both caregivers' phones cancel their alarm for a retired alert. If this Stop
+  // never takes effect and the alert resumes, it must be able to request a new one.
+  env.DB.prepare(`DELETE FROM silent_alarm_cycles WHERE listener_id=? AND pair_created_at=?
+   AND EXISTS(SELECT 1 FROM monitoring_commands WHERE id=? AND claim_id=? AND enabled=0)`)
+   .bind(pair.listener_id,pair.created_at,id,claim),
   // Dismiss the last observed heartbeat's outage, even before it becomes stale.
   // This remains effective
   // after an unconfirmed remote Pause expires, without claiming the mic stopped
   // or suppressing an outage after a later heartbeat.
-  env.DB.prepare(`INSERT INTO connection_notices(id,listener_id,parent_id,state,observed_at,created_at,status)
-   SELECT ?,p.listener_id,p.parent_id,'offline',h.received_at,?,'cancelled'
+  env.DB.prepare(`INSERT INTO connection_notices(id,listener_id,parent_id,state,observed_at,created_at,status,dismissed_by_pause)
+   SELECT ?,p.listener_id,p.parent_id,'offline',h.received_at,?,'cancelled',1
    FROM pairs p JOIN heartbeats h ON h.listener_id=p.listener_id
    WHERE p.parent_id=? AND p.listener_id=? AND p.created_at=? AND ?=0
    AND ${coveringHeartbeatSQL()}
    AND EXISTS(SELECT 1 FROM monitoring_commands WHERE id=? AND claim_id=? AND enabled=0)
-   ON CONFLICT(listener_id,state,observed_at) DO UPDATE SET status='cancelled',lease_until=NULL
+   ON CONFLICT(listener_id,state,observed_at) DO UPDATE SET status='cancelled',lease_until=NULL,dismissed_by_pause=1
    WHERE connection_notices.parent_id=excluded.parent_id`)
    .bind(crypto.randomUUID(),now,pair.parent_id,pair.listener_id,pair.created_at,enabled,id,claim),
+  // A later Start asks for cover again, so the dismissed outage may alert as new.
+  // The claim prevents a retried old Start from undoing a newer Pause.
+  env.DB.prepare(`DELETE FROM connection_notices WHERE parent_id=? AND listener_id=? AND state='offline' AND dismissed_by_pause=1
+   AND EXISTS(SELECT 1 FROM monitoring_commands WHERE id=? AND claim_id=? AND enabled=1)`)
+   .bind(pair.parent_id,pair.listener_id,id,claim),
   env.DB.prepare(`UPDATE events SET resolved_at=COALESCE(resolved_at,?)
    WHERE parent_id=? AND listener_id=? AND json_extract(payload,'$.type')='listener_disconnected'
    AND json_extract(payload,'$.cryStartedAt')=(SELECT received_at FROM heartbeats WHERE listener_id=?)
@@ -83,9 +101,11 @@ export async function completeMonitoring(env:Env,device:Device,value:Record<stri
  return {ok:result.meta.changes>0};
 }
 
-/** A heartbeat that should be covered by connection-loss alerts: monitoring, or
- * detection paused for other audio. That pause is not a person's choice, so if
- * the Listener then goes silent, the Parent must still hear about it. */
+/** A heartbeat that should be covered by connection-loss alerts: monitoring,
+ * detection paused for other audio, or an audio interruption the Listener is
+ * recovering from. Neither pause is a person's choice, so if the Listener then
+ * goes silent (iOS usually suspends an interrupted Listener), the Parent must
+ * still hear about it. */
 export const coveringHeartbeatSQL=(alias='h')=>`(json_extract(${alias}.metadata,'$.monitoring')=1 OR json_extract(${alias}.metadata,'$.detectionPaused') IS NOT NULL)`;
 export function coveringHeartbeat(metadata:string):boolean {
  const beat=JSON.parse(metadata) as {monitoring?:boolean;detectionPaused?:string};
@@ -98,8 +118,24 @@ export function coveringHeartbeat(metadata:string):boolean {
 export const monitoringResumedSQL=`json_extract(events.payload,'$.type')='monitoring_failed' AND EXISTS(SELECT 1 FROM heartbeats h
  WHERE h.listener_id=events.listener_id AND json_extract(h.metadata,'$.monitoring')=1
  AND julianday(json_extract(h.metadata,'$.timestamp'))>julianday(json_extract(events.payload,'$.cryStartedAt')))`;
+// A monitoring heartbeat proves the Listener started again after an applied Stop,
+// even when its own Start report is delayed or keeps failing. Record that Start,
+// so the Stop stops suppressing new alerts (and reminders) and the Listener need
+// not hold its outbox indefinitely. A Parent's Stop may be applied any time
+// before it expires, and a heartbeat sent before that could arrive after it, so
+// only a heartbeat received after the Stop's expiry counts. A pending Stop or any
+// newer command is left alone. Alerts recorded before the Stop stay suppressed.
+export function heartbeatStartStatement(env:Env,pair:Pair,now:number) {
+ return env.DB.prepare(`INSERT INTO monitoring_commands(id,claim_id,parent_id,listener_id,pair_created_at,enabled,status,created_at,expires_at)
+  SELECT ?,?,m.parent_id,m.listener_id,m.pair_created_at,1,'applied',?,? FROM monitoring_commands m JOIN pairs p
+  ON p.parent_id=m.parent_id AND p.listener_id=m.listener_id AND p.created_at=m.pair_created_at
+  WHERE m.parent_id=? AND m.listener_id=? AND m.pair_created_at=? AND m.enabled=0 AND m.status='applied' AND m.expires_at<?
+  AND m.sequence=(SELECT MAX(sequence) FROM monitoring_commands WHERE parent_id=m.parent_id AND listener_id=m.listener_id AND pair_created_at=m.pair_created_at)`)
+  .bind(crypto.randomUUID(),crypto.randomUUID(),now,now,pair.parent_id,pair.listener_id,pair.created_at,now);
+}
 // A pending Stop suppresses late uploads; an applied Stop remains in force until
-// either phone starts again. Never claim that this proves the microphone stopped.
+// either phone starts again, or a later monitoring heartbeat records a Start
+// (`heartbeatStartStatement`). Never claim that this proves the microphone stopped.
 export function stoppedMonitoringForSQL(parentID:string,listenerID:string) {
  return `EXISTS(SELECT 1 FROM monitoring_commands m JOIN pairs p
  ON p.parent_id=m.parent_id AND p.listener_id=m.listener_id AND p.created_at=m.pair_created_at

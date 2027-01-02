@@ -3,9 +3,19 @@ import Foundation
 public enum DeviceRole: String, Codable, CaseIterable, Sendable { case listener, parent }
 public struct MonitoringConfiguration: Codable, Equatable, Sendable {
     public static let soundThresholds = Array(stride(from: -60.0, through: -10.0, by: 5.0))
+    /// Observation-window stops offered in Settings. Any 5...3600 second value stays valid.
+    public static let alertDurations: [TimeInterval] = [5, 10, 30, 60, 120, 180, 300, 600]
     public var alertDuration: TimeInterval = 5
-    public static let snoozeDurations: [TimeInterval] = [60, 120, 300, 600, 900]
-    public var snoozeDuration: TimeInterval = 60
+    /// Every whole minute from 1 to 15. The Worker enforces the same set.
+    public static let snoozeDurations: [TimeInterval] = (1...15).map { TimeInterval($0 * 60) }
+    public static let defaultSnoozeDuration: TimeInterval = 300
+    public var snoozeDuration: TimeInterval = defaultSnoozeDuration
+    /// Offered only while a snooze is running, counted from the tap. Not a saved
+    /// setting. The Worker accepts the same set.
+    public static let snoozeExtensions: [TimeInterval] = [600, 900, 1200, 1800]
+    /// The service ends a snooze this long early for a new nursery connection problem.
+    /// The second of slack absorbs date rounding.
+    static func endsEarly(from start: Date, until end: Date) -> Bool { end.timeIntervalSince(start) >= 600 - 1 }
     public var quietResetDuration: TimeInterval = 20
     public static let repeatIntervals: [TimeInterval] = [5, 2]
     public var repeatInterval: TimeInterval? = 5
@@ -19,7 +29,7 @@ public struct MonitoringConfiguration: Codable, Equatable, Sendable {
         alertDuration = try values.decode(TimeInterval.self, forKey: .alertDuration)
         quietResetDuration = try values.decode(TimeInterval.self, forKey: .quietResetDuration)
         absoluteThreshold = try values.decode(Double.self, forKey: .absoluteThreshold)
-        snoozeDuration = try values.decodeIfPresent(TimeInterval.self, forKey: .snoozeDuration) ?? 60
+        snoozeDuration = try values.decodeIfPresent(TimeInterval.self, forKey: .snoozeDuration) ?? Self.defaultSnoozeDuration
         // The server now owns reminders. Migrate the retired Off/15-second/2/5-minute choices.
         let savedRepeat = try values.decodeIfPresent(TimeInterval.self, forKey: .repeatInterval)
         repeatInterval = savedRepeat == 2 ? 2 : 5
@@ -71,6 +81,8 @@ public struct CryEpisode: Identifiable, Codable, Sendable {
     public var alertQueuedAt: Date?
     public var alertSentAt: Date?
     public var lastAlertQueuedAt: Date?
+    /// When the Worker last rejected this episode's alert; spaces out re-alerts.
+    public var alertRejectedAt: Date?
     public var maximumDBFS: Double?
     public var averageDBFS: Double?
     public var sampleCount: Int = 0
@@ -101,6 +113,10 @@ public struct CryAlert: Identifiable, Codable, Equatable, Sendable {
     public var isMonitoringFailure: Bool { type == Self.monitoringFailedType }
     /// Another app or system sound is playing on the Listener, so detection is paused.
     public static let otherAudioReason = "other_audio"
+    /// Heartbeat-only: capture was interrupted (a call, Siri, Find My) or stopped
+    /// without a person's Stop and its stop alert is not yet uploaded. The server
+    /// keeps covering the Listener, so its silence still raises a connection alert.
+    public static let audioInterruptedReason = "audio_interrupted"
     public init(eventId: UUID = UUID(), episodeId: UUID, listenerId: UUID, cryStartedAt: Date, durationSeconds: Double, createdAt: Date, isRepeat: Bool, isTest: Bool? = nil, type: String = "sustained_cry", reason: String? = nil) {
         self.eventId = eventId; self.episodeId = episodeId; self.listenerId = listenerId
         self.type = type; self.cryStartedAt = cryStartedAt; self.durationSeconds = durationSeconds
@@ -108,6 +124,14 @@ public struct CryAlert: Identifiable, Codable, Equatable, Sendable {
         self.isTest = isTest
         self.reason = reason
         self.wireTimestampVersion = 1
+    }
+}
+/// Shared wording for a connection-loss alert. Matches the server's push text.
+public enum ConnectionLossCopy {
+    /// `seconds` is the alert's duration: the Parent's chosen delay (3 minutes on older servers).
+    public static func body(silentFor seconds: Double) -> String {
+        let minutes = max(1, Int((seconds / 60).rounded()))
+        return "No Listener update for at least \(minutes) \(minutes == 1 ? "minute" : "minutes"). Check the nursery phone’s power, internet and monitoring."
     }
 }
 /// Shared wording for a monitoring-stopped alert caused by other audio on the
@@ -139,6 +163,8 @@ public struct SessionSnapshot: Codable, Sendable {
     public var current: CryEpisode?
     public var pending: [PendingAlert] = []
     public var failedAlerts: [FailedAlert] = []
+    /// The latest alert the server accepted, so an older failure stops being shown.
+    public var lastAlertDeliveredAt: Date?
     public var lastObservedAt: Date?
     /// Latest validated audio evidence from either detector. Keep RMS continuity
     /// in lastObservedAt so classifier callbacks cannot disguise missing levels.
@@ -155,8 +181,14 @@ public struct SessionSnapshot: Codable, Sendable {
         if episode.alertSentAt != nil { return .sent }
         return episode.alertQueuedAt == nil ? .notQueued : .acknowledged
     }
+    /// The newest failure, unless a later alert has since been accepted.
+    public var unresolvedFailure: FailedAlert? {
+        guard let failure = failedAlerts.first else { return nil }
+        if let delivered = lastAlertDeliveredAt, delivered >= failure.failedAt { return nil }
+        return failure
+    }
     private enum CodingKeys: String, CodingKey {
-        case configuration, history, current, pending, failedAlerts, lastObservedAt, lastDetectionAt, wasMonitoring, timelineEvents, pendingTimelineIDs, timelineScope
+        case configuration, history, current, pending, failedAlerts, lastAlertDeliveredAt, lastObservedAt, lastDetectionAt, wasMonitoring, timelineEvents, pendingTimelineIDs, timelineScope
     }
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -165,6 +197,7 @@ public struct SessionSnapshot: Codable, Sendable {
         current = try values.decodeIfPresent(CryEpisode.self, forKey: .current)
         pending = try values.decode([PendingAlert].self, forKey: .pending)
         failedAlerts = try values.decodeIfPresent([FailedAlert].self, forKey: .failedAlerts) ?? []
+        lastAlertDeliveredAt = try values.decodeIfPresent(Date.self, forKey: .lastAlertDeliveredAt)
         lastObservedAt = try values.decodeIfPresent(Date.self, forKey: .lastObservedAt)
         lastDetectionAt = try values.decodeIfPresent(Date.self, forKey: .lastDetectionAt)
         wasMonitoring = try values.decode(Bool.self, forKey: .wasMonitoring)

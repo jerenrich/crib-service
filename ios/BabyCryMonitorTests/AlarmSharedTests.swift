@@ -84,6 +84,28 @@ final class AlarmSharedTests: XCTestCase {
         XCTAssertEqual(snapshot().ineligibilityReason(for: request, now: now.addingTimeInterval(61)), .stale)
     }
 
+    func testConnectionProblemThatEndedALongSnoozeStillRaisesTheAlarm() throws {
+        func reason(_ type: String, tapped: Double, length: Double, synced: Double? = nil, serverLength: Double? = nil, pending: Bool = false) throws -> SilentCryAlarmRequest.Rejection? {
+            let request = try XCTUnwrap(SilentCryAlarmRequest(payload: payload(["alarmExtension": true, "type": type]), now: now))
+            let start = now.addingTimeInterval(-tapped)
+            var state = snapshot(pending: pending, muted: start.addingTimeInterval(length), stopped: start)
+            state.acknowledgementsSyncedAt = now.addingTimeInterval(-(synced ?? tapped))
+            state.evidence = serverLength.map { .init(observedAt: now.addingTimeInterval(-30), paired: true, enabled: true, relevance: nil, mutedUntil: start.addingTimeInterval($0)) }
+            return state.ineligibilityReason(for: request, now: now)
+        }
+        for type in ["listener_disconnected", "monitoring_failed"] {
+            XCTAssertNil(try reason(type, tapped: 180, length: 900))
+            XCTAssertNil(try reason(type, tapped: 180, length: 600))
+            XCTAssertEqual(try reason(type, tapped: 180, length: 300), .locallyMuted, "The service keeps a short snooze")
+            XCTAssertNil(try reason(type, tapped: 180, length: 300, serverLength: 1800), "Made longer on the service")
+            XCTAssertEqual(try reason(type, tapped: 180, length: 300, serverLength: 300), .locallyMuted)
+            XCTAssertEqual(try reason(type, tapped: 180, length: 900, synced: 1), .locallyMuted, "Already on its way when the Snooze arrived")
+            XCTAssertEqual(try reason(type, tapped: 180, length: 900, synced: 400), .locallyMuted, "This Snooze has not arrived")
+            XCTAssertEqual(try reason(type, tapped: 180, length: 900, pending: true), .acknowledgementPending)
+        }
+        XCTAssertEqual(try reason("sustained_cry", tapped: 180, length: 900), .locallyMuted)
+    }
+
     func testSnapshotAndJournalRoundTripAndTheJournalIsBounded() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -196,6 +218,14 @@ final class AlarmSharedTests: XCTestCase {
         try Data([0xFF, 0xFE]).write(to: journal.url)
         XCTAssertThrowsError(try journal.append(entries[0]))
         XCTAssertEqual(try Data(contentsOf: journal.url), Data([0xFF, 0xFE]))
+    }
+
+    func testAlarmButtonSaysItSnoozesForTheConfiguredDuration() {
+        XCTAssertEqual(AlarmStopButton.title(isTest: false, snoozeDuration: 60), "Snooze 1 min")
+        XCTAssertEqual(AlarmStopButton.title(isTest: false, snoozeDuration: 900), "Snooze 15 min")
+        XCTAssertEqual(AlarmStopButton.title(isTest: false, snoozeDuration: 10), "Snooze 1 min")
+        XCTAssertEqual(AlarmStopButton.title(isTest: true, snoozeDuration: 300), "Stop test")
+        XCTAssertEqual(AlarmStopButton.systemImageName(isTest: false), "zzz")
     }
 
     #if !canImport(MonitorCore)

@@ -12,6 +12,8 @@ import {eventReference,recordDiagnostic,operationFor} from '../src/diagnostics';
 import {flushConnections} from '../src/connections';
 import {soundFrame} from '../src/live-sound';
 import {reserveAlarmRequest} from '../src/alarm-scheduling';
+import {flushRestartWarnings,dueRestartWarning,headsUpAt,restartClock,validTimeZone,predictedRestartMs,planRestartWarning,presenceFreshnessMs,checkInIntervalMs,heldBackByPresence} from '../src/restart-warnings';
+import {networkPrefix,sameNetwork} from '../src/home-network';
 
 let testEnv:Env;
 const secret=btoa('0123456789abcdef0123456789abcdef');
@@ -25,6 +27,9 @@ async function paired(){
  const parent=device('parent'),listener=device('listener');await register(parent);await register(listener);
  const code=await (await call('pairing/create',parent)).json() as {code:string;expiresAt:string};
  expect((await call('pairing/claim',listener,{code:code.code})).status).toBe(200);
+ // Most outage tests predate the configurable delay and model the original
+ // 3-minute alert. Tests of the 10-minute default reset it explicitly.
+ await env.DB.prepare('UPDATE devices SET connection_alert_delay=180 WHERE id=?').bind(parent.deviceId).run();
  return {parent,listener,code};
 }
 function alert(listener:TestDevice):Alert {
@@ -42,10 +47,12 @@ beforeAll(async()=>{
  testEnv={...env};
 });
 beforeEach(async()=>{
- await env.DB.batch(['resolved_episodes','monitoring_commands','alert_snoozes','timeline_events','diagnostics','connection_notices','connection_states','events','heartbeats','pairs','pairing_codes','devices','rate_limits'].map(table=>env.DB.prepare(`DELETE FROM ${table}`)));
+ await env.DB.batch(['restart_warnings','resolved_episodes','monitoring_commands','alert_snoozes','timeline_events','diagnostics','connection_notices','connection_states','events','heartbeats','pairs','pairing_codes','devices','rate_limits'].map(table=>env.DB.prepare(`DELETE FROM ${table}`)));
  pushResponses=[];pushRequests=[];
  vi.stubGlobal('fetch',vi.fn(async(input:string|URL|Request,init?:RequestInit)=>{
-  const url=String(input);expect(url).toMatch(/^https:\/\/api\.sandbox\.push\.apple\.com\/3\/device\//);
+  // The configured (development) host, or production once after BadDeviceToken.
+  const url=String(input);expect(url).toMatch(/^https:\/\/api\.(sandbox\.)?push\.apple\.com\/3\/device\//);
+  if(!url.includes('sandbox'))expect(pushRequests.at(-1)?.url).toBe(url.replace('api.push','api.sandbox.push'));
   pushRequests.push({url,init});
   const response=pushResponses.shift();if(!response)throw new Error('Unexpected external request');
   if(response instanceof Error)throw response;return response instanceof Response?response:new Response(response.body,{status:response.status,headers:response.headers});
@@ -102,12 +109,19 @@ describe('APNs readiness diagnostics',()=>{
  });
 });
 
+// A stopped notice is held for its grace period (stoppedNoticeGraceMs). Record it,
+// then let the grace period pass, so the next flush may send it.
+async function stoppedNoticeDue(){
+ await flushConnections(testEnv);
+ await env.DB.prepare("UPDATE connection_notices SET next_attempt=0 WHERE state='stopped' AND attempts=0").run();
+}
 describe('connection alerts, readiness and replacement',()=>{
  const beat=(listener:TestDevice,monitoring=true,appliedConfiguration=defaultConfiguration)=>({listenerId:listener.deviceId,timestamp:new Date().toISOString(),monitoring,powerConnected:true,state:'quiet',episodes:[],appliedConfiguration});
  async function stale(){await env.DB.prepare('UPDATE heartbeats SET received_at=?').bind(new Date(Date.now()-240000).toISOString()).run();}
  it('does not let a stale concurrent candidate bypass a newer retry backoff',async()=>{
   const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
   await call('listener/heartbeat',listener,beat(listener));await call('listener/heartbeat',listener,beat(listener,false));
+  await stoppedNoticeDue();
   let entered!:()=>void,release!:()=>void;
   const ready=new Promise<void>(r=>{entered=r;}),gate=new Promise<void>(r=>{release=r;});
   const db=interceptDB(async(sql,_args,method,execute)=>{
@@ -121,12 +135,27 @@ describe('connection alerts, readiness and replacement',()=>{
   expect(pushRequests).toHaveLength(1);
   expect(await env.DB.prepare('SELECT attempts,status FROM connection_notices').first()).toMatchObject({attempts:1,status:'pending'});
  });
+ it('checks an idle connection in few database round trips',async()=>{
+  const {listener}=await paired();await call('listener/heartbeat',listener,beat(listener));await flushConnections(testEnv);
+  let trips=0;const count=<T extends object>(target:T):T=>new Proxy(target,{get(object,key){
+   const value=Reflect.get(object,key);if(typeof value!=='function')return value;
+   if(key==='batch')return (...args:unknown[])=>{trips++;return value.apply(object,args);};
+   if(key==='prepare')return (sql:string)=>{const statement=value.call(object,sql);
+    for(const method of ['run','all','first'] as const){const run=statement[method].bind(statement);statement[method]=(...args:unknown[])=>{trips++;return run(...args);};}
+    const bind=statement.bind.bind(statement);statement.bind=(...args:unknown[])=>{const bound=bind(...args);
+     for(const method of ['run','all','first'] as const){const run=bound[method].bind(bound);bound[method]=(...rest:unknown[])=>{trips++;return run(...rest);};}return bound;};
+    return statement;};
+   return value.bind(object);}});
+  await flushConnections({...testEnv,DB:count(testEnv.DB)});
+  expect(trips).toBeLessThanOrEqual(4);
+ });
  it('gives later notices fresh leases after an earlier send takes time',async()=>{
   for(const token of ['ab','cd']){
    const {parent,listener}=await paired();await call('device/push-token',parent,{token:token.repeat(32)});
    await call('listener/heartbeat',listener,beat(listener));
    await call('listener/heartbeat',listener,beat(listener,false));
   }
+  await stoppedNoticeDue();
   const start=Date.now();vi.spyOn(Date,'now').mockReturnValue(start);
   vi.mocked(fetch).mockImplementation(async(input,init)=>{
    pushRequests.push({url:String(input),init});
@@ -144,6 +173,7 @@ describe('connection alerts, readiness and replacement',()=>{
  it('does not send a connection warning after a claim reply arrives past its lease',async()=>{
   const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
   await call('listener/heartbeat',listener,beat(listener));await call('listener/heartbeat',listener,beat(listener,false));
+  await stoppedNoticeDue();
   const start=Date.now();vi.spyOn(Date,'now').mockReturnValue(start);
   const db=interceptDB(async(sql,_args,method,execute)=>{
    const result=await execute();
@@ -181,7 +211,7 @@ describe('connection alerts, readiness and replacement',()=>{
   await call('device/push-token',parent,{token:'ab'.repeat(32)});
   await call('listener/heartbeat',listener,beat(listener,false));await flushConnections(testEnv);expect(pushRequests).toHaveLength(0);
   await call('listener/heartbeat',listener,beat(listener));
-  await call('listener/heartbeat',listener,beat(listener,false));mockPush();await flushConnections(testEnv);await flushConnections(testEnv);
+  await call('listener/heartbeat',listener,beat(listener,false));await stoppedNoticeDue();mockPush();await flushConnections(testEnv);await flushConnections(testEnv);
   expect(pushRequests).toHaveLength(1);expect(JSON.parse(String(pushRequests[0].init?.body)).connectionState).toBe('stopped');
  });
  it.each(['parent','listener'] as const)('keeps a deliberate Stop/Pause from the %s quiet and warns again after a new Start',async(role)=>{
@@ -192,7 +222,7 @@ describe('connection alerts, readiness and replacement',()=>{
   expect((await call('monitoring',pair[role],{id:crypto.randomUUID(),enabled:false})).status).toBe(200);
   // Even a stale active heartbeat must not generate an outage after Stop.
   await stale();await flushConnections(testEnv);
-  await call('listener/heartbeat',listener,beat(listener,false));
+  await call('listener/heartbeat',listener,beat(listener,false));await stoppedNoticeDue();
   await flushConnections(testEnv);await flushConnections(testEnv);
   expect(pushRequests).toHaveLength(0);
   expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM connection_notices WHERE status<>'cancelled'").first()).toEqual({n:0});
@@ -200,7 +230,7 @@ describe('connection alerts, readiness and replacement',()=>{
   // A later Start supersedes the Stop; an unexpected stop must still warn.
   await call('monitoring',listener,{id:crypto.randomUUID(),enabled:true});
   await call('listener/heartbeat',listener,beat(listener));await flushConnections(testEnv);
-  await call('listener/heartbeat',listener,beat(listener,false));
+  await call('listener/heartbeat',listener,beat(listener,false));await stoppedNoticeDue();
   mockPush(200,2);await flushConnections(testEnv);
   expect(pushRequests).toHaveLength(2);
   expect(JSON.parse(String(pushRequests[0].init?.body)).connectionState).toBe('stopped');
@@ -208,7 +238,7 @@ describe('connection alerts, readiness and replacement',()=>{
  it.each(['parent','listener'] as const)('cancels queued stopped notices after a deliberate Stop/Pause from the %s',async(role)=>{
   const pair=await paired(),{parent,listener}=pair;
   await call('listener/heartbeat',listener,beat(listener));
-  await call('listener/heartbeat',listener,beat(listener,false));
+  await call('listener/heartbeat',listener,beat(listener,false));await stoppedNoticeDue();
   await flushConnections(testEnv);
   expect(await env.DB.prepare('SELECT status FROM connection_notices').first()).toEqual({status:'blocked'});
   await call('monitoring',pair[role],{id:crypto.randomUUID(),enabled:false});
@@ -223,7 +253,7 @@ describe('connection alerts, readiness and replacement',()=>{
  it('rechecks a deliberate Stop before sending a previously selected stopped notice',async()=>{
   const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
   await call('listener/heartbeat',listener,beat(listener));
-  await call('listener/heartbeat',listener,beat(listener,false));
+  await call('listener/heartbeat',listener,beat(listener,false));await stoppedNoticeDue();
   const db=interceptDB(async(sql,_args,method,execute)=>{
    const result=await execute();
    if(sql.startsWith('SELECT n.id FROM connection_notices')&&method==='all'){
@@ -234,6 +264,153 @@ describe('connection alerts, readiness and replacement',()=>{
   await flushConnections({...testEnv,DB:db});
   expect(await env.DB.prepare('SELECT status FROM connection_notices').first()).toEqual({status:'cancelled'});
   expect(pushRequests).toHaveLength(0);
+ });
+ it('keeps a nursery Pause quiet when its heartbeat reaches the server before the Pause report',async()=>{
+  const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
+  await call('listener/heartbeat',listener,beat(listener));await flushConnections(testEnv);
+  // As seen in production (Dec 2026): the stopped heartbeat lands ~0.4 s before the Pause report.
+  await call('listener/heartbeat',listener,beat(listener,false));await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(0);
+  expect(await env.DB.prepare("SELECT status FROM connection_notices WHERE state='stopped'").first()).toEqual({status:'pending'});
+  // The held notice is not shown as a queued alert on the Parent's timeline.
+  const timeline=await (await call('timeline',parent,undefined,'GET')).json() as {events:{kind:string}[]};
+  expect(timeline.events.filter(e=>e.kind==='connection_alert')).toEqual([]);
+  expect((await call('monitoring',listener,{id:crypto.randomUUID(),enabled:false})).status).toBe(200);
+  vi.spyOn(Date,'now').mockReturnValue(Date.now()+16000);
+  await flushConnections(testEnv);await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(0);
+  expect(await env.DB.prepare("SELECT status FROM connection_notices WHERE state='stopped'").first()).toEqual({status:'cancelled'});
+ });
+ it('sends the stopped notice once its grace period passes without a Pause',async()=>{
+  const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
+  await call('listener/heartbeat',listener,beat(listener));await flushConnections(testEnv);
+  await call('listener/heartbeat',listener,beat(listener,false));mockPush();await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(0);
+  vi.spyOn(Date,'now').mockReturnValue(Date.now()+16000);
+  await call('listener/heartbeat',listener,beat(listener,false));
+  await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(1);expect(JSON.parse(String(pushRequests[0].init?.body)).connectionState).toBe('stopped');
+ });
+ it('does not send a recovered stop notice during the grace period of a later stop',async()=>{
+  const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
+  const start=Date.now(),clock=vi.spyOn(Date,'now').mockReturnValue(start);
+  const report=async(offset:number,active:boolean)=>{
+   clock.mockReturnValue(start+offset);
+   expect((await call('listener/heartbeat',listener,beat(listener,active))).status).toBe(200);
+   await flushConnections(testEnv);
+  };
+  await report(0,true);
+  await report(1000,false);
+  const first=await env.DB.prepare("SELECT id FROM connection_notices WHERE state='stopped'").first<string>('id');
+  await report(5000,true);
+  expect(await env.DB.prepare('SELECT status FROM connection_notices WHERE id=?').bind(first).first('status')).toBe('cancelled');
+  await report(10000,false);
+  clock.mockReturnValue(start+17000);
+  await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(0);
+  const timeline=await (await call('timeline',parent,undefined,'GET')).json() as {events:{kind:string}[]};
+  expect(timeline.events.filter(e=>e.kind==='connection_alert')).toEqual([]);
+  expect(await runReminder(testEnv,parent.deviceId)).toBe(false);
+  clock.mockReturnValue(start+26000);
+  mockPush();await flushConnections(testEnv);await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(1);
+  const second=await env.DB.prepare("SELECT id FROM connection_notices WHERE state='stopped' AND status='sent'").first<string>('id');
+  expect(new Headers(pushRequests[0].init?.headers).get('apns-id')).toBe(second);
+  expect(JSON.parse(String(pushRequests[0].init?.body)).connectionState).toBe('stopped');
+  clock.mockReturnValue(start+32000);
+  expect(await runReminder(testEnv,parent.deviceId)).toBe(false);
+  expect(pushRequests).toHaveLength(1);
+ });
+ it('sends a second nursery stop notice when recovery and the stop fall between cron runs',async()=>{
+  const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
+  const start=Date.now(),clock=vi.spyOn(Date,'now').mockReturnValue(start);
+  expect((await call('listener/heartbeat',listener,beat(listener))).status).toBe(200);
+  clock.mockReturnValue(start+1000);
+  expect((await call('listener/heartbeat',listener,beat(listener,false))).status).toBe(200);
+  await flushConnections(testEnv);
+  clock.mockReturnValue(start+17000);
+  mockPush();await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(1);
+
+  clock.mockReturnValue(start+18000);
+  expect((await call('listener/heartbeat',listener,beat(listener))).status).toBe(200);
+  clock.mockReturnValue(start+19000);
+  expect((await call('listener/heartbeat',listener,beat(listener,false))).status).toBe(200);
+  await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(1);
+  clock.mockReturnValue(start+35000);
+  mockPush();await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(2);
+  expect(new Headers(pushRequests[1].init?.headers).get('apns-id')).not.toBe(new Headers(pushRequests[0].init?.headers).get('apns-id'));
+ });
+ it.each(['monitoring','detection pause'] as const)('honors the second nursery stop grace period when %s recovery and the stop fall between cron runs',async(recovery)=>{
+  const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
+  const start=Date.now(),clock=vi.spyOn(Date,'now').mockReturnValue(start);
+  expect((await call('listener/heartbeat',listener,beat(listener))).status).toBe(200);
+  clock.mockReturnValue(start+1000);
+  expect((await call('listener/heartbeat',listener,beat(listener,false))).status).toBe(200);
+  await flushConnections(testEnv);
+  const first=await env.DB.prepare("SELECT id FROM connection_notices WHERE state='stopped'").first<string>('id');
+  expect(first).toEqual(expect.any(String));
+
+  clock.mockReturnValue(start+5000);
+  const covering=recovery==='monitoring'?beat(listener):{...beat(listener,false),microphoneActive:true,detectionPaused:'other_audio'};
+  expect((await call('listener/heartbeat',listener,covering)).status).toBe(200);
+  clock.mockReturnValue(start+10000);
+  expect((await call('listener/heartbeat',listener,beat(listener,false))).status).toBe(200);
+  clock.mockReturnValue(start+17000);
+  mockPush();await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(0);
+  expect(await env.DB.prepare('SELECT status FROM connection_notices WHERE id=?').bind(first).first('status')).toBe('cancelled');
+  clock.mockReturnValue(start+33000);
+  await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(1);
+  expect(new Headers(pushRequests[0].init?.headers).get('apns-id')).not.toBe(first);
+ });
+ it('allows an unexpected nursery stop after a Pause and recovery between cron runs',async()=>{
+  const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
+  const start=Date.now(),clock=vi.spyOn(Date,'now').mockReturnValue(start);
+  expect((await call('listener/heartbeat',listener,beat(listener))).status).toBe(200);
+  clock.mockReturnValue(start+1000);
+  expect((await call('monitoring',listener,{id:crypto.randomUUID(),enabled:false})).status).toBe(200);
+  clock.mockReturnValue(start+2000);
+  expect((await call('listener/heartbeat',listener,beat(listener,false))).status).toBe(200);
+  await flushConnections(testEnv);
+  expect(await env.DB.prepare('SELECT state,dismissed_by_pause FROM connection_notices').all()).toMatchObject({results:[{state:'offline',dismissed_by_pause:1}]});
+  expect(pushRequests).toHaveLength(0);
+
+  clock.mockReturnValue(start+32000);
+  expect((await call('listener/heartbeat',listener,beat(listener))).status).toBe(200);
+  clock.mockReturnValue(start+33000);
+  expect((await call('listener/heartbeat',listener,beat(listener,false))).status).toBe(200);
+  await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(0);
+  clock.mockReturnValue(start+49000);
+  mockPush();await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(1);
+  expect(JSON.parse(String(pushRequests[0].init?.body)).connectionState).toBe('stopped');
+ });
+ it('rechecks the stop transition after claiming a retry for a stopped notice',async()=>{
+  const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
+  await call('listener/heartbeat',listener,beat(listener));await flushConnections(testEnv);
+  await call('listener/heartbeat',listener,beat(listener,false));await stoppedNoticeDue();
+  mockPush(503);await flushConnections(testEnv);
+  const retry=await env.DB.prepare('SELECT id,next_attempt,status FROM connection_notices').first<{id:string;next_attempt:number;status:string}>();
+  expect(retry?.status).toBe('pending');
+  vi.spyOn(Date,'now').mockReturnValue(retry!.next_attempt);
+  const db=interceptDB(async(sql,_args,method,execute)=>{
+   const result=await execute();
+   if(sql.startsWith("UPDATE connection_notices SET status='sending'")&&method==='all'){
+    expect((await call('listener/heartbeat',listener,beat(listener))).status).toBe(200);
+    await flushConnections(testEnv);
+    expect((await call('listener/heartbeat',listener,beat(listener,false))).status).toBe(200);
+    await flushConnections(testEnv);
+   }
+   return result;
+  });
+  await flushConnections({...testEnv,DB:db});
+  expect(await env.DB.prepare('SELECT status,attempts FROM connection_notices WHERE id=?').bind(retry!.id).first()).toEqual({status:'cancelled',attempts:2});
+  expect(pushRequests).toHaveLength(1);
  });
  it('uses scheduled checks to warn both devices after three minutes and shares the crying snooze',async()=>{
   const {parent,listener}=await paired();
@@ -258,6 +435,427 @@ describe('connection alerts, readiness and replacement',()=>{
   expect(content.aps['interruption-level']).toBe('time-sensitive');
   expect((await env.DB.prepare("SELECT status FROM events ORDER BY created_at DESC LIMIT 1").first<{status:string}>())?.status).toBe('sent');
  });
+ it('waits for the chosen connection alert delay, 10 minutes by default',async()=>{
+  const {parent,listener}=await paired();
+  await env.DB.prepare('UPDATE devices SET connection_alert_delay=600 WHERE id=?').bind(parent.deviceId).run();
+  // A newly registered Parent gets the 10-minute default from the migration.
+  const fresh=device('parent');await register(fresh);
+  expect((await env.DB.prepare('SELECT connection_alert_delay FROM devices WHERE id=?').bind(fresh.deviceId).first())?.connection_alert_delay).toBe(600);
+  await call('device/push-token',parent,{token:'ab'.repeat(32)});
+  const status=async()=>(await (await call('listener/status',parent,undefined,'GET')).json() as {connectionAlertDelay:number;connectionAlertsEnabled:boolean});
+  expect((await status()).connectionAlertDelay).toBe(600);
+  const silent=(ms:number)=>env.DB.prepare('UPDATE heartbeats SET received_at=?').bind(new Date(Date.now()-ms).toISOString()).run();
+  await call('listener/heartbeat',listener,beat(listener));await flushConnections(testEnv);
+  // Offline after 3 minutes for status and history, but no wake-up yet.
+  await silent(240000);await flushConnections(testEnv);await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(0);
+  expect((await env.DB.prepare('SELECT state FROM connection_states WHERE listener_id=?').bind(listener.deviceId).first<{state:string}>())?.state).toBe('offline');
+  await silent(599000);await flushConnections(testEnv);expect(pushRequests).toHaveLength(0);
+  await silent(601000);mockPush();await flushConnections(testEnv);await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(1);
+  const content=JSON.parse(String(pushRequests[0].init?.body));
+  expect(content).toMatchObject({type:'listener_disconnected',durationSeconds:600});
+  expect(content.aps.alert.body).toContain('at least 10 minutes');
+ });
+ describe('iOS inactivity restart',()=>{
+  const hours=3600_000,utc=(iso:string)=>Date.parse(iso);
+  // A zone where the real current time is in waking hours, for end-to-end flushes.
+  const awakeZone=(end=21*60+20)=>['UTC','Asia/Tokyo','America/New_York','Asia/Kolkata','Pacific/Auckland','America/Los_Angeles','Europe/Berlin']
+   .find(zone=>{const [h,m]=new Intl.DateTimeFormat('en-GB',{timeZone:zone,hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(new Date()).split(':').map(Number);const t=h*60+m;return t>=7*60+40&&t<end;})!;
+  const unlockedAgo=(restartInMs:number,source='observed')=>({lastUnlockAt:new Date(Date.now()-72*hours+restartInMs).toISOString(),lastUnlockSource:source});
+  it('schedules warnings in waking hours with a 15-minute margin',()=>{
+   const london='Europe/London';
+   // Restart 23:24: heads-up from 20:09 (3 h before 23:09), no reminder in quiet hours.
+   const late=utc('2026-12-01T23:24:00Z');
+   expect(headsUpAt(late-15*60_000,london)).toBe(utc('2026-12-01T20:09:00Z'));
+   expect(dueRestartWarning(utc('2026-12-01T20:08:00Z'),late,london)).toBeNull();
+   expect(dueRestartWarning(utc('2026-12-01T20:10:00Z'),late,london)).toBe('heads_up');
+   expect(dueRestartWarning(utc('2026-12-01T22:30:00Z'),late,london)).toBeNull();
+   expect(restartClock(late,london)).toBe('23:05');
+   // Restart 03:00: the heads-up moves to the end of the previous evening.
+   const night=utc('2026-12-02T03:00:00Z');
+   expect(headsUpAt(night-15*60_000,london)).toBe(utc('2026-12-01T21:25:00Z'));
+   expect(dueRestartWarning(utc('2026-12-01T21:26:00Z'),night,london)).toBe('heads_up');
+   expect(dueRestartWarning(utc('2026-12-02T02:00:00Z'),night,london)).toBeNull();
+   // A deadline off the 5-minute grid (02:04:40): the heads-up starts on a whole
+   // minute, so a once-a-minute cron run falls between it and quiet hours.
+   const offGrid=utc('2026-12-02T02:19:40Z');
+   expect(headsUpAt(offGrid-15*60_000,london)).toBe(utc('2026-12-01T21:29:00Z'));
+   expect(dueRestartWarning(utc('2026-12-01T21:29:00Z'),offGrid,london)).toBe('heads_up');
+   expect(dueRestartWarning(utc('2026-12-01T21:30:00Z'),offGrid,london)).toBeNull();
+   // Restart 10:00: heads-up the evening before, reminder an hour before the deadline.
+   const morning=utc('2026-12-02T10:00:00Z');
+   expect(dueRestartWarning(utc('2026-12-02T07:40:00Z'),morning,london)).toBe('heads_up');
+   expect(dueRestartWarning(utc('2026-12-02T08:46:00Z'),morning,london)).toBe('reminder');
+   expect(dueRestartWarning(utc('2026-12-02T09:46:00Z'),morning,london)).toBeNull();
+   // More than 24 hours ahead: nothing yet. Summer time shifts the local hours.
+   expect(dueRestartWarning(utc('2026-11-30T12:00:00Z'),late,london)).toBeNull();
+   expect(dueRestartWarning(utc('2026-07-01T06:35:00Z'),utc('2026-07-01T08:30:00Z'),london)).toBe('heads_up');
+   expect(dueRestartWarning(utc('2026-07-01T07:20:00Z'),utc('2026-07-01T08:30:00Z'),london)).toBe('reminder');
+   expect(dueRestartWarning(utc('2026-07-01T06:25:00Z'),utc('2026-07-01T08:30:00Z'),london)).toBeNull();
+   expect(validTimeZone('Europe/London')).toBe('Europe/London');
+   for(const zone of ['Mars/Base','','../etc','x'.repeat(65),null])expect(validTimeZone(zone)).toBeNull();
+   expect(predictedRestartMs({lastUnlockAt:'2026-11-25T23:09:33.000Z',lastUnlockSource:'boot'})).toBeNull();
+   expect(predictedRestartMs({lastUnlockAt:'2026-11-25T23:09:33.000Z',lastUnlockSource:'observed'})).toBe(utc('2026-11-28T23:09:33Z'));
+  });
+  it('stores a valid Parent time zone from the request header',async()=>{
+   const {parent}=await paired();
+   const get=(zone:string)=>worker.fetch(new Request('https://monitor.test/v1/listener/status',{headers:{'CF-Connecting-IP':'127.0.0.1','x-crib-time-zone':zone,authorization:`Bearer ${parent.deviceId}.${parent.secret}`}}),testEnv);
+   const zone=async()=>(await env.DB.prepare('SELECT time_zone FROM devices WHERE id=?').bind(parent.deviceId).first<{time_zone:string|null}>())?.time_zone;
+   expect((await get('Europe/London')).status).toBe(200);expect(await zone()).toBe('Europe/London');
+   await get('Not/AZone');expect(await zone()).toBe('Europe/London');
+  });
+  it('warns the caregiver iPhone once, gently, only while monitoring with a known unlock',async()=>{
+   const {parent,listener}=await paired();
+   await call('device/push-token',parent,{token:'ab'.repeat(32)});await call('device/watch-push-token',parent,{token:'cd'.repeat(32)});
+   const zone=awakeZone();
+   await env.DB.prepare('UPDATE devices SET time_zone=? WHERE id=?').bind(zone,parent.deviceId).run();
+   // Paused, a boot placeholder, or no time zone: no warning.
+   await call('listener/heartbeat',listener,{...beat(listener,false),inactivityRestart:unlockedAgo(30*60_000)});await flushRestartWarnings(testEnv);
+   await call('listener/heartbeat',listener,{...beat(listener),inactivityRestart:unlockedAgo(30*60_000,'boot')});await flushRestartWarnings(testEnv);
+   await env.DB.prepare('UPDATE devices SET time_zone=NULL WHERE id=?').bind(parent.deviceId).run();
+   await call('listener/heartbeat',listener,{...beat(listener),inactivityRestart:unlockedAgo(30*60_000)});await flushRestartWarnings(testEnv);
+   expect(pushRequests).toHaveLength(0);
+   await env.DB.prepare('UPDATE devices SET time_zone=? WHERE id=?').bind(zone,parent.deviceId).run();
+   mockPush();await flushRestartWarnings(testEnv);await flushRestartWarnings(testEnv);
+   expect(pushRequests).toHaveLength(1);
+   const content=JSON.parse(String(pushRequests[0].init?.body));
+   expect(content).toMatchObject({type:'listener_restart_warning',aps:{'interruption-level':'active','thread-id':'listener-restart'}});
+   expect(content.aps.alert.title).toMatch(/^Nursery iPhone restarts around \d\d:\d\d$/);
+   expect(new Headers(pushRequests[0].init?.headers).get('apns-topic')).toBe('com.example.BabyCryMonitor');
+   // A fresh unlock predicts a new restart three days away: nothing more to send.
+   await call('listener/heartbeat',listener,{...beat(listener),inactivityRestart:unlockedAgo(72*hours)});await flushRestartWarnings(testEnv);
+   expect(pushRequests).toHaveLength(1);
+  });
+  it('alarms as soon as an outage matches the predicted restart, and says why',async()=>{
+   const {parent,listener}=await paired();
+   await env.DB.prepare('UPDATE devices SET connection_alert_delay=600 WHERE id=?').bind(parent.deviceId).run();
+   await call('device/push-token',parent,{token:'ab'.repeat(32)});
+   await call('listener/heartbeat',listener,{...beat(listener),inactivityRestart:unlockedAgo(60_000)});await flushConnections(testEnv);
+   // Silent for 4 minutes, well inside the 10-minute delay: the restart explains it.
+   await stale();mockPush();await flushConnections(testEnv);await flushConnections(testEnv);
+   expect(pushRequests).toHaveLength(1);
+   const content=JSON.parse(String(pushRequests[0].init?.body));
+   expect(content).toMatchObject({type:'listener_disconnected',reason:'inactivity_restart'});
+   expect(content.aps.alert.title).toBe('Nursery iPhone restarted');
+   expect(content.aps['interruption-level']).toBe('time-sensitive');
+  });
+  it('reports the restart deadline, moved by a fresh unlock, and never resumes by itself',async()=>{
+   const {parent,listener}=await paired();
+   const standby={...beat(listener,false),microphoneActive:true};
+   const status=async()=>await (await call('listener/status',parent,undefined,'GET')).json() as {listenerRestartAt:string|null;resumeOnUnlock?:unknown;monitoringCommand:{enabled:boolean;status:string}|null};
+   const old=unlockedAgo(5*hours);
+   await call('listener/heartbeat',listener,{...standby,inactivityRestart:old});
+   const before=await status();
+   expect(before.listenerRestartAt).toBe(new Date(Date.parse(old.lastUnlockAt)+72*hours-15*60_000).toISOString());
+   expect(before).not.toHaveProperty('resumeOnUnlock');
+   // The Parent starts monitoring itself once the gate lifts; the server keeps no request.
+   expect((await call('monitoring/resume-on-unlock',parent,{enabled:true})).status).toBe(404);
+   expect(await env.DB.prepare("SELECT name FROM sqlite_master WHERE name='resume_on_unlock'").first()).toBeNull();
+   const unlockedAt=new Date().toISOString();
+   await call('listener/heartbeat',listener,{...standby,inactivityRestart:{lastUnlockAt:unlockedAt,lastUnlockSource:'observed'}});
+   const after=await status();
+   expect(after.listenerRestartAt).toBe(new Date(Date.parse(unlockedAt)+72*hours-15*60_000).toISOString());
+   expect(after.monitoringCommand).toBeNull();
+  });
+  it('fingerprints IPv4 addresses and IPv6 /64 networks',()=>{
+   expect(networkPrefix('203.0.113.5')).toEqual({family:'v4',prefix:'203.0.113.5'});
+   expect(networkPrefix('::ffff:203.0.113.5')).toEqual({family:'v4',prefix:'203.0.113.5'});
+   expect(networkPrefix('2001:db8:1:2:aaaa::1')).toEqual({family:'v6',prefix:'2001:0db8:0001:0002'});
+   expect(networkPrefix('2001:DB8:1:2:bbbb:cccc:dddd:eeee')).toEqual({family:'v6',prefix:'2001:0db8:0001:0002'});
+   for(const bad of ['local','999.1.1.1','1:2:3','2001:db8::1::2','12345::1',null])expect(networkPrefix(bad)).toBeNull();
+   const now=Date.now(),seen=now-60_000;
+   const listener={network_v4:'a',network_v4_at:seen,network_v6:'x',network_v6_at:seen};
+   expect(sameNetwork(listener,{network_v4:'b',network_v4_at:seen,network_v6:'x',network_v6_at:seen},now)).toBe(true);
+   expect(sameNetwork(listener,{network_v4:'a',network_v4_at:now-16*60_000,network_v6:null,network_v6_at:null},now)).toBe(false);
+   expect(sameNetwork(listener,{network_v4:'b',network_v4_at:seen,network_v6:null,network_v6_at:null},now)).toBe(false);
+   // Presence, which holds back the away heads-up, outlasts the 30-minute check-in interval.
+   expect(presenceFreshnessMs).toBeGreaterThan(checkInIntervalMs);
+   expect(sameNetwork(listener,{network_v4:'a',network_v4_at:now-31*60_000,network_v6:null,network_v6_at:null},now,presenceFreshnessMs)).toBe(true);
+   expect(sameNetwork(listener,{network_v4:'a',network_v4_at:now-36*60_000,network_v6:null,network_v6_at:null},now,presenceFreshnessMs)).toBe(false);
+   // A sighting that is only probable never holds the heads-up back into quiet hours (21:30).
+   const london='Europe/London';
+   expect(heldBackByPresence(true,true,utc('2026-12-01T21:26:00Z'),london)).toBe(true);
+   expect(heldBackByPresence(false,true,utc('2026-12-01T20:00:00Z'),london)).toBe(true);
+   expect(heldBackByPresence(false,true,utc('2026-12-01T21:26:00Z'),london)).toBe(false);
+   expect(heldBackByPresence(false,false,utc('2026-12-01T20:00:00Z'),london)).toBe(false);
+  });
+  it('reminds caregivers at home up to three times, and the away ones only if nobody is home',()=>{
+   const london='Europe/London',restart=utc('2026-12-01T23:24:00Z');
+   const plan=(at:string,home:boolean,someoneHome:boolean,sent:{kind:string;created_at:number}[]=[])=>planRestartWarning({now:utc(at),restart,timeZone:london,home,someoneHome,sent});
+   const sent=(kind:string,at:string)=>({kind,created_at:utc(at)});
+   expect(plan('2026-12-01T07:00:00Z',true,true)).toBeNull(); // quiet hours
+   expect(plan('2026-12-01T07:40:00Z',true,true)).toBe('home:1'); // arrival, within 18 h
+   expect(plan('2026-12-01T08:40:00Z',true,true,[sent('home:1','2026-12-01T07:40:00Z')])).toBeNull();
+   expect(plan('2026-12-01T09:41:00Z',true,true,[sent('home:1','2026-12-01T07:40:00Z')])).toBe('home:2');
+   expect(plan('2026-12-01T11:42:00Z',true,true,[sent('home:2','2026-12-01T09:41:00Z')])).toBe('home:3');
+   const three=[sent('home:1','2026-12-01T07:40:00Z'),sent('home:2','2026-12-01T09:41:00Z'),sent('home:3','2026-12-01T11:42:00Z')];
+   expect(plan('2026-12-01T18:00:00Z',true,true,three)).toBeNull();
+   expect(plan('2026-11-30T21:00:00Z',true,true)).toBeNull(); // more than 18 h ahead
+   // Away: the heads-up goes out only when nobody is home, once, and not after an at-home reminder.
+   expect(plan('2026-12-01T20:10:00Z',false,false)).toBe('heads_up');
+   expect(plan('2026-12-01T20:10:00Z',false,true)).toBeNull();
+   expect(plan('2026-12-01T20:15:00Z',false,false,[sent('heads_up','2026-12-01T20:10:00Z')])).toBeNull();
+   expect(plan('2026-12-01T20:10:00Z',false,false,[sent('home:1','2026-12-01T07:40:00Z')])).toBeNull();
+   // The final hour reaches everyone, home or not.
+   const morning=utc('2026-12-02T10:00:00Z');
+   for(const [home,someoneHome] of [[true,true],[false,true],[false,false]])
+    expect(planRestartWarning({now:utc('2026-12-02T08:50:00Z'),restart:morning,timeZone:london,home,someoneHome,sent:three})).toBe('reminder');
+  });
+  it('sends the at-home reminder to a caregiver on the Listener network and checks in with one who is not seen',async()=>{
+   const {parent,listener}=await paired();
+   const from=(ip:string,path:string,d:TestDevice,b?:unknown,method='POST')=>worker.fetch(new Request(`https://monitor.test/v1/${path}`,{method,headers:{'content-type':'application/json','CF-Connecting-IP':ip,authorization:`Bearer ${d.deviceId}.${d.secret}`},body:method==='GET'?undefined:JSON.stringify(b??{})}),testEnv);
+   await from('203.0.113.5','device/push-token',parent,{token:'ab'.repeat(32)});
+   await env.DB.prepare('UPDATE devices SET time_zone=? WHERE id=?').bind(awakeZone(),parent.deviceId).run();
+   // Ten hours before the restart: no final-hour reminder, but inside the 18-hour window.
+   await from('203.0.113.5','listener/heartbeat',listener,{...beat(listener),inactivityRestart:unlockedAgo(10*hours)});
+   mockPush();await flushRestartWarnings(testEnv);await flushRestartWarnings(testEnv);
+   expect(pushRequests).toHaveLength(1);
+   const content=JSON.parse(String(pushRequests[0].init?.body));
+   expect(content.aps.alert.body).toContain('home Wi-Fi');
+   expect(content.aps['interruption-level']).toBe('active');
+   // Seen elsewhere long ago: one silent check-in, at most every 30 minutes.
+   await env.DB.prepare('UPDATE devices SET network_v4=?,network_v4_at=?,network_v6=NULL WHERE id=?').bind('elsewhere',Date.now()-60*60_000,parent.deviceId).run();
+   mockPush();await flushRestartWarnings(testEnv);await flushRestartWarnings(testEnv);
+   expect(pushRequests).toHaveLength(2);
+   expect(JSON.parse(String(pushRequests[1].init?.body))).toEqual({aps:{'content-available':1},networkCheckIn:true});
+   const headers=new Headers(pushRequests[1].init?.headers);
+   expect(headers.get('apns-push-type')).toBe('background');expect(headers.get('apns-priority')).toBe('5');
+   // Its status request from home refreshes the network; the next reminder waits 2 hours.
+   await from('203.0.113.5','listener/status',parent,undefined,'GET');
+   await flushRestartWarnings(testEnv);expect(pushRequests).toHaveLength(2);
+  });
+  it('still gives the away caregiver the heads-up when the one at home cannot be warned',async()=>{
+   const {parent,listener}=await paired(),partner=device('parent');await register(partner);
+   const invitation=await (await call('caregivers/invite',parent,{name:'Sam'})).json() as {code:string};
+   expect((await call('caregivers/join',partner,{code:invitation.code,name:'Alex'})).status).toBe(200);
+   const from=(ip:string,path:string,d:TestDevice,b?:unknown,method='POST')=>worker.fetch(new Request(`https://monitor.test/v1/${path}`,{method,headers:{'content-type':'application/json','CF-Connecting-IP':ip,authorization:`Bearer ${d.deviceId}.${d.secret}`},body:method==='GET'?undefined:JSON.stringify(b??{})}),testEnv);
+   // The owner is away. The partner is on the Listener's network with an older
+   // build: no time zone and no push token, so no warning can reach that iPhone.
+   await from('198.51.100.7','device/push-token',parent,{token:'ab'.repeat(32)});
+   await env.DB.prepare('UPDATE devices SET time_zone=? WHERE id=?').bind(awakeZone(),parent.deviceId).run();
+   await from('203.0.113.5','listener/status',partner,undefined,'GET');
+   // Two hours before the deadline: the heads-up is due, the final-hour reminder is not.
+   await from('203.0.113.5','listener/heartbeat',listener,{...beat(listener),inactivityRestart:unlockedAgo(2*hours+15*60_000)});
+   mockPush();await flushRestartWarnings(testEnv);await flushRestartWarnings(testEnv);
+   expect(pushRequests).toHaveLength(1);
+   const alert=JSON.parse(String(pushRequests[0].init?.body)).aps.alert;
+   expect(alert.title).toMatch(/^Unlock the nursery iPhone before \d\d:\d\d$/);
+   expect(alert.body).not.toContain('home Wi-Fi');
+  });
+  async function restartWarningCaregivers(){
+   const {parent,listener}=await paired(),partner=device('parent');await register(partner);
+   const invitation=await (await call('caregivers/invite',parent,{name:'Sam'})).json() as {code:string};
+   expect((await call('caregivers/join',partner,{code:invitation.code,name:'Alex'})).status).toBe(200);
+   const from=(ip:string,path:string,d:TestDevice,body:unknown)=>worker.fetch(new Request(`https://monitor.test/v1/${path}`,{method:'POST',headers:{'content-type':'application/json','CF-Connecting-IP':ip,authorization:`Bearer ${d.deviceId}.${d.secret}`},body:JSON.stringify(body)}),testEnv);
+   const awayToken='ab'.repeat(32),homeToken='cd'.repeat(32),homeIp='203.0.113.5';
+   const registerHomeToken=(token:string)=>from(homeIp,'device/push-token',partner,{token});
+   expect((await from('198.51.100.7','device/push-token',parent,{token:awayToken})).status).toBe(200);
+   expect((await registerHomeToken(homeToken)).status).toBe(200);
+   await env.DB.prepare('UPDATE devices SET time_zone=? WHERE id IN (?,?)').bind(awakeZone(21*60),parent.deviceId,partner.deviceId).run();
+   const unlock=unlockedAgo(2*hours+15*60_000);
+   expect((await from(homeIp,'listener/heartbeat',listener,{...beat(listener),inactivityRestart:unlock})).status).toBe(200);
+   return {listener,partner,awayToken,homeToken,registerHomeToken,restart:new Date(Date.parse(unlock.lastUnlockAt)+72*hours).toISOString(),now:Date.now()};
+  }
+  it.each(['at-home warning','network check-in'])('gives the away caregiver a heads-up after APNs rejects the home token during %s',async(kind)=>{
+   const {partner,awayToken,homeToken,now}=await restartWarningCaregivers();
+   if(kind==='network check-in'){
+    // Past the 15-minute at-home cutoff, but still recent enough to hold back the away warning.
+    await env.DB.prepare('UPDATE devices SET network_v4_at=? WHERE id=?').bind(now-16*60_000,partner.deviceId).run();
+   }
+   pushResponses.push({body:JSON.stringify({reason:'Unregistered'}),status:410});
+   await flushRestartWarnings(testEnv,undefined,now);
+   expect(pushRequests.map(({url})=>url.split('/').at(-1))).toEqual([homeToken]);
+   expect(new Headers(pushRequests[0].init?.headers).get('apns-push-type')).toBe(kind==='at-home warning'?'alert':'background');
+   mockPush();await flushRestartWarnings(testEnv,undefined,now+60_000);
+   expect(pushRequests.map(({url})=>url.split('/').at(-1))).toEqual([homeToken,awayToken]);
+   expect(JSON.parse(String(pushRequests[1].init?.body))).toMatchObject({type:'listener_restart_warning'});
+   expect(JSON.parse(String(pushRequests[1].init?.body)).aps.alert.body).not.toContain('home Wi-Fi');
+  });
+  it.each(['rejected this tick','blocked by an earlier version'])('sends the same at-home warning to a replacement token when %s',async(previous)=>{
+   const {listener,partner,homeToken,registerHomeToken,restart,now}=await restartWarningCaregivers();
+   if(previous==='rejected this tick'){
+    pushResponses.push({body:JSON.stringify({reason:'Unregistered'}),status:410});
+    await flushRestartWarnings(testEnv,undefined,now);
+    expect(pushRequests.map(({url})=>url.split('/').at(-1))).toEqual([homeToken]);
+    expect(JSON.parse(String(pushRequests[0].init?.body)).aps.alert.body).toContain('home Wi-Fi');
+   }else{
+    await env.DB.prepare("INSERT INTO restart_warnings(listener_id,recipient_id,predicted_restart_at,kind,status,created_at) VALUES(?,?,?,'home:1','blocked',?)")
+     .bind(listener.deviceId,partner.deviceId,restart,now).run();
+   }
+   const replacement='ef'.repeat(32);
+   expect((await registerHomeToken(replacement)).status).toBe(200);
+   mockPush();await flushRestartWarnings(testEnv,undefined,now+60_000);
+   expect(pushRequests.at(-1)?.url.split('/').at(-1)).toBe(replacement);
+   expect(JSON.parse(String(pushRequests.at(-1)?.init?.body)).aps.alert.body).toContain('home Wi-Fi');
+   expect((await env.DB.prepare('SELECT kind,status FROM restart_warnings WHERE listener_id=? AND recipient_id=?').bind(listener.deviceId,partner.deviceId).all()).results)
+    .toEqual([{kind:'home:1',status:'sent'}]);
+  });
+  it('sends a warning again when its claim was abandoned mid-send',async()=>{
+   const {parent,listener}=await paired();
+   await call('device/push-token',parent,{token:'ab'.repeat(32)});
+   await env.DB.prepare('UPDATE devices SET time_zone=? WHERE id=?').bind(awakeZone(),parent.deviceId).run();
+   const unlock=unlockedAgo(30*60_000);
+   await call('listener/heartbeat',listener,{...beat(listener),inactivityRestart:unlock});
+   const predicted=new Date(Date.parse(unlock.lastUnlockAt)+72*hours).toISOString();
+   const claim=(createdAt:number)=>env.DB.prepare("INSERT OR REPLACE INTO restart_warnings(listener_id,recipient_id,predicted_restart_at,kind,status,created_at) VALUES(?,?,?,'reminder','sending',?)")
+    .bind(listener.deviceId,parent.deviceId,predicted,createdAt).run();
+   // A send in flight keeps its claim.
+   await claim(Date.now());await flushRestartWarnings(testEnv);
+   expect(pushRequests).toHaveLength(0);
+   // A cron run that died mid-send left this one behind 3 minutes ago.
+   await claim(Date.now()-3*60_000);mockPush();await flushRestartWarnings(testEnv);await flushRestartWarnings(testEnv);
+   expect(pushRequests).toHaveLength(1);
+   expect((await env.DB.prepare('SELECT status FROM restart_warnings WHERE listener_id=?').bind(listener.deviceId).first<{status:string}>())?.status).toBe('sent');
+  });
+  it('keeps the chosen delay for an outage far from the predicted restart',async()=>{
+   const {parent,listener}=await paired();
+   await env.DB.prepare('UPDATE devices SET connection_alert_delay=600 WHERE id=?').bind(parent.deviceId).run();
+   await call('device/push-token',parent,{token:'ab'.repeat(32)});
+   await call('listener/heartbeat',listener,{...beat(listener),inactivityRestart:unlockedAgo(2*hours)});await flushConnections(testEnv);
+   await stale();await flushConnections(testEnv);await flushConnections(testEnv);
+   expect(pushRequests).toHaveLength(0);
+  });
+ });
+ it('validates the delay, keeps the opt-in and detects outages sooner for short delays',async()=>{
+  const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
+  for(const delaySeconds of [0,30,90,1260,60.5,'60',null])expect((await call('connection-alerts',parent,{delaySeconds})).status).toBe(400);
+  const empty=await call('connection-alerts',parent,{});expect(empty.status).toBe(400);
+  expect(JSON.stringify(await empty.json())).toContain('enabled and/or delaySeconds');
+  expect((await call('connection-alerts',listener,{delaySeconds:60})).status).toBe(403);
+  for(const delaySeconds of [1200,60])expect((await call('connection-alerts',parent,{delaySeconds})).status).toBe(200);
+  const status=await (await call('listener/status',parent,undefined,'GET')).json() as {connectionAlertDelay:number;connectionAlertsEnabled:boolean};
+  expect(status).toMatchObject({connectionAlertDelay:60,connectionAlertsEnabled:true});
+  expect((await call('connection-alerts',parent,{enabled:false,delaySeconds:300})).status).toBe(200);
+  expect(await (await call('listener/status',parent,undefined,'GET')).json()).toMatchObject({connectionAlertDelay:300,connectionAlertsEnabled:false});
+  await call('connection-alerts',parent,{enabled:true,delaySeconds:60});
+  await call('listener/heartbeat',listener,beat(listener));await flushConnections(testEnv);
+  await env.DB.prepare('UPDATE heartbeats SET received_at=?').bind(new Date(Date.now()-50000).toISOString()).run();
+  await flushConnections(testEnv);expect(pushRequests).toHaveLength(0);
+  await env.DB.prepare('UPDATE heartbeats SET received_at=?').bind(new Date(Date.now()-61000).toISOString()).run();
+  mockPush();await flushConnections(testEnv);await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(1);
+  expect(JSON.parse(String(pushRequests[0].init?.body)).aps.alert.body).toContain('at least 1 minute.');
+  // The alerted gap is in history from the delay, and closes when updates return.
+  const missing=await env.DB.prepare("SELECT payload FROM timeline_events WHERE kind='heartbeat_missing'").all<{payload:string}>();
+  expect(missing.results).toHaveLength(1);
+  const gap=JSON.parse(missing.results[0].payload) as {occurredAt:string;endAt:string};
+  expect(Date.parse(gap.occurredAt)-Date.parse(gap.endAt)).toBe(60000);
+  await call('listener/heartbeat',listener,beat(listener));
+  expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM timeline_events WHERE kind='connection_restored'").first()).toEqual({n:1});
+ });
+ it('records resumed coverage state after a short recorded connection gap in the same hour',async()=>{
+  vi.useFakeTimers({toFake:['Date']});
+  try {
+   const t0=Date.UTC(2026,11,21,10,10,0);
+   vi.setSystemTime(t0);
+   const {parent,listener}=await paired();
+   await call('connection-alerts',parent,{enabled:true,delaySeconds:60});
+   await call('listener/heartbeat',listener,beat(listener));await flushConnections(testEnv);
+   vi.setSystemTime(t0+75_000);
+   await flushConnections(testEnv);
+   vi.setSystemTime(t0+100_000);
+   await call('listener/heartbeat',listener,beat(listener));
+   vi.setSystemTime(t0+120_000);
+   const page=await (await call('timeline',parent,undefined,'GET')).json() as {events:import('../src/timeline').TimelineEvent[]};
+   const t0ISO=new Date(t0).toISOString(),recoveredISO=new Date(t0+100_000).toISOString();
+   expect(page.events.find(e=>e.kind==='heartbeat_missing')).toMatchObject({occurredAt:new Date(t0+60_000).toISOString(),endAt:t0ISO});
+   expect(page.events.find(e=>e.kind==='connection_restored')).toMatchObject({occurredAt:recoveredISO,endAt:t0ISO});
+   expect(page.events.find(e=>e.kind==='monitoring_observed'&&e.occurredAt===recoveredISO)).toBeDefined();
+   // Detection-paused same-state short gap also records detection_paused_observed on recovery.
+   vi.setSystemTime(t0+200_000);
+   await call('listener/heartbeat',listener,{...beat(listener,false),microphoneActive:true,detectionPaused:'other_audio'});await flushConnections(testEnv);
+   vi.setSystemTime(t0+275_000);
+   await flushConnections(testEnv);
+   vi.setSystemTime(t0+300_000);
+   await call('listener/heartbeat',listener,{...beat(listener,false),microphoneActive:true,detectionPaused:'other_audio'});
+   const pausedPage=await (await call('timeline',parent,undefined,'GET')).json() as {events:import('../src/timeline').TimelineEvent[]};
+   expect(pausedPage.events.find(e=>e.kind==='detection_paused_observed'&&e.occurredAt===new Date(t0+300_000).toISOString())).toBeDefined();
+   // Without a recorded heartbeat_missing (default 3-minute delay), a 100s gap emits neither recovery row nor extra state observation.
+   await call('connection-alerts',parent,{enabled:true,delaySeconds:180});
+   vi.setSystemTime(t0+400_000);
+   await call('listener/heartbeat',listener,beat(listener));await flushConnections(testEnv);
+   vi.setSystemTime(t0+500_000);
+   await call('listener/heartbeat',listener,beat(listener));
+   const quietPage=await (await call('timeline',parent,undefined,'GET')).json() as {events:import('../src/timeline').TimelineEvent[]};
+   expect(quietPage.events.filter(e=>e.occurredAt===new Date(t0+500_000).toISOString())).toHaveLength(0);
+  } finally {
+   vi.useRealTimers();
+  }
+ });
+ it('does not record a stale connection gap when a same-state heartbeat beats the cron insert',async()=>{
+  vi.useFakeTimers({toFake:['Date']});
+  try {
+   const t0=Date.UTC(2026,11,21,10,10,0);
+   vi.setSystemTime(t0);
+   const {parent,listener}=await paired();
+   expect((await call('connection-alerts',parent,{enabled:true,delaySeconds:60})).status).toBe(200);
+   expect((await call('listener/heartbeat',listener,beat(listener))).status).toBe(200);
+   await flushConnections(testEnv);
+
+   vi.setSystemTime(t0+75_000);
+   let release!:()=>void,entered!:()=>void;
+   const gate=new Promise<void>(r=>{release=r;}),ready=new Promise<void>(r=>{entered=r;});
+   const missingID=`missing:${new Date(t0).toISOString()}`;
+   const db=interceptDB(async(sql,args,method,execute)=>{
+    if(sql.startsWith('INSERT INTO timeline_events')&&args[0]===missingID&&method==='run'){entered();await gate;}
+    return execute();
+   });
+   const cron=flushConnections({...testEnv,DB:db});
+   try {
+    expect(await Promise.race([ready.then(()=>true),cron.then(()=>false)])).toBe(true);
+    expect((await call('listener/heartbeat',listener,beat(listener))).status).toBe(200);
+   } finally {
+    release();await cron;
+   }
+
+   async function activity(){
+    const response=await call('timeline',parent,undefined,'GET');
+    expect(response.status).toBe(200);
+    return await response.json() as {lastHeartbeat:string;events:import('../src/timeline').TimelineEvent[]};
+   }
+   const afterCron=await activity();
+   vi.setSystemTime(t0+90_000);
+   expect((await call('listener/heartbeat',listener,beat(listener))).status).toBe(200);
+   const afterNextBeat=await activity();
+   expect(afterCron.lastHeartbeat).toBe(new Date(t0+75_000).toISOString());
+   expect(afterNextBeat.lastHeartbeat).toBe(new Date(t0+90_000).toISOString());
+   expect([afterCron,afterNextBeat].map(page=>page.events.filter(e=>e.kind==='heartbeat_missing'||e.kind==='connection_restored').map(e=>e.id))).toEqual([[],[]]);
+  } finally {
+   vi.useRealTimers();
+  }
+ });
+ it('looks for a restored-connection row only after a gap of at least a minute',async()=>{
+  const {listener}=await paired();
+  await call('listener/heartbeat',listener,beat(listener));
+  const last=new Date(Date.now()-30000).toISOString();
+  await env.DB.prepare('UPDATE heartbeats SET received_at=? WHERE listener_id=?').bind(last,listener.deviceId).run();
+  // Seed a missing row the cron could only record after a minute or more.
+  await env.DB.prepare(`INSERT INTO timeline_events(id,parent_id,listener_id,pair_created_at,kind,occurred_at,payload)
+   SELECT ?,parent_id,listener_id,created_at,'heartbeat_missing',?,'{}' FROM pairs WHERE listener_id=?`).bind(`missing:${last}`,Date.now(),listener.deviceId).run();
+  await call('listener/heartbeat',listener,beat(listener));
+  expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM timeline_events WHERE kind='connection_restored'").first()).toEqual({n:0});
+ });
+ it('keeps a raised outage alerting when the delay is lengthened mid-outage',async()=>{
+  const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
+  expect((await call('connection-alerts',parent,{delaySeconds:60})).status).toBe(200);
+  await call('listener/heartbeat',listener,beat(listener));await flushConnections(testEnv);
+  await env.DB.prepare('UPDATE heartbeats SET received_at=?').bind(new Date(Date.now()-90000).toISOString()).run();
+  mockPush();await flushConnections(testEnv);await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(1);
+  const state=async()=>(await env.DB.prepare('SELECT state FROM connection_states WHERE listener_id=?').bind(listener.deviceId).first<{state:string}>())?.state;
+  expect(await state()).toBe('offline');
+  // Lengthening the delay neither retires the alert nor reports the Listener online.
+  expect((await call('connection-alerts',parent,{delaySeconds:1200})).status).toBe(200);
+  await flushConnections(testEnv);await flushConnections(testEnv);
+  expect(await state()).toBe('offline');
+  const event=await env.DB.prepare("SELECT resolved_at FROM events WHERE json_extract(payload,'$.type')='listener_disconnected'").first<{resolved_at:string|null}>();
+  expect(event?.resolved_at).toBeNull();
+  expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM connection_notices WHERE state='offline' AND status='cancelled'").first()).toEqual({n:0});
+  // A new heartbeat still ends it.
+  await call('listener/heartbeat',listener,beat(listener));
+  expect((await env.DB.prepare("SELECT resolved_at FROM events WHERE json_extract(payload,'$.type')='listener_disconnected'").first<{resolved_at:string|null}>())?.resolved_at).not.toBeNull();
+ });
  it('sends no stopped notice for a detection pause, yet alerts when a paused Listener goes silent',async()=>{
   const {parent,listener}=await paired();await call('connection-alerts',parent,{enabled:true});
   await call('device/push-token',parent,{token:'ab'.repeat(32)});
@@ -274,8 +872,45 @@ describe('connection alerts, readiness and replacement',()=>{
   expect(JSON.parse(String(pushRequests[0].init?.body))).toMatchObject({type:'listener_disconnected',connectionState:'offline'});
   // A real stop still sends the stopped notice.
   await call('listener/heartbeat',listener,beat(listener));await flushConnections(testEnv);
-  await call('listener/heartbeat',listener,beat(listener,false));mockPush();await flushConnections(testEnv);await flushConnections(testEnv);
+  await call('listener/heartbeat',listener,beat(listener,false));await stoppedNoticeDue();mockPush();await flushConnections(testEnv);await flushConnections(testEnv);
   expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM connection_notices WHERE state='stopped'").first()).toEqual({n:1});
+  expect(pushRequests).toHaveLength(2);
+ });
+ it('stores the Listener unlock report used to predict its inactivity restart',async()=>{
+  const {listener}=await paired();
+  const report={lastUnlockAt:'2026-11-25T23:09:20.000Z',lastUnlockSource:'observed',bootAt:'2026-11-21T23:04:00.000Z'};
+  const response=await call('listener/heartbeat',listener,{...beat(listener),inactivityRestart:report});
+  expect(response.status).toBe(200);
+  expect(response.headers.get('x-crib-features')?.split(',')).toContain('unlock-tracking');
+  const row=await env.DB.prepare('SELECT metadata FROM heartbeats WHERE listener_id=?').bind(listener.deviceId).first<{metadata:string}>();
+  expect(JSON.parse(row!.metadata).inactivityRestart).toEqual(report);
+  for(const bad of [{...report,lastUnlockSource:'launch'},{...report,lastUnlockAt:'yesterday'},{...report,extra:1},[report]])
+   expect((await call('listener/heartbeat',listener,{...beat(listener),inactivityRestart:bad})).status).toBe(400);
+  expect((await call('listener/heartbeat',listener,{...beat(listener),inactivityRestart:{lastUnlockAt:report.lastUnlockAt,lastUnlockSource:'boot'}})).status).toBe(200);
+ });
+ it('keeps covering an interrupted Listener that is recovering audio, so its silence still alerts',async()=>{
+  const {parent,listener}=await paired();await call('connection-alerts',parent,{enabled:true});
+  await call('device/push-token',parent,{token:'ab'.repeat(32)});
+  const features=(await call('listener/heartbeat',listener,beat(listener))).headers.get('x-crib-features')?.split(',');
+  expect(features).toEqual(expect.arrayContaining(['detection-pause','audio-interruption','heartbeat-start']));
+  await flushConnections(testEnv);
+  // A phone call on a locked Listener: the microphone is lost while it recovers.
+  const interrupted={...beat(listener,false),microphoneActive:false,detectionPaused:'audio_interrupted'};
+  expect((await call('listener/heartbeat',listener,{...interrupted,microphoneActive:true})).status).toBe(400);
+  expect((await call('listener/heartbeat',listener,{...interrupted,monitoring:true})).status).toBe(400);
+  expect((await call('listener/heartbeat',listener,{...interrupted,microphoneActive:undefined})).status).toBe(400);
+  expect((await call('listener/heartbeat',listener,{...interrupted,detectionPaused:'phone_call'})).status).toBe(400);
+  expect((await call('listener/heartbeat',listener,interrupted)).status).toBe(200);
+  const observed=await (await call('listener/status',parent,undefined,'GET')).json() as {monitoring:boolean;detectionPaused:string|null};
+  expect(observed).toMatchObject({monitoring:false,detectionPaused:'audio_interrupted'});
+  // Not a person's Stop: no stopped notice, and the Listener stays covered.
+  await flushConnections(testEnv);await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(0);
+  expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM connection_notices WHERE state='stopped'").first()).toEqual({n:0});
+  // iOS suspends the interrupted Listener; its silence is a connection loss.
+  await stale();mockPush();await flushConnections(testEnv);await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(1);
+  expect(JSON.parse(String(pushRequests[0].init?.body))).toMatchObject({type:'listener_disconnected',connectionState:'offline'});
  });
  it('does not replay ambiguous health delivery and cancels obsolete outages',async()=>{
   const {parent,listener}=await paired();await call('connection-alerts',parent,{enabled:true});
@@ -299,7 +934,7 @@ describe('connection alerts, readiness and replacement',()=>{
   await call('device/push-token',parent,{token:'ab'.repeat(32)});
   await call('device/watch-push-token',parent,{token:'cd'.repeat(32)});
   await call('listener/heartbeat',listener,beat(listener));
-  if(state==='offline')await stale();else await call('listener/heartbeat',listener,beat(listener,false));
+  if(state==='offline')await stale();else{await call('listener/heartbeat',listener,beat(listener,false));await stoppedNoticeDue();}
   mockPush(200,2);await flushConnections(testEnv);
   expect(pushRequests).toHaveLength(2);
   expect(JSON.parse(String(pushRequests[0].init?.body)).connectionState).toBe(state);
@@ -319,7 +954,11 @@ describe('connection alerts, readiness and replacement',()=>{
   await call('listener/heartbeat',listener,beat(listener));await stale();mockPush(503);
   await flushConnections(testEnv);await env.DB.prepare('UPDATE events SET next_attempt=0').run();mockPush();
   await Promise.all([flushPending(testEnv),flushPending(testEnv)]);expect(pushRequests).toHaveLength(2);
-  expect(pushRequests[0].init?.headers).toEqual(pushRequests[1].init?.headers);
+  // The retry reuses the original identity. Its expiry is computed per send in
+  // whole seconds, so the two sends may straddle a second boundary.
+  const [{'apns-expiration':firstExpiry,...first},{'apns-expiration':retryExpiry,...retry}]=pushRequests.map(r=>r.init?.headers as Record<string,string>);
+  expect(retry).toEqual(first);
+  expect(Math.abs(Number(retryExpiry)-Number(firstExpiry))).toBeLessThanOrEqual(1);
  });
  it('invalidates only the rejected connection destination and never replays the accepted phone warning',async()=>{
   const {parent,listener}=await paired();
@@ -331,7 +970,8 @@ describe('connection alerts, readiness and replacement',()=>{
   });
   await flushConnections(testEnv);
   await env.DB.prepare('UPDATE events SET next_attempt=0').run();await flushPending(testEnv);
-  expect(pushRequests).toHaveLength(2);
+  // The rejected Watch token is also tried once on the other APNs host.
+  expect(pushRequests).toHaveLength(3);
   expect(await env.DB.prepare('SELECT watch_push_token FROM devices WHERE id=?').bind(parent.deviceId).first()).toMatchObject({watch_push_token:null});
   const saved=await env.DB.prepare('SELECT delivery_state FROM events').first<{delivery_state:string}>();
   expect(JSON.parse(saved!.delivery_state)).toEqual({phone:'sent',watch:'blocked'});
@@ -560,6 +1200,116 @@ describe('devices and secure pairing',()=>{
   mockPush();
   expect(await (await call('listener/event',listener,alert(listener))).json()).toEqual({status:'sent'});
  });
+ it('delivers a cry alert whose reported duration disagrees with its timestamps',async()=>{
+  // 24 Nov 2026: the Listener reported the 30-second alert threshold while the
+  // episode had started 20.8 seconds earlier. Rejecting it dropped the alarm.
+  const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});const createdAt=new Date();
+  const event={...alert(listener),cryStartedAt:new Date(createdAt.getTime()-20843).toISOString(),createdAt:createdAt.toISOString(),durationSeconds:30};
+  mockPush();const response=await call('listener/event',listener,event);
+  expect(response.status).toBe(200);expect(await response.json()).toEqual({status:'sent'});expect(pushRequests).toHaveLength(1);
+  const stored=await env.DB.prepare('SELECT payload FROM events WHERE event_id=?').bind(event.eventId).first<{payload:string}>();
+  expect(JSON.parse(stored!.payload).durationSeconds).toBeCloseTo(20.843,3);
+  // A retry of the identical upload is idempotent rather than a metadata conflict.
+  expect((await call('listener/event',listener,event)).status).toBe(200);expect(pushRequests).toHaveLength(1);
+  const diagnostic=await env.DB.prepare("SELECT details FROM diagnostics WHERE operation='alert' AND outcome='ok' ORDER BY sequence LIMIT 1").first<{details:string}>();
+  expect(JSON.parse(diagnostic!.details).alert_duration_corrected_s).toBeCloseTo(9.157,3);
+ });
+ it('accepts an inconsistent alert whose start follows its creation, without backdating it',async()=>{
+  const {listener}=await paired();const createdAt=new Date();
+  const event={...alert(listener),cryStartedAt:new Date(createdAt.getTime()+10000).toISOString(),createdAt:createdAt.toISOString(),durationSeconds:30};
+  expect((await call('listener/event',listener,event)).status).toBe(200);
+  const stored=JSON.parse((await env.DB.prepare('SELECT payload FROM events WHERE event_id=?').bind(event.eventId).first<{payload:string}>())!.payload);
+  expect(stored).toMatchObject({cryStartedAt:createdAt.toISOString(),durationSeconds:0});
+ });
+ it('shows the Parent a rejected alert on its timeline as a failed alert, once per episode',async()=>{
+  const {parent,listener}=await paired();
+  // iOS encodes UUIDs in uppercase; the stored device ID is lowercase.
+  const upper=(id:string)=>id.toUpperCase();
+  const event={...alert(listener),listenerId:upper(listener.deviceId),eventId:upper(crypto.randomUUID()),isRepeat:'no'};
+  const first=await call('listener/event',listener,event);
+  expect(first.status).toBe(400);expect(await first.json()).toMatchObject({code:'alert_invalid'});
+  expect((await call('listener/event',listener,event)).status).toBe(400);
+  // A re-alert for the same episode with a new event ID adds no second row.
+  expect((await call('listener/event',listener,{...event,eventId:crypto.randomUUID()})).status).toBe(400);
+  const stopped={...alert(listener),type:'monitoring_failed',durationSeconds:0,isRepeat:'no'};
+  expect((await call('listener/event',listener,stopped)).status).toBe(400);
+  expect((await call('listener/event',listener,{...alert(listener),isTest:true,isRepeat:'no'})).status).toBe(400);
+  const timeline=await (await call('timeline',parent,undefined,'GET')).json() as {events:{id:string;kind:string;status?:string;episodeID?:string;occurredAt:string}[]};
+  const rejected=timeline.events.filter(e=>e.id.startsWith('rejected:'));
+  // Kinds and status that Parent apps without rejection support still label "Alert delivery failed".
+  expect(rejected).toHaveLength(2);
+  expect(rejected).toEqual(expect.arrayContaining([
+   expect.objectContaining({id:`rejected:${event.episodeId}`,kind:'alert',status:'failed',episodeID:event.episodeId,occurredAt:event.createdAt}),
+   expect.objectContaining({id:`rejected:${stopped.episodeId}`,kind:'connection_alert',status:'failed'})]));
+ });
+ it('removes the rejected row once an alert for that episode is accepted',async()=>{
+  const {parent,listener}=await paired();const event=alert(listener);
+  expect((await call('listener/event',listener,{...event,isRepeat:'no'})).status).toBe(400);
+  expect((await call('listener/event',listener,{...event,eventId:crypto.randomUUID()})).status).toBe(200);
+  const timeline=await (await call('timeline',parent,undefined,'GET')).json() as {events:{id:string}[]};
+  expect(timeline.events.filter(e=>e.id.startsWith('rejected:'))).toHaveLength(0);
+ });
+ it('keeps a rejected alert from an earlier pairing or older than a day off the timeline',async()=>{
+  const {listener}=await paired();
+  const pairedAt=(await env.DB.prepare('SELECT created_at FROM pairs WHERE listener_id=?').bind(listener.deviceId).first<{created_at:number}>())!.created_at;
+  const earlier={...alert(listener),createdAt:new Date(pairedAt-60000).toISOString(),isRepeat:'no'};
+  expect((await call('listener/event',listener,earlier)).status).toBe(400);
+  await env.DB.prepare('UPDATE pairs SET created_at=0 WHERE listener_id=?').bind(listener.deviceId).run();
+  const old={...alert(listener),createdAt:new Date(Date.now()-25*3600000).toISOString(),isRepeat:'no'};
+  expect((await call('listener/event',listener,old)).status).toBe(400);
+  expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM timeline_events WHERE id LIKE 'rejected:%'").first('n')).toBe(0);
+ });
+ it('rejects an unsupported alert type without the terminal code',async()=>{
+  const {listener}=await paired();
+  const response=await call('listener/event',listener,{...alert(listener),type:'future_type'});
+  expect(response.status).toBe(400);expect(await response.json()).toMatchObject({code:'alert_unsupported'});
+ });
+ it('accepts an alert with an unknown field or reason from a newer Listener and records the coercion',async()=>{
+  const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
+  const stopped={...alert(listener),type:'monitoring_failed',durationSeconds:0,reason:'future_reason',futureField:1};
+  stopped.cryStartedAt=stopped.createdAt;
+  mockPush();expect((await call('listener/event',listener,stopped)).status).toBe(200);
+  const stored=JSON.parse((await env.DB.prepare('SELECT payload FROM events WHERE event_id=?').bind(stopped.eventId).first<{payload:string}>())!.payload);
+  expect(stored).not.toHaveProperty('reason');expect(stored).not.toHaveProperty('futureField');
+  const diagnostic=await env.DB.prepare("SELECT details FROM diagnostics WHERE operation='alert' AND outcome='ok' ORDER BY sequence LIMIT 1").first<{details:string}>();
+  expect(JSON.parse(diagnostic!.details)).toMatchObject({alert_ignored_fields:1,alert_reason_ignored:true});
+ });
+ it('stores an old corrected alert as expired instead of ringing the Parent',async()=>{
+  // Builds before 25 Nov retried rejected alerts for days. The cry is long over.
+  const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});const createdAt=new Date(Date.now()-3600000);
+  await env.DB.prepare('UPDATE pairs SET created_at=0 WHERE listener_id=?').bind(listener.deviceId).run();
+  const event={...alert(listener),cryStartedAt:new Date(createdAt.getTime()-20000).toISOString(),createdAt:createdAt.toISOString(),durationSeconds:30};
+  const response=await call('listener/event',listener,event);
+  expect(response.status).toBe(200);expect(await response.json()).toEqual({status:'failed'});expect(pushRequests).toHaveLength(0);
+  expect(await env.DB.prepare('SELECT last_error FROM events WHERE event_id=?').bind(event.eventId).first('last_error')).toBe('expired_event');
+ });
+ it('records when correcting a clamped duration moved the start time',async()=>{
+  const {listener}=await paired();const createdAt=new Date();
+  const event={...alert(listener),cryStartedAt:new Date(createdAt.getTime()+10000).toISOString(),createdAt:createdAt.toISOString(),durationSeconds:0};
+  expect((await call('listener/event',listener,event)).status).toBe(200);
+  const diagnostic=await env.DB.prepare("SELECT details FROM diagnostics WHERE operation='alert' AND outcome='ok' ORDER BY sequence LIMIT 1").first<{details:string}>();
+  expect(JSON.parse(diagnostic!.details)).toMatchObject({alert_duration_corrected_s:0,alert_start_corrected_s:-10});
+ });
+ it('keeps a clamped week-long alert duration consistent with its timestamps',async()=>{
+  const {listener}=await paired();const createdAt=new Date();
+  await env.DB.prepare('UPDATE pairs SET created_at=0 WHERE listener_id=?').bind(listener.deviceId).run();
+  const event={...alert(listener),cryStartedAt:new Date(createdAt.getTime()-8*86400000).toISOString(),createdAt:createdAt.toISOString(),durationSeconds:30};
+  expect((await call('listener/event',listener,event)).status).toBe(200);
+  const stored=JSON.parse((await env.DB.prepare('SELECT payload FROM events WHERE event_id=?').bind(event.eventId).first<{payload:string}>())!.payload);
+  expect(stored.durationSeconds).toBe(604800);
+  expect((Date.parse(stored.createdAt)-Date.parse(stored.cryStartedAt))/1000).toBe(604800);
+ });
+ it('settles a previously rejected outbox alert for a quiet-confirmed episode without notifying',async()=>{
+  // Listeners retried 400-rejected alerts for days. Once accepted, the episode's
+  // quiet tombstone must keep a stale cry from ringing the Parent.
+  // Under 24 hours old, so the expiry guard cannot be what keeps it silent.
+  const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});const createdAt=new Date(Date.now()-2*3600000);
+  const event={...alert(listener),cryStartedAt:new Date(createdAt.getTime()-15000).toISOString(),createdAt:createdAt.toISOString(),durationSeconds:30};
+  await env.DB.prepare('UPDATE pairs SET created_at=? WHERE parent_id=?').bind(createdAt.getTime()-60000,parent.deviceId).run();
+  await env.DB.prepare('INSERT INTO resolved_episodes(parent_id,listener_id,pair_created_at,episode_id,resolved_at) VALUES(?,?,?,?,?)').bind(parent.deviceId,listener.deviceId,createdAt.getTime()-60000,event.episodeId,new Date(createdAt.getTime()+20000).toISOString()).run();
+  const response=await call('listener/event',listener,event);expect(response.status).toBe(200);
+  expect((await response.json() as {status:string}).status).toBe('resolved');expect(pushRequests).toHaveLength(0);
+ });
  it('encrypts APNs tokens at rest and uses distinct random IVs',async()=>{
   const {parent}=await paired();const token='ab'.repeat(32);
   expect((await call('device/push-token',parent,{token})).status).toBe(200);
@@ -686,6 +1436,29 @@ describe('listener metadata and configuration',()=>{
  });
 });
 describe('direct Apple Watch alerts',()=>{
+ it('keeps listener status available when the Watch token was encrypted with an old key',async()=>{
+  const {parent}=await paired();
+  const oldKey=btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))));
+  const encrypted=await encryptToken({...testEnv,TOKEN_ENCRYPTION_KEY:oldKey},'cd'.repeat(32));
+  await env.DB.prepare('UPDATE devices SET watch_push_token=? WHERE id=?').bind(encrypted,parent.deviceId).run();
+  const response=await call('listener/status',parent,undefined,'GET');
+  expect(response.status).toBe(200);
+  expect(await response.json()).toMatchObject({paired:true,watchPushRegistered:true,watchPushTokenHash:null});
+ });
+ it('reports the current Watch token hash and clears it on removal or unpairing',async()=>{
+  const {parent}=await paired(),first='cd'.repeat(32),replacement='ef'.repeat(32);
+  const status=async()=>await (await call('listener/status',parent,undefined,'GET')).json();
+  expect(await status()).toMatchObject({watchPushRegistered:false,watchPushTokenHash:null});
+  expect((await call('device/watch-push-token',parent,{token:first})).status).toBe(200);
+  expect(await status()).toMatchObject({watchPushRegistered:true,watchPushTokenHash:await sha256(first)});
+  expect((await call('device/watch-push-token',parent,{token:replacement})).status).toBe(200);
+  expect(await status()).toMatchObject({watchPushRegistered:true,watchPushTokenHash:await sha256(replacement)});
+  expect((await call('device/watch-push-token',parent,{token:null})).status).toBe(200);
+  expect(await status()).toMatchObject({watchPushRegistered:false,watchPushTokenHash:null});
+  await call('device/watch-push-token',parent,{token:replacement});
+  expect((await call('pairing/remove',parent)).status).toBe(200);
+  expect(await status()).toMatchObject({paired:false,watchPushRegistered:false,watchPushTokenHash:null});
+ });
  it('encrypts the Watch token, restricts registration to parents and supports removal',async()=>{
   const {parent,listener}=await paired();const token='cd'.repeat(32);
   expect((await call('device/watch-push-token',listener,{token})).status).toBe(403);
@@ -723,6 +1496,46 @@ describe('direct Apple Watch alerts',()=>{
   expect(watch.headers.get('apns-collapse-id')).toBe(event.eventId);
   const status=await (await call('listener/status',parent,undefined,'GET')).json() as {alerts:{deliveryTarget:string;deliveryState:unknown}[]};
   expect(status.alerts[0]).toMatchObject({deliveryTarget:'both',deliveryState:{phone:'sent',watch:'sent'}});
+ });
+ it('keeps an unregistered phone blocked after a Watch-only cry and delivers once the phone registers',async()=>{
+  const {parent,listener}=await paired();await call('device/watch-push-token',parent,{token:'cd'.repeat(32)});
+  const event=alert(listener);mockPush();
+  // The Watch push is accepted, but a Watch alone may wake no one: not 'sent'.
+  expect(await (await call('listener/event',listener,event)).json()).toEqual({status:'blocked'});
+  expect(pushRequests).toHaveLength(1);expect(pushRequests[0].url).toContain('cd'.repeat(32));
+  expect(await env.DB.prepare('SELECT status,sent_at,last_error,delivery_state FROM events WHERE event_id=?').bind(event.eventId).first())
+   .toEqual({status:'blocked',sent_at:null,last_error:'partial_delivery',delivery_state:JSON.stringify({phone:'blocked',watch:'sent'})});
+  for(const device of [parent,listener]){
+   const status=await (await call('listener/status',device,undefined,'GET')).json() as {phonePushRegistered:boolean;watchPushRegistered:boolean;alerts:{status:string;deliveryTarget:string;deliveryState:unknown}[]};
+   expect(status).toMatchObject({phonePushRegistered:false,watchPushRegistered:true});
+   expect(status.alerts[0]).toMatchObject({status:'blocked',deliveryTarget:'both',deliveryState:{phone:'blocked',watch:'sent'}});
+  }
+  // Blocked events wait for a token rather than polling every cron tick.
+  await flushPending(testEnv);expect(pushRequests).toHaveLength(1);
+  await call('device/push-token',parent,{token:'ab'.repeat(32)});mockPush();await flushPending(testEnv);
+  expect(pushRequests).toHaveLength(2);expect(pushRequests[1].url).toContain('ab'.repeat(32));
+  expect(await env.DB.prepare('SELECT status,delivery_state FROM events WHERE event_id=?').bind(event.eventId).first())
+   .toEqual({status:'sent',delivery_state:JSON.stringify({phone:'sent',watch:'sent'})});
+ });
+ it('blocks the phone on the next reminder after Apple unregisters the phone token',async()=>{
+  const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
+  await call('device/watch-push-token',parent,{token:'cd'.repeat(32)});
+  vi.mocked(fetch).mockImplementation(async(input,init)=>{
+   pushRequests.push({url:String(input),init});
+   return String(input).includes('ab'.repeat(32))?new Response(JSON.stringify({reason:'Unregistered'}),{status:410}):new Response(null,{status:200});
+  });
+  const event=alert(listener);expect(await (await call('listener/event',listener,event)).json()).toEqual({status:'blocked'});
+  expect(await env.DB.prepare('SELECT push_token FROM devices WHERE id=?').bind(parent.deviceId).first()).toEqual({push_token:null});
+  vi.spyOn(Date,'now').mockReturnValue(Date.now()+10000);await runReminder(testEnv,parent.deviceId);
+  const repeat=await env.DB.prepare('SELECT status,delivery_state FROM events WHERE reminder_of=?').bind(event.eventId).first();
+  expect(repeat).toEqual({status:'blocked',delivery_state:JSON.stringify({phone:'blocked',watch:'sent'})});
+  expect(pushRequests.filter(r=>r.url.includes('ab'.repeat(32)))).toHaveLength(1);
+ });
+ it('keeps a phone-only Parent on the single-target path',async()=>{
+  const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
+  const event=alert(listener);mockPush();
+  expect(await (await call('listener/event',listener,event)).json()).toEqual({status:'sent'});
+  expect(await env.DB.prepare('SELECT push_target,delivery_state FROM events WHERE event_id=?').bind(event.eventId).first()).toEqual({push_target:'phone',delivery_state:null});
  });
  it('keeps an accepted phone alert on the phone when a Watch registers later',async()=>{
   const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
@@ -1062,15 +1875,45 @@ describe('APNs and durable idempotent alerts',()=>{
   const {parent,listener}=await paired();
   await call('device/push-token',parent,{token:'ab'.repeat(32)});
   const event=alert(listener);
-  pushResponses.push(new Response(JSON.stringify({reason:'BadDeviceToken'}),{status:400}));
+  // Both APNs environments reject it, so the token really is invalid.
+  for(let i=0;i<2;i++)pushResponses.push(new Response(JSON.stringify({reason:'BadDeviceToken'}),{status:400}));
   expect(await (await call('listener/event',listener,event)).json()).toEqual({status:'blocked'});
   const saved=await env.DB.prepare('SELECT push_token FROM devices WHERE id=?').bind(parent.deviceId).first<{push_token:string|null}>();
   expect(saved?.push_token).toBeNull();
-  await flushPending(testEnv);expect(pushRequests).toHaveLength(1);
+  await flushPending(testEnv);expect(pushRequests).toHaveLength(2);
   await call('device/push-token',parent,{token:'cd'.repeat(32)});mockPush();
   await flushPending(testEnv);
-  expect(pushRequests).toHaveLength(2);
-  expect(pushRequests[1].url).toContain('cd'.repeat(32));
+  expect(pushRequests).toHaveLength(3);
+  expect(pushRequests[2].url).toContain('cd'.repeat(32));
+ });
+ it('delivers on the other APNs environment instead of deleting a mismatched token',async()=>{
+  const {parent,listener}=await paired();
+  await call('device/push-token',parent,{token:'ab'.repeat(32)});
+  const event=alert(listener);
+  // A production-signed app's token sent to the configured development host.
+  pushResponses.push(new Response(JSON.stringify({reason:'BadDeviceToken'}),{status:400}));mockPush();
+  expect(await (await call('listener/event',listener,event)).json()).toEqual({status:'sent'});
+  expect(pushRequests.map(r=>new URL(r.url).host)).toEqual(['api.sandbox.push.apple.com','api.push.apple.com']);
+  // Same request identity on both hosts.
+  expect(new Headers(pushRequests[0].init?.headers).get('apns-id')).toBe(new Headers(pushRequests[1].init?.headers).get('apns-id'));
+  expect(pushRequests[0].init?.body).toBe(pushRequests[1].init?.body);
+  expect((await env.DB.prepare('SELECT push_token FROM devices WHERE id=?').bind(parent.deviceId).first<{push_token:string|null}>())?.push_token).not.toBeNull();
+  const row=await env.DB.prepare("SELECT outcome,details FROM diagnostics WHERE operation='dispatch'").first<{outcome:string;details:string}>();
+  expect(row?.outcome).toBe('sent');
+  const details=JSON.parse(row!.details);
+  expect(details).toMatchObject({apns_environment:'production',apns_environment_fallback:true});expect(details.apns_reason).toBeUndefined();
+ });
+ it.each([
+  ['Unregistered',410,1,'blocked'],
+  ['other host refuses the signing key',400,2,'blocked'],
+ ] as const)('does not use the other APNs environment to override %s',async(reason,status,requests,result)=>{
+  const {parent,listener}=await paired();
+  await call('device/push-token',parent,{token:'ab'.repeat(32)});
+  pushResponses.push(new Response(JSON.stringify({reason:reason==='Unregistered'?'Unregistered':'BadDeviceToken'}),{status}));
+  if(requests===2)pushResponses.push(new Response(JSON.stringify({reason:'InvalidProviderToken'}),{status:403}));
+  expect(await (await call('listener/event',listener,alert(listener))).json()).toEqual({status:result});
+  expect(pushRequests).toHaveLength(requests);
+  expect((await env.DB.prepare('SELECT push_token FROM devices WHERE id=?').bind(parent.deviceId).first<{push_token:string|null}>())?.push_token).toBeNull();
  });
  it('does not dispatch acknowledged blocked alerts after a token upload or client retry',async()=>{
   const {parent,listener}=await paired();const event=alert(listener);
@@ -1206,6 +2049,27 @@ describe('private operational diagnostics',()=>{
   await recordDiagnostic(testEnv,{requestId:crypto.randomUUID(),operation:'status',stage:'handler',outcome:'ok',started:Date.now()});
   expect((await env.DB.prepare('SELECT sequence FROM diagnostics').all()).results).toHaveLength(1);
  });
+ it('keeps alert, failure and slow rows after routine successes leave the journal',async()=>{
+  const write=(operation:'heartbeat'|'status'|'maintenance'|'dispatch'|'monitoring',outcome:'ok'|'sent'|'rejected',elapsedMS=5)=>
+   recordDiagnostic(testEnv,{requestId:crypto.randomUUID(),operation,stage:'handler',outcome,started:Date.now(),elapsedMS});
+  const kept=async()=>(await env.DB.prepare('SELECT operation,outcome,elapsed_ms FROM diagnostics ORDER BY sequence').all()).results;
+  const advance=async(by:number)=>{
+   const last=await env.DB.prepare("SELECT seq FROM sqlite_sequence WHERE name='diagnostics'").first<{seq:number}>();
+   await env.DB.prepare("UPDATE sqlite_sequence SET seq=? WHERE name='diagnostics'").bind(last!.seq+by).run();
+  };
+  await write('heartbeat','ok');await write('maintenance','ok');await write('status','ok');
+  await write('dispatch','sent');await write('monitoring','ok');await write('status','rejected');await write('heartbeat','ok',2500);
+  // All seven rows are at least 10,000 entries old once this insert lands.
+  await advance(10000);await write('status','ok');
+  expect(await kept()).toEqual([
+   {operation:'dispatch',outcome:'sent',elapsed_ms:5},{operation:'monitoring',outcome:'ok',elapsed_ms:5},
+   {operation:'status',outcome:'rejected',elapsed_ms:5},{operation:'heartbeat',outcome:'ok',elapsed_ms:2500},
+   {operation:'status',outcome:'ok',elapsed_ms:5}
+  ]);
+  // The hard bound still applies to every row when cron cannot expire them.
+  await advance(70000);await write('dispatch','sent');
+  expect(await kept()).toEqual([{operation:'dispatch',outcome:'sent',elapsed_ms:5}]);
+ });
 });
 
 describe('configurable reminders and acknowledgement mute',()=>{
@@ -1276,6 +2140,26 @@ describe('configurable reminders and acknowledgement mute',()=>{
   const next=await runInDurableObject(stub,async(_instance,state)=>state.storage.getAlarm());
   expect(next).toBeGreaterThan(Date.now());expect(next).toBeLessThanOrEqual(Date.now()+5000);
  });
+ it('shows a new cry silenced by a snooze on the timeline instead of hiding it',async()=>{
+  const {parent,listener,event}=await ready();
+  expect((await call('alert/acknowledge',parent,{eventId:event.eventId})).status).toBe(200);
+  advance(30);const next={...alert(listener),cryStartedAt:new Date(Date.now()-30000).toISOString(),createdAt:new Date(Date.now()).toISOString(),durationSeconds:30};
+  expect((await call('listener/event',listener,next)).status).toBe(200);expect(pushRequests).toHaveLength(1);
+  const timeline=await (await call('timeline',parent,undefined,'GET')).json() as {events:{kind:string;episodeID?:string;status?:string}[]};
+  expect(timeline.events.filter(e=>e.kind==='alert').map(e=>[e.episodeID,e.status])).toEqual(expect.arrayContaining([[event.episodeId,'sent'],[next.episodeId,'silenced']]));
+ });
+ it('repeats on schedule when the previous send died mid-dispatch with an expired lease',async()=>{
+  const {parent,listener,event}=await ready();await heartbeat(listener,event,'crying');
+  // A worker that crashed after claiming leaves the row 'sending' until the cron sweep.
+  await env.DB.prepare("UPDATE events SET status='sending',lease_until=? WHERE event_id=?").bind(Date.now()-1,event.eventId).run();
+  advance(5);mockPush();await runReminder(testEnv,parent.deviceId);
+  expect(pushRequests).toHaveLength(2);
+  expect(JSON.parse(String(pushRequests[1].init?.body)).episodeId).toBe(event.episodeId);
+  // A live lease still holds repeats back, so a send in progress is never doubled.
+  const latest=await env.DB.prepare('SELECT event_id FROM events WHERE reminder_of IS NOT NULL ORDER BY created_at DESC LIMIT 1').first<{event_id:string}>();
+  await env.DB.prepare("UPDATE events SET status='sending',lease_until=? WHERE event_id=?").bind(Date.now()+30000,latest!.event_id).run();
+  advance(5);await runReminder(testEnv,parent.deviceId);expect(pushRequests).toHaveLength(2);
+ });
  it('sends nothing before 5 seconds, then repeats even when the Listener is quiet',async()=>{
   const {parent,listener,event}=await ready();await heartbeat(listener,event,'quiet');
   advance(4);await runReminder(testEnv,parent.deviceId);expect(pushRequests).toHaveLength(1);
@@ -1284,7 +2168,7 @@ describe('configurable reminders and acknowledgement mute',()=>{
   expect(reminder.eventId).not.toBe(event.eventId);expect(reminder.episodeId).toBe(event.episodeId);
   expect(reminder.aps.alert.title).toBe('Repeat alert · Check on baby');expect(reminder.aps.alert.body).toContain('Settings');
   const headers=pushRequests[1].init?.headers as Record<string,string>;
-  expect(Number(headers['apns-expiration'])).toBe(Math.floor(Date.now()/1000)+15);
+  expect(Number(headers['apns-expiration'])).toBe(Math.floor(Date.now()/1000)+3600);
   expect(headers['apns-collapse-id']).toBe(reminder.eventId);
   advance(5);mockPush();await runReminder(testEnv,parent.deviceId);expect(pushRequests).toHaveLength(3);
   const later=JSON.parse(String(pushRequests[2].init?.body));
@@ -1298,11 +2182,11 @@ describe('configurable reminders and acknowledgement mute',()=>{
   await Promise.all([runReminder(testEnv,parent.deviceId),runReminder(testEnv,parent.deviceId)]);
   expect(pushRequests).toHaveLength(2);
  });
- it('acknowledges all crying alerts and idempotent retries do not extend the one-minute default',async()=>{
+ it('acknowledges all crying alerts and idempotent retries do not extend the five-minute default',async()=>{
   const {parent,listener,event}=await ready();
   expect((await call('alert/acknowledge',parent,{eventId:event.eventId})).status).toBe(200);
   const mute=await env.DB.prepare('SELECT alerts_muted_until FROM devices WHERE id=?').bind(parent.deviceId).first<{alerts_muted_until:number}>();
-  expect(mute!.alerts_muted_until-Date.now()).toBeGreaterThan(59000);
+  expect(mute!.alerts_muted_until-Date.now()).toBeGreaterThan(299000);
   advance(15);await runReminder(testEnv,parent.deviceId);
   const later={...alert(listener),cryStartedAt:new Date(Date.now()-300000).toISOString(),createdAt:new Date(Date.now()).toISOString()};
   expect(await (await call('listener/event',listener,later)).json()).toEqual({status:'acknowledged'});
@@ -1344,6 +2228,49 @@ describe('configurable reminders and acknowledgement mute',()=>{
   const unchanged=await (await call('listener/status',parent,undefined,'GET')).json() as {alertsMutedUntil:string};
   expect(unchanged.alertsMutedUntil).toBe(status.alertsMutedUntil);
  });
+ it.each(['expired','failed'] as const)('resumes crying alerts after a Parent Pause that %s without taking effect',async(kind)=>{
+  const {parent,listener,event}=await ready(),id=crypto.randomUUID();
+  expect((await call('monitoring',parent,{id,enabled:false})).status).toBe(200);
+  advance(5);await heartbeat(listener,event);
+  expect(await runReminder(testEnv,parent.deviceId)).toBe(false);expect(pushRequests).toHaveLength(1);
+  if(kind==='failed')expect((await call('monitoring/complete',listener,{id,succeeded:false})).status).toBe(200);
+  else{
+   advance(26);
+   // The last update predates expiry, so it cannot prove the Pause never happened.
+   expect(await runReminder(testEnv,parent.deviceId)).toBe(false);expect(pushRequests).toHaveLength(1);
+  }
+  // A later Start does not hide that the microphone kept running.
+  if(kind==='expired')await call('monitoring',parent,{id:crypto.randomUUID(),enabled:true});
+  const reminders=env.ALERT_REMINDERS.getByName(parent.deviceId);
+  await runInDurableObject(reminders,async(_instance,state)=>state.storage.deleteAlarm());
+  advance(1);await heartbeat(listener,event);
+  // The heartbeat itself restarts the reminder loop that the Pause ended.
+  expect(await runInDurableObject(reminders,async(_instance,state)=>state.storage.getAlarm())).not.toBeNull();
+  mockPush();expect(await runReminder(testEnv,parent.deviceId)).toBe(true);expect(pushRequests).toHaveLength(2);
+ });
+ it('stays quiet after an unconfirmed Pause once crying ends or alerts are stopped',async()=>{
+  const {parent,listener,event}=await ready();
+  await call('monitoring',parent,{id:crypto.randomUUID(),enabled:false});advance(31);
+  await heartbeat(listener,event,'quiet');expect(await runReminder(testEnv,parent.deviceId)).toBe(false);
+  await heartbeat(listener,event);
+  expect((await call('alert/stop',parent,{eventIds:[event.eventId]})).status).toBe(200);
+  expect(await runReminder(testEnv,parent.deviceId)).toBe(false);expect(pushRequests).toHaveLength(1);
+ });
+ it('stays quiet after an applied Pause',async()=>{
+  const {parent,listener,event}=await ready(),id=crypto.randomUUID();
+  await call('monitoring',parent,{id,enabled:false});
+  expect((await call('monitoring/complete',listener,{id,succeeded:true})).status).toBe(200);
+  advance(20);await heartbeat(listener,event);
+  expect(await runReminder(testEnv,parent.deviceId)).toBe(false);expect(pushRequests).toHaveLength(1);
+ });
+ it('lets a Pause request a fresh silent alarm if the alert later resumes',async()=>{
+  const {parent,listener,event}=await ready();
+  const pair=await env.DB.prepare('SELECT created_at FROM pairs WHERE parent_id=?').bind(parent.deviceId).first<{created_at:number}>();
+  await env.DB.prepare(`INSERT INTO silent_alarm_cycles(parent_id,episode_id,listener_id,pair_created_at,cycle_at,cycle_id,first_requested_at,last_requested_at,request_count,request_claim_id,request_event_ids,confirmed_at)
+   VALUES(?,?,?,?,0,?,?,?,1,?,json_array(?),?)`).bind(parent.deviceId,event.episodeId,listener.deviceId,pair!.created_at,crypto.randomUUID(),Date.now(),Date.now(),crypto.randomUUID(),event.eventId,Date.now()).run();
+  await call('monitoring',parent,{id:crypto.randomUUID(),enabled:false});
+  expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM silent_alarm_cycles').first('n')).toBe(0);
+ });
  it('does not restart reminders when monitoring stopped during a snooze',async()=>{
   const {parent,listener,event}=await ready();await call('alert/acknowledge',parent,{eventId:event.eventId});
   const status=await (await call('listener/status',parent,undefined,'GET')).json() as {alertsMutedUntil:string};
@@ -1380,13 +2307,13 @@ describe('configurable reminders and acknowledgement mute',()=>{
   const {parent,listener,event}=await ready();await call('alert/acknowledge',parent,{eventId:event.eventId});
   const created=Date.now()+30000;
   const queued={...alert(listener),createdAt:new Date(created).toISOString(),cryStartedAt:new Date(created-300000).toISOString()};
-  advance(61);
+  advance(301);
   expect(await (await call('listener/event',listener,queued)).json()).toEqual({status:'acknowledged'});
   expect(pushRequests).toHaveLength(1);
  });
- it('resumes an ongoing crying episode after the one-minute default and permits another acknowledgement',async()=>{
+ it('resumes an ongoing crying episode after the five-minute default and permits another acknowledgement',async()=>{
   const {parent,listener,event}=await ready();await call('alert/acknowledge',parent,{eventId:event.eventId});
-  advance(59);await heartbeat(listener,event);await runReminder(testEnv,parent.deviceId);expect(pushRequests).toHaveLength(1);
+  advance(299);await heartbeat(listener,event);await runReminder(testEnv,parent.deviceId);expect(pushRequests).toHaveLength(1);
   advance(2);await heartbeat(listener,event);mockPush();await runReminder(testEnv,parent.deviceId);
   expect(pushRequests).toHaveLength(2);
   const reminder=JSON.parse(String(pushRequests[1].init?.body));
@@ -1395,7 +2322,7 @@ describe('configurable reminders and acknowledgement mute',()=>{
  });
  it('stops after the mute if quiet, stale, or unpaired',async()=>{
   const {parent,listener,event}=await ready();await call('alert/acknowledge',parent,{eventId:event.eventId});
-  advance(61);expect(await runReminder(testEnv,parent.deviceId)).toBe(false);
+  advance(301);expect(await runReminder(testEnv,parent.deviceId)).toBe(false);
   await heartbeat(listener,event,'quiet');expect(await runReminder(testEnv,parent.deviceId)).toBe(false);
   await call('pairing/remove',parent);expect(await runReminder(testEnv,parent.deviceId)).toBe(false);
   expect(pushRequests).toHaveLength(1);
@@ -1420,7 +2347,7 @@ describe('configurable reminders and acknowledgement mute',()=>{
  });
  it('does not acknowledge new alerts when retrying an old acknowledgement',async()=>{
   const {parent,listener,event}=await ready();await call('alert/acknowledge',parent,{eventId:event.eventId});
-  advance(61);const createdAt=new Date(Date.now()).toISOString();
+  advance(301);const createdAt=new Date(Date.now()).toISOString();
   const later={...alert(listener),createdAt,cryStartedAt:createdAt,durationSeconds:0};mockPush();await call('listener/event',listener,later);
   await call('alert/acknowledge',parent,{eventId:event.eventId});
   const saved=await env.DB.prepare('SELECT acknowledged_at FROM events WHERE event_id=?').bind(later.eventId).first<{acknowledged_at:string|null}>();
@@ -1428,7 +2355,7 @@ describe('configurable reminders and acknowledgement mute',()=>{
  });
  it('re-arms on a fresh heartbeat after a stale mute-expiry check',async()=>{
   const {parent,listener,event}=await ready();await call('alert/acknowledge',parent,{eventId:event.eventId});
-  advance(61);expect(await runReminder(testEnv,parent.deviceId)).toBe(false);
+  advance(301);expect(await runReminder(testEnv,parent.deviceId)).toBe(false);
   await heartbeat(listener,event);mockPush();expect(await runReminder(testEnv,parent.deviceId)).toBe(true);
   expect(pushRequests).toHaveLength(2);
  });
@@ -1436,10 +2363,122 @@ describe('configurable reminders and acknowledgement mute',()=>{
   const {parent,listener,event}=await ready();await heartbeat(listener,event);
   await call('alert/acknowledge',parent,{eventId:event.eventId});
   await call('listener/heartbeat',listener,{listenerId:listener.deviceId,timestamp:new Date().toISOString(),monitoring:false,powerConnected:true,state:'quiet',episodes:[]});
-  mockPush();await flushConnections(testEnv);expect(pushRequests).toHaveLength(2);
+  await stoppedNoticeDue();mockPush();await flushConnections(testEnv);expect(pushRequests).toHaveLength(2);
   expect(JSON.parse(String(pushRequests[1].init?.body)).connectionState).toBe('stopped');
  });
 
+ async function mutedUntil(parent:TestDevice) {
+  return (await env.DB.prepare('SELECT alerts_muted_until FROM devices WHERE id=?').bind(parent.deviceId).first<{alerts_muted_until:number}>())!.alerts_muted_until;
+ }
+ /** Snooze the alert, then replace what is left with `duration` seconds from now. */
+ async function extended(duration:number) {
+  const pair=await ready();vi.spyOn(Date,'now').mockReturnValue(Date.now());
+  await call('alert/acknowledge',pair.parent,{eventId:pair.event.eventId});advance(10);
+  expect((await call('alert/extend',pair.parent,{expectedUntil:await mutedUntil(pair.parent),duration})).status).toBe(200);
+  return {...pair,at:Date.now()};
+ }
+ it.each([600,900,1200,1800])('extends a running snooze to %d seconds from the tap, then alerts again',async(duration)=>{
+  const {parent,listener,event,at}=await extended(duration),until=at+duration*1000;
+  expect(await mutedUntil(parent)).toBe(until);
+  expect(await env.DB.prepare('SELECT started_at,until_at FROM alert_snoozes').first()).toEqual({started_at:at-10000,until_at:until});
+  const entry=await env.DB.prepare('SELECT payload FROM timeline_events WHERE id=?').bind(`ack:${event.eventId}`).first<{payload:string}>();
+  expect(Date.parse(JSON.parse(entry!.payload).endAt)).toBe(until);
+  const status=await (await call('listener/status',parent,undefined,'GET')).json() as {alertsMutedAt:string;alertsMutedUntil:string};
+  expect(Date.parse(status.alertsMutedAt)).toBe(at-10000);expect(Date.parse(status.alertsMutedUntil)).toBe(until);
+  const stub=testEnv.ALERT_REMINDERS.getByName(parent.deviceId);
+  expect(await runInDurableObject(stub,async(_instance,state)=>state.storage.getAlarm())).toBe(until);
+  advance(duration-1);await heartbeat(listener,event);await runReminder(testEnv,parent.deviceId);
+  const fresh={...alert(listener),createdAt:new Date(Date.now()).toISOString(),cryStartedAt:new Date(Date.now()-300000).toISOString()};
+  expect(await (await call('listener/event',listener,fresh)).json()).toEqual({status:'acknowledged'});
+  expect(pushRequests).toHaveLength(1);
+  advance(2);await heartbeat(listener,event);mockPush();expect(await runReminder(testEnv,parent.deviceId)).toBe(true);
+  expect(pushRequests).toHaveLength(2);
+ });
+ it('replaces a longer extension with a shorter one when asked',async()=>{
+  const {parent}=await extended(1800);advance(60);
+  expect((await call('alert/extend',parent,{expectedUntil:await mutedUntil(parent),duration:600})).status).toBe(200);
+  expect(await mutedUntil(parent)).toBe(Date.now()+600000);
+  expect(await env.DB.prepare('SELECT until_at FROM alert_snoozes').first('until_at')).toBe(Date.now()+600000);
+ });
+ it('refuses to extend a snooze that changed, ended or never ran',async()=>{
+  const {parent,listener,at}=await extended(900),until=at+900000;
+  expect((await call('alert/extend',parent,{expectedUntil:until-1,duration:1800})).status).toBe(409);
+  for(const duration of [0,300,901,3600,'600',undefined])expect((await call('alert/extend',parent,{expectedUntil:until,duration})).status).toBe(400);
+  expect((await call('alert/extend',parent,{duration:600})).status).toBe(400);
+  expect((await call('alert/extend',listener,{expectedUntil:until,duration:600})).status).toBe(403);
+  expect(await mutedUntil(parent)).toBe(until);
+  advance(901);
+  expect((await call('alert/extend',parent,{expectedUntil:until,duration:600})).status).toBe(409);
+  expect(await mutedUntil(parent)).toBe(until);
+ });
+ it('ends a long snooze when the nursery iPhone disconnects, but not one for that outage',async()=>{
+  const {parent,listener,event}=await extended(1800);await heartbeat(listener,event);
+  await flushConnections(testEnv);
+  await env.DB.prepare('UPDATE devices SET connection_alert_delay=180 WHERE id=?').bind(parent.deviceId).run();
+  advance(300);mockPush();await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(2);
+  const outage=JSON.parse(String(pushRequests[1].init?.body)) as Alert;
+  expect(outage.type).toBe('listener_disconnected');expect(await mutedUntil(parent)).toBeLessThan(Date.now());
+  // Snoozing the outage itself for longer keeps it quiet.
+  await call('alert/acknowledge',parent,{eventId:outage.eventId});
+  expect((await call('alert/extend',parent,{expectedUntil:await mutedUntil(parent),duration:1800})).status).toBe(200);
+  const until=await mutedUntil(parent);
+  advance(600);await flushConnections(testEnv);await runReminder(testEnv,parent.deviceId);
+  expect(pushRequests).toHaveLength(2);expect(await mutedUntil(parent)).toBe(until);
+  advance(1201);mockPush();expect(await runReminder(testEnv,parent.deviceId)).toBe(true);expect(pushRequests).toHaveLength(3);
+ });
+ it('keeps a short snooze when the nursery iPhone disconnects',async()=>{
+  const {parent,listener,event}=await ready();await heartbeat(listener,event);await flushConnections(testEnv);
+  await env.DB.prepare('UPDATE devices SET connection_alert_delay=180 WHERE id=?').bind(parent.deviceId).run();
+  advance(100);await call('alert/acknowledge',parent,{eventId:event.eventId});const until=await mutedUntil(parent);
+  advance(200);await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(1);expect(await mutedUntil(parent)).toBe(until);
+ });
+ it('refuses to lengthen a snooze over an outage it hid, until the nursery iPhone reconnects',async()=>{
+  const {parent,listener,event}=await ready();await heartbeat(listener,event);await flushConnections(testEnv);
+  await env.DB.prepare('UPDATE devices SET connection_alert_delay=180 WHERE id=?').bind(parent.deviceId).run();
+  advance(100);await call('alert/acknowledge',parent,{eventId:event.eventId});const until=await mutedUntil(parent);
+  advance(200);await flushConnections(testEnv);
+  const refused=await call('alert/extend',parent,{expectedUntil:until,duration:1800});
+  expect(refused.status).toBe(409);expect(JSON.stringify(await refused.json())).toContain('lost its connection');
+  expect(await mutedUntil(parent)).toBe(until);
+  await heartbeat(listener,event,'quiet');
+  expect((await call('alert/extend',parent,{expectedUntil:until,duration:1800})).status).toBe(200);
+ });
+ it('refuses to lengthen a snooze over a listening failure it hid',async()=>{
+  const {parent,listener,event}=await ready();vi.spyOn(Date,'now').mockReturnValue(Date.now());
+  await call('alert/acknowledge',parent,{eventId:event.eventId});const until=await mutedUntil(parent);advance(60);
+  const at=new Date(Date.now()-2000).toISOString();
+  const failure={eventId:crypto.randomUUID(),episodeId:crypto.randomUUID(),listenerId:listener.deviceId,type:'monitoring_failed',cryStartedAt:at,durationSeconds:0,createdAt:at,isRepeat:false};
+  expect((await call('listener/event',listener,failure)).status).toBe(200);expect(await mutedUntil(parent)).toBe(until);
+  expect((await call('alert/extend',parent,{expectedUntil:until,duration:600})).status).toBe(409);
+  expect(await mutedUntil(parent)).toBe(until);
+  advance(241);mockPush();expect(await runReminder(testEnv,parent.deviceId)).toBe(true);
+  expect(JSON.parse(String(pushRequests.at(-1)?.init?.body))).toMatchObject({type:'monitoring_failed',episodeId:failure.episodeId});
+ });
+ it('ends a long snooze when the nursery iPhone stops listening unexpectedly',async()=>{
+  const {parent,listener}=await extended(1800);advance(120);
+  const at=new Date(Date.now()-2000).toISOString();
+  const failure={eventId:crypto.randomUUID(),episodeId:crypto.randomUUID(),listenerId:listener.deviceId,type:'monitoring_failed',cryStartedAt:at,durationSeconds:0,createdAt:at,isRepeat:false};
+  expect((await call('listener/event',listener,failure)).status).toBe(200);
+  expect(await mutedUntil(parent)).toBeLessThan(Date.now());
+  advance(5);mockPush();expect(await runReminder(testEnv,parent.deviceId)).toBe(true);
+  expect(JSON.parse(String(pushRequests.at(-1)?.init?.body))).toMatchObject({type:'monitoring_failed',episodeId:failure.episodeId});
+  // Snoozed in turn, the same failure stays quiet even if its upload is retried.
+  await call('alert/acknowledge',parent,{eventId:failure.eventId});
+  const reminder=JSON.parse(String(pushRequests.at(-1)?.init?.body)) as Alert;
+  await call('alert/acknowledge',parent,{eventId:reminder.eventId});
+  await call('alert/extend',parent,{expectedUntil:await mutedUntil(parent),duration:1200});
+  const until=await mutedUntil(parent);expect(until).toBe(Date.now()+1200000);
+  await call('listener/event',listener,failure);expect(await mutedUntil(parent)).toBe(until);
+ });
+ it('keeps a long snooze when a failure uploads after the nursery iPhone recovered',async()=>{
+  const {parent,listener,event}=await extended(1800),until=await mutedUntil(parent);advance(120);await heartbeat(listener,event,'quiet');
+  const at=new Date(Date.now()-60000).toISOString();
+  const failure={eventId:crypto.randomUUID(),episodeId:crypto.randomUUID(),listenerId:listener.deviceId,type:'monitoring_failed',cryStartedAt:at,durationSeconds:0,createdAt:at,isRepeat:false};
+  expect((await call('listener/event',listener,failure)).status).toBe(200);
+  expect(await mutedUntil(parent)).toBe(until);expect(pushRequests).toHaveLength(1);
+ });
  it('does not turn an expired initial offline event into a fresh reminder',async()=>{
   const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
   await env.DB.prepare('UPDATE pairs SET created_at=created_at-172800000 WHERE parent_id=?').bind(parent.deviceId).run();
@@ -1458,7 +2497,8 @@ describe('configurable reminders and acknowledgement mute',()=>{
   await call('settings',parent,{...defaultConfiguration,snoozeDuration:60});
   const current=await env.DB.prepare('SELECT alerts_muted_until FROM devices WHERE id=?').bind(parent.deviceId).first<{alerts_muted_until:number}>();
   expect(current!.alerts_muted_until).toBe(first!.alerts_muted_until);
-  for(const snoozeDuration of [0,30,61,3600,'60'])expect((await call('settings',parent,{...defaultConfiguration,snoozeDuration})).status).toBe(400);
+  for(const snoozeDuration of [180,420,780])expect((await call('settings',parent,{...defaultConfiguration,snoozeDuration})).status).toBe(200);
+  for(const snoozeDuration of [0,30,61,90,960,3600,60.5,'60'])expect((await call('settings',parent,{...defaultConfiguration,snoozeDuration})).status).toBe(400);
  });
 
 });
@@ -1518,7 +2558,9 @@ describe('12-hour event timeline',()=>{
   expect((await call('listener/event',listener,suppressed)).status).toBe(200);
   const page=await history(parent);
   expect(page.events.filter(e=>e.kind==='alert_acknowledged')).toHaveLength(1);
-  const sent=page.events.filter(e=>e.kind==='alert');expect(sent).toHaveLength(1);expect(sent[0].count).toBe(3);expect(sent[0].status).toBe('sent');
+  const sent=page.events.filter(e=>e.kind==='alert'&&e.status==='sent');expect(sent).toHaveLength(1);expect(sent[0].count).toBe(3);
+  // The cry the snooze kept silent is shown, not hidden.
+  expect(page.events.filter(e=>e.kind==='alert'&&e.status==='silenced').map(e=>e.episodeID)).toEqual([suppressed.episodeId]);
   expect(page.events.find(e=>e.kind==='alert_acknowledged')?.endAt).toBeDefined();
  });
  it('records outages with connection alerts disabled and detects gaps before cron',async()=>{
@@ -1601,14 +2643,14 @@ describe('alert delivery regressions',()=>{
   await call('alert/acknowledge',parent,{eventId:first.eventId});
   const now=Date.now();
   const delayed={...alert(listener),createdAt:new Date(now+30000).toISOString(),cryStartedAt:new Date(now-270000).toISOString()};
-  vi.spyOn(Date,'now').mockReturnValue(now+65000);
-  const second={...alert(listener),createdAt:new Date(now+65000).toISOString(),cryStartedAt:new Date(now-235000).toISOString()};
+  vi.spyOn(Date,'now').mockReturnValue(now+305000);
+  const second={...alert(listener),createdAt:new Date(now+305000).toISOString(),cryStartedAt:new Date(now+5000).toISOString()};
   mockPush();await call('listener/event',listener,second);
   await call('alert/acknowledge',parent,{eventId:second.eventId});
-  vi.spyOn(Date,'now').mockReturnValue(now+130000);
+  vi.spyOn(Date,'now').mockReturnValue(now+610000);
   expect(await (await call('listener/event',listener,delayed)).json()).toEqual({status:'acknowledged'});
   expect(pushRequests).toHaveLength(2);
-  const between={...alert(listener),createdAt:new Date(now+62000).toISOString(),cryStartedAt:new Date(now-238000).toISOString()};
+  const between={...alert(listener),createdAt:new Date(now+302000).toISOString(),cryStartedAt:new Date(now+2000).toISOString()};
   mockPush();expect(await (await call('listener/event',listener,between)).json()).toEqual({status:'sent'});
  });
  it('does not let a concurrent duplicate acknowledgement acknowledge a later alert',async()=>{
@@ -1619,7 +2661,7 @@ describe('alert delivery regressions',()=>{
   let later:Alert;
   try {
    await call('alert/acknowledge',parent,{eventId:first.eventId});
-   const time=Date.now()+65000;vi.spyOn(Date,'now').mockReturnValue(time);
+   const time=Date.now()+305000;vi.spyOn(Date,'now').mockReturnValue(time);
    later={...alert(listener),createdAt:new Date(time).toISOString(),cryStartedAt:new Date(time-300000).toISOString()};
    mockPush();await call('listener/event',listener,later);
   }finally{await finish();}
@@ -1741,7 +2783,7 @@ describe('live sound relay',()=>{
  });
  it('keeps both caregivers connected and replaces only the reconnecting phone',async()=>{
   const {parent,listener}=await paired(),partner=device('parent');await register(partner);
-  const {code}=await(await call('caregivers/invite',parent,{name:'Jordan'})).json() as {code:string};
+  const {code}=await(await call('caregivers/invite',parent,{name:'Sam'})).json() as {code:string};
   expect((await call('caregivers/join',partner,{code,name:'Alex'})).status).toBe(200);
   const source=await open(listener);await source.next();
   const first=await open(parent);await source.next();
@@ -1758,7 +2800,7 @@ describe('live sound relay',()=>{
  });
  it('revokes a departed caregiver on revalidation when immediate chart revocation fails',async()=>{
   const {parent,listener}=await paired(),partner=device('parent');await register(partner);
-  const {code}=await(await call('caregivers/invite',parent,{name:'Jordan'})).json() as {code:string};
+  const {code}=await(await call('caregivers/invite',parent,{name:'Sam'})).json() as {code:string};
   await call('caregivers/join',partner,{code,name:'Alex'});
   const source=await open(listener);await source.next();
   const owner=await open(parent);await source.next();const invited=await open(partner);await source.next();
@@ -1776,7 +2818,8 @@ describe('live sound relay',()=>{
   const parent=await open(a.parent),other=await open(b.parent);
   expect(await listener.next()).toEqual({type:'viewing',active:true});
   const base=frame();
-  const value={...base,levels:Array.from({length:120},(_,i)=>-80+i%40),notificationTimes:[base.sampledAt-25,base.sampledAt-3]};
+  const value={...base,levels:Array.from({length:120},(_,i)=>-80+i%40),notificationTimes:[base.sampledAt-25,base.sampledAt-3],
+   cryScores:Array.from({length:120},(_,i)=>i<4?null:Math.round(i/1.2)/100)};
   listener.socket.send(JSON.stringify(value));
   expect(await parent.next()).toEqual(value);
   other.socket.send(JSON.stringify({type:'ping'}));
@@ -1819,6 +2862,9 @@ describe('live sound relay',()=>{
    expect(rows.results).toHaveLength(2);
    expect(rows.results.map(row=>JSON.parse(row.details).live_sound.phase).sort()).toEqual(['command_relayed','confirmation_relayed']);
   },{timeout:2000,interval:10});
+  // A locked nursery reports why it could not start sound.
+  const blocked={...state,commandID:crypto.randomUUID(),failure:'backgroundBlocked'};
+  listener.socket.send(JSON.stringify(blocked));expect(await parent.next()).toEqual(blocked);
   // A control/state message can be adjacent to a level frame or keepalive.
   listener.socket.send(JSON.stringify(frame()));expect((await parent.next()).type).toBe('levels');
   other.socket.send(JSON.stringify({type:'ping'}));expect(await other.next()).toEqual({type:'pong'});
@@ -1830,7 +2876,7 @@ describe('live sound relay',()=>{
  });
  it('keeps both caregivers connected and echoes their sound-state freshness challenges together',async()=>{
   const pair=await paired(),partner=device('parent');await register(partner);
-  const invitation=await(await call('caregivers/invite',pair.parent,{name:'Jordan'})).json() as {code:string};
+  const invitation=await(await call('caregivers/invite',pair.parent,{name:'Sam'})).json() as {code:string};
   expect((await call('caregivers/join',partner,{code:invitation.code,name:'Alex'})).status).toBe(200);
   const listener=await open(pair.listener);await listener.next();
   const parent=await open(pair.parent);await listener.next();
@@ -1882,12 +2928,15 @@ describe('live sound relay',()=>{
  it('rejects recordings, extra fields, invalid scales, and oversized windows',()=>{
   expect(soundFrame(frame()).levels).toHaveLength(32);
   expect(soundFrame({...frame(),levels:Array(120).fill(-40)}).levels).toHaveLength(120);
+  expect(soundFrame({...frame(),levels:Array(120).fill(-40),cryScores:[null,0,0.6,1,...Array(116).fill(null)]}).cryScores).toHaveLength(120);
   for(const value of [{...frame(),audio:'recording'},{...frame(),levels:[0]},{...frame(),requestIDs:['bad']},{...frame(),requestIDs:Array(17).fill(crypto.randomUUID())},
    {...frame(),levels:Array(32).fill(-101)},{...frame(),levels:Array(32).fill(NaN)},
    {...frame(),threshold:-90},{...frame(),episodeStartedAt:Date.now()/1000+100},
    {...frame(),levels:Array(121).fill(-40)},{...frame(),notificationTimes:[Date.now()/1000-31]},
    {...frame(),notificationTimes:[Date.now()/1000+1]},{...frame(),notificationTimes:[NaN]},
-   {...frame(),notificationTimes:Array(33).fill(Date.now()/1000)}])expect(()=>soundFrame(value)).toThrow();
+   {...frame(),notificationTimes:Array(33).fill(Date.now()/1000)},
+   {...frame(),cryScores:Array(31).fill(0.5)},{...frame(),cryScores:Array(32).fill(1.01)},{...frame(),cryScores:Array(32).fill(-0.1)},
+   {...frame(),cryScores:Array(32).fill('0.5')},{...frame(),cryScores:'0.5'}])expect(()=>soundFrame(value)).toThrow();
  });
 });
 
@@ -1950,6 +2999,106 @@ describe('monitoring controls',()=>{
   await env.DB.prepare('UPDATE heartbeats SET received_at=? WHERE listener_id=?').bind(newer,listener.deviceId).run();
   mockPush();await flushConnections(testEnv);expect(pushRequests).toHaveLength(before+1);
  });
+ it.each(['before','after'] as const)('keeps a Pause-dismissed outage quiet when connection alerts are toggled %s Pause expiry',async(toggleTiming)=>{
+  const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
+  const beat=()=>({listenerId:listener.deviceId,timestamp:new Date().toISOString(),monitoring:true,powerConnected:true,state:'quiet',episodes:[]});
+  const toggle=async()=>{
+   expect((await call('connection-alerts',parent,{enabled:false})).status).toBe(200);
+   expect((await call('connection-alerts',parent,{enabled:true})).status).toBe(200);
+  };
+  await call('listener/heartbeat',listener,beat());await flushConnections(testEnv);
+  await env.DB.prepare('UPDATE heartbeats SET received_at=? WHERE listener_id=?')
+   .bind(new Date(Date.now()-240000).toISOString(),listener.deviceId).run();
+  mockPush();await flushConnections(testEnv);expect(pushRequests).toHaveLength(1);
+  const pause=await command(parent,false);
+  if(toggleTiming==='before'){await toggle();await flushConnections(testEnv);expect(pushRequests).toHaveLength(1);}
+  await env.DB.prepare('UPDATE monitoring_commands SET expires_at=? WHERE id=?').bind(Date.now()-1,pause.id).run();
+  expect((await status(parent)).monitoringCommand?.status).toBe('expired');
+  if(toggleTiming==='after'){
+   await flushConnections(testEnv);expect(pushRequests).toHaveLength(1);
+   await toggle();
+  }
+  await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(1);
+  expect(await runReminder(testEnv,parent.deviceId)).toBe(false);
+  expect(pushRequests).toHaveLength(1);
+  expect((await call('listener/heartbeat',listener,beat())).status).toBe(200);
+  await flushConnections(testEnv);
+  const clock=vi.spyOn(Date,'now').mockReturnValue(Date.now()+240000);
+  try{mockPush();await flushConnections(testEnv);expect(pushRequests).toHaveLength(2);}
+  finally{clock.mockRestore();}
+ });
+ it('backfills a legacy Pause dismissal without retaining a settings-only cancellation',async()=>{
+  const paused=await paired(),optedOut=await paired();
+  const old=new Date(Date.now()-240000).toISOString();
+  for(const {parent,listener} of [paused,optedOut]){
+   await call('device/push-token',parent,{token:'ab'.repeat(32)});
+   await call('listener/heartbeat',listener,{listenerId:listener.deviceId,timestamp:old,monitoring:true,powerConnected:true,state:'quiet',episodes:[]});
+  }
+  await flushConnections(testEnv);
+  await env.DB.prepare('UPDATE heartbeats SET received_at=?').bind(old).run();
+  mockPush(200,2);await flushConnections(testEnv);expect(pushRequests).toHaveLength(2);
+  const pause=await command(paused.parent,false);
+  await env.DB.prepare('UPDATE monitoring_commands SET expires_at=? WHERE id=?').bind(Date.now()-1,pause.id).run();
+  for(const {parent} of [paused,optedOut])await call('connection-alerts',parent,{enabled:false});
+  const migration=env.TEST_MIGRATIONS.find(m=>m.name.includes('0024_pause_dismissed_outages'))!;
+  await env.DB.prepare('ALTER TABLE connection_notices DROP COLUMN dismissed_by_pause').run();
+  await env.DB.batch(migration.queries.map(query=>env.DB.prepare(query)));
+  for(const {parent} of [paused,optedOut])expect((await call('connection-alerts',parent,{enabled:true})).status).toBe(200);
+  mockPush();await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(3);
+  expect(await runReminder(testEnv,paused.parent.deviceId)).toBe(false);
+  expect(await runReminder(testEnv,optedOut.parent.deviceId)).toBe(true);
+ });
+ it.each(['never','before Start','after Start'] as const)('alerts for an offline nursery after Pause then Start (connection alerts toggled: %s)',async(toggleTiming)=>{
+  const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
+  await call('listener/heartbeat',listener,{listenerId:listener.deviceId,timestamp:new Date().toISOString(),monitoring:true,powerConnected:true,state:'quiet',episodes:[]});
+  await flushConnections(testEnv);
+  const toggle=async()=>{for(const enabled of [false,true])expect((await call('connection-alerts',parent,{enabled})).status).toBe(200);};
+  const start=Date.now(),clock=vi.spyOn(Date,'now');
+  try {
+   clock.mockReturnValue(start+5000);await command(parent,false);
+   if(toggleTiming==='before Start')await toggle();
+   clock.mockReturnValue(start+60000);await command(parent,true);
+   if(toggleTiming==='after Start')await toggle();
+   clock.mockReturnValue(start+240000);mockPush();await flushConnections(testEnv);await flushConnections(testEnv);
+   expect(pushRequests).toHaveLength(1);
+  } finally {clock.mockRestore();}
+ });
+ it('does not let a retried Start undo a newer Pause',async()=>{
+  const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
+  await call('listener/heartbeat',listener,{listenerId:listener.deviceId,timestamp:new Date().toISOString(),monitoring:true,powerConnected:true,state:'quiet',episodes:[]});
+  await flushConnections(testEnv);
+  const started=await command(parent,true);await command(parent,false);await command(parent,true,started.id);
+  const clock=vi.spyOn(Date,'now').mockReturnValue(Date.now()+240000);
+  try{await flushConnections(testEnv);await flushConnections(testEnv);expect(pushRequests).toHaveLength(0);}
+  finally{clock.mockRestore();}
+ });
+ it.each([true,false])('does not backfill a dismissal that a later Start replaced (alerts enabled: %s)',async(enabled)=>{
+  const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
+  await call('listener/heartbeat',listener,{listenerId:listener.deviceId,timestamp:new Date().toISOString(),monitoring:true,powerConnected:true,state:'quiet',episodes:[]});
+  await flushConnections(testEnv);
+  await command(parent,false);
+  // The previous Worker kept the dismissal when Start followed.
+  const dismissed=await env.DB.prepare("SELECT * FROM connection_notices WHERE state='offline' AND status='cancelled'").first<{id:string;observed_at:string;created_at:number}>();
+  await command(parent,true);
+  expect((await call('connection-alerts',parent,{enabled})).status).toBe(200);
+  await env.DB.prepare('ALTER TABLE connection_notices DROP COLUMN dismissed_by_pause').run();
+  await env.DB.prepare("INSERT INTO connection_notices(id,listener_id,parent_id,state,observed_at,created_at,status) VALUES(?,?,?,'offline',?,?,'cancelled')")
+   .bind(dismissed!.id,listener.deviceId,parent.deviceId,dismissed!.observed_at,dismissed!.created_at).run();
+  const migration=env.TEST_MIGRATIONS.find(m=>m.name.includes('0024_pause_dismissed_outages'))!;
+  await env.DB.batch(migration.queries.map(query=>env.DB.prepare(query)));
+  expect(await env.DB.prepare('SELECT dismissed_by_pause FROM connection_notices WHERE id=?').bind(dismissed!.id).first('dismissed_by_pause')).toBe(enabled?null:0);
+  const clock=vi.spyOn(Date,'now').mockReturnValue(Date.now()+240000);
+  try{
+   if(!enabled){
+    await flushConnections(testEnv);expect(pushRequests).toHaveLength(0);
+    expect((await call('connection-alerts',parent,{enabled:true})).status).toBe(200);
+   }
+   mockPush();await flushConnections(testEnv);await flushConnections(testEnv);
+   expect(pushRequests).toHaveLength(1);
+  }finally{clock.mockRestore();}
+ });
  it('suppresses the last heartbeat even if Pause precedes the connection-loss threshold',async()=>{
   const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
   const beat={listenerId:listener.deviceId,timestamp:new Date().toISOString(),monitoring:true,powerConnected:true,state:'quiet',episodes:[]};
@@ -1971,7 +3120,7 @@ describe('monitoring controls',()=>{
   const ready=new Promise<void>(r=>{entered=r;}),gate=new Promise<void>(r=>{release=r;});
   const db=interceptDB(async(sql,_args,method,execute)=>{
    const result=await execute();
-   if(sql.includes('SELECT n.* FROM connection_notices n')&&method==='all'){entered();await gate;}
+   if(sql.includes('SELECT n.*,p.created_at AS pair_created_at,d.connection_alert_delay,h.metadata FROM connection_notices n')&&method==='all'){entered();await gate;}
    return result;
   });
   const cron=flushConnections({...testEnv,DB:db});await ready;
@@ -2001,6 +3150,49 @@ describe('monitoring controls',()=>{
   const next=alert(listener);next.createdAt=new Date(Date.now()+10).toISOString();mockPush();
   expect((await (await call('listener/event',listener,next)).json() as {status:string}).status).toBe('sent');
   expect(pushRequests).toHaveLength(2);
+ });
+ it('lets a monitoring heartbeat after an applied Stop end its suppression when the Start report is lost',async()=>{
+  const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
+  const beat=(monitoring=true)=>({listenerId:listener.deviceId,timestamp:new Date().toISOString(),monitoring,powerConnected:true,state:'quiet',episodes:[]});
+  const beforeStop=alert(listener);beforeStop.createdAt=new Date(Date.now()-1000).toISOString();
+  const stop=await command(listener,false);
+  // Within the Stop's lifetime a monitoring heartbeat may predate the Stop.
+  await call('listener/heartbeat',listener,beat());
+  expect((await status(parent)).monitoringCommand?.id).toBe(stop.id);
+  const early=alert(listener);early.createdAt=new Date(Date.now()+10).toISOString();
+  expect((await (await call('listener/event',listener,early)).json() as {status:string}).status).toBe('acknowledged');
+  await env.DB.prepare('UPDATE monitoring_commands SET expires_at=? WHERE id=?').bind(Date.now()-1,stop.id).run();
+  // A non-monitoring heartbeat proves nothing.
+  await call('listener/heartbeat',listener,beat(false));
+  expect((await status(parent)).monitoringCommand?.id).toBe(stop.id);
+  // The Listener restarted locally, but its Start report never arrived.
+  await call('listener/heartbeat',listener,beat());
+  const started=(await status(parent)).monitoringCommand as {id:string;status:string;enabled?:boolean};
+  expect(started).toMatchObject({status:'applied',enabled:true});expect(started.id).not.toBe(stop.id);
+  await call('listener/heartbeat',listener,beat()); // Idempotent: one Start per Stop.
+  expect((await env.DB.prepare('SELECT COUNT(*) AS n FROM monitoring_commands WHERE enabled=1').first<{n:number}>())?.n).toBe(1);
+  const cry=alert(listener);cry.createdAt=new Date(Date.now()+10).toISOString();mockPush();
+  expect((await (await call('listener/event',listener,cry)).json() as {status:string}).status).toBe('sent');
+  // An outbox alert recorded before the Stop stays silent.
+  expect((await (await call('listener/event',listener,beforeStop)).json() as {status:string}).status).toBe('acknowledged');
+  expect(pushRequests).toHaveLength(1);
+  // The Listener's own Start report still lands after the implicit one.
+  expect((await command(listener,true)).status).toBe('applied');
+ });
+ it('never lets a monitoring heartbeat override a pending Stop or record a Start for an old pairing',async()=>{
+  const {parent,listener}=await paired();
+  const beat={listenerId:listener.deviceId,timestamp:new Date().toISOString(),monitoring:true,powerConnected:true,state:'quiet',episodes:[]};
+  const pending=await command(parent,false);
+  await call('listener/heartbeat',listener,beat);
+  expect((await status(parent)).monitoringCommand).toMatchObject({id:pending.id,status:'pending'});
+  // Even once expired, an unconfirmed Stop is not an applied one to undo.
+  await env.DB.prepare('UPDATE monitoring_commands SET expires_at=? WHERE id=?').bind(Date.now()-1,pending.id).run();
+  await call('listener/heartbeat',listener,beat);
+  expect((await status(parent)).monitoringCommand?.id).toBe(pending.id);
+  // A Start is never recorded for a Listener that has no applied Stop at all.
+  await env.DB.prepare('DELETE FROM monitoring_commands').run();
+  await call('listener/heartbeat',listener,beat);
+  expect((await status(parent)).monitoringCommand).toBeNull();
  });
  it('removes monitoring commands on unpair and deletion',async()=>{
   const {parent,listener}=await paired();await command(parent,true);
@@ -2218,7 +3410,7 @@ function interceptDB(work:(sql:string,args:unknown[],method:string,execute:()=>P
 
 describe('diagnostic gap regressions',()=>{
  it('carries exact diagnostic references and attempt numbers through rejected and retried pushes',async()=>{
-  const {parent,listener}=await paired();await call('device/watch-push-token',parent,{token:'cd'.repeat(32)});
+  const {parent,listener}=await paired();await call('device/push-token',parent,{token:'cd'.repeat(32)});
   const event=alert(listener);mockPush(503);await call('listener/event',listener,event);
   await env.DB.prepare('UPDATE events SET next_attempt=0').run();mockPush();await flushPending(testEnv);
   const ref=await eventReference(testEnv,event.eventId);
@@ -2241,12 +3433,14 @@ describe('diagnostic gap regressions',()=>{
   const next=crypto.randomUUID();await recordDiagnostic(testEnv,{requestId:next,started:Date.now(),operation:'maintenance',stage:'handler',outcome:'ok'});
   expect((await env.DB.prepare('SELECT details FROM diagnostics WHERE request_id=?').bind(next).first<{details:string|null}>())?.details).toBeNull();
  });
- it('uses two binding calls before reminder delivery and includes the current Watch token in the claim',async()=>{
-  const {parent,listener}=await paired();await call('device/watch-push-token',parent,{token:'cd'.repeat(32)});mockPush();await call('listener/event',listener,alert(listener));
+ it('uses two binding calls before reminder delivery and includes the current push token in the claim',async()=>{
+  // A phone-only Parent keeps this on the single-target path; Watch-only
+  // Parents now use dual delivery with the unregistered phone blocked.
+  const {parent,listener}=await paired();await call('device/push-token',parent,{token:'cd'.repeat(32)});mockPush();await call('listener/event',listener,alert(listener));
   vi.spyOn(Date,'now').mockReturnValue(Date.now()+10000);let replaced=false;
   const db=interceptDB(async(sql,_args,method,execute)=>{
    if(method==='batch'&&sql.startsWith('INSERT INTO events(')){
-    replaced=true;await env.DB.prepare('UPDATE devices SET watch_push_token=? WHERE id=?').bind(await encryptToken(testEnv,'ef'.repeat(32)),parent.deviceId).run();
+    replaced=true;await env.DB.prepare('UPDATE devices SET push_token=? WHERE id=?').bind(await encryptToken(testEnv,'ef'.repeat(32)),parent.deviceId).run();
    }
    return execute();
   });
@@ -2456,7 +3650,9 @@ describe('initial upload admission and batching',()=>{
   expect(await response.json()).toEqual({status:'sent'});expect(beforeApple).toBe(4);
   const row=await env.DB.prepare("SELECT details FROM diagnostics WHERE operation='alert' AND request_id=?").bind(response.headers.get('x-request-id')).first<{details:string}>(),details=JSON.parse(row!.details);
   expect(details.client_request_id).toBe(clientID);
-  for(const stage of ['alert_admission_ms','alert_snapshot_ms','event_insert_ms'])expect(details.db_stages[stage]).toMatchObject({calls:1,statements:2});
+  for(const stage of ['alert_admission_ms','alert_snapshot_ms'])expect(details.db_stages[stage]).toMatchObject({calls:1,statements:2});
+  // The insert batch also clears any earlier rejection row for the episode.
+  expect(details.db_stages.event_insert_ms).toMatchObject({calls:1,statements:3});
  });
  it('does not let invalid or revoked credentials consume the real alert budget',async()=>{
   const {listener}=await paired(),value=alert(listener),key=await sha256(`${testEnv.PAIRING_PEPPER}|alert|${listener.deviceId}`);
@@ -2620,7 +3816,7 @@ describe('optional overnight silent Watch alarms',()=>{
   expect((await call('alarm/scheduled',other,receipt)).status).toBe(409);
   expect((await call('alarm/scheduled',parent,receipt)).status).toBe(200);
   expect((await call('alert/acknowledge',parent,{eventId:initial.eventId})).status).toBe(200);
-  clock.mockReturnValue(base+61000);
+  clock.mockReturnValue(base+301000);
   // A fresh Listener heartbeat confirms that crying persisted through Snooze.
   await env.DB.prepare('INSERT INTO heartbeats(listener_id,received_at,metadata) VALUES(?,?,?)')
    .bind(listener.deviceId,new Date(Date.now()).toISOString(),JSON.stringify({monitoring:true,state:'crying',currentEpisode:{id:initial.episodeId,startedAt:initial.cryStartedAt},episodes:[]})).run();
@@ -2942,7 +4138,8 @@ describe('heartbeat binding wait recovery',()=>{
   const d=JSON.parse(row!.details);expect(d.db_calls).toBe(4);
   expect(d.db_stages.heartbeat_admission_ms).toMatchObject({calls:1,statements:3});
   expect(d.db_stages.heartbeat_snapshot_ms).toMatchObject({calls:1,statements:1});
-  expect(d.db_stages.heartbeat_storage_ms).toMatchObject({calls:1,statements:6});
+  // Includes the guarded Start a monitoring heartbeat records after an applied Stop.
+  expect(d.db_stages.heartbeat_storage_ms).toMatchObject({calls:1,statements:7});
  });
  it('recovers a stalled credential reply with one fresh SELECT and charges quotas once',async()=>{
   const {listener}=await paired();let reads=0,release!:()=>void,entered!:()=>void;
@@ -3376,7 +4573,7 @@ describe('coordinated crying alerts and scoped separate-identity tests',()=>{
    mutedUntil=mute!.alerts_muted_until;
   }
   expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM timeline_events WHERE kind=?').bind(isTest?'test_acknowledged':'alert_acknowledged').first()).toEqual({n:1});
-  if(isTest)expect(mutedUntil).toBe(0);else expect(mutedUntil!-Date.now()).toBeGreaterThan(59000);
+  if(isTest)expect(mutedUntil).toBe(0);else expect(mutedUntil!-Date.now()).toBeGreaterThan(299000);
   expect((await env.DB.prepare('SELECT acknowledged_at FROM events WHERE event_id=?').bind(event.eventId).first<{acknowledged_at:string}>())!.acknowledged_at).toBeTruthy();
  });
 });
@@ -3702,10 +4899,21 @@ describe('unexpected Listener monitoring stops',()=>{
   const open=await env.DB.prepare("SELECT COUNT(*) AS count FROM events WHERE resolved_at IS NULL AND json_extract(payload,'$.type')='monitoring_failed'").first();
   expect(open).toEqual({count:0});
  });
+ it('keeps the later observed state when two heartbeats share a millisecond',async()=>{
+  const {parent,listener}=await ready();
+  const stamp=new Date(Date.now()).toISOString();
+  vi.spyOn(Date,'now').mockReturnValue(Date.parse(stamp));
+  await call('listener/heartbeat',listener,beat(listener,true));
+  await call('listener/heartbeat',listener,{...beat(listener,false),microphoneActive:true,detectionPaused:'other_audio'});
+  vi.restoreAllMocks();
+  const timeline=await (await call('timeline',parent,undefined,'GET')).json() as {events:{kind:string;occurredAt:string}[]};
+  // A state that lasted no time is not history: the later heartbeat's state wins.
+  expect(timeline.events.filter(e=>e.occurredAt===stamp&&e.kind.endsWith('_observed')).map(e=>e.kind)).toEqual(['detection_paused_observed']);
+ });
  it('explains a pause for other audio on the Listener in the push, its repeats and status',async()=>{
   const {parent,listener}=await ready();
   const advertised=await call('listener/heartbeat',listener,beat(listener,true));
-  expect(advertised.headers.get('x-crib-features')).toBe('detection-pause');
+  expect(advertised.headers.get('x-crib-features')?.split(',')).toContain('detection-pause');
   const paused={...beat(listener,false),microphoneActive:true,detectionPaused:'other_audio',
    timelineEvents:[{id:crypto.randomUUID(),kind:'detection_paused',occurredAt:new Date().toISOString()}]};
   expect((await call('listener/heartbeat',listener,paused)).status).toBe(200);
@@ -3732,9 +4940,12 @@ describe('unexpected Listener monitoring stops',()=>{
    {...beat(listener,false),detectionPaused:'other_audio'},
    {...beat(listener,false),microphoneActive:true,detectionPaused:'music'}
   ])expect((await call('listener/heartbeat',listener,invalid)).status).toBe(400);
-  const cry={...failure(listener),type:'sustained_cry',reason:'other_audio'};
-  expect((await call('listener/event',listener,cry)).status).toBe(400);
-  expect((await call('listener/event',listener,{...failure(listener),reason:'microphone'})).status).toBe(400);
+  // A reason the Worker does not support is discarded, never a reason to drop the alert.
+  const cry={...failure(listener),type:'sustained_cry',reason:'other_audio'},stop={...failure(listener),reason:'microphone'};
+  for(const value of [cry,stop]){
+   expect((await call('listener/event',listener,value)).status).toBe(200);
+   expect(JSON.parse((await env.DB.prepare('SELECT payload FROM events WHERE event_id=?').bind(value.eventId).first<{payload:string}>())!.payload)).not.toHaveProperty('reason');
+  }
  });
  it('is not retired by a monitoring heartbeat sent before the stop, and stays quiet once monitoring resumed',async()=>{
   const {parent,listener}=await ready();
@@ -3755,7 +4966,7 @@ describe('unexpected Listener monitoring stops',()=>{
   await call('listener/heartbeat',listener,beat(listener,true));await flushConnections(testEnv);
   mockPush();await call('listener/event',listener,failure(listener));
   await call('listener/heartbeat',listener,beat(listener,false));
-  await flushConnections(testEnv);expect(pushRequests).toHaveLength(1);
+  await stoppedNoticeDue();await flushConnections(testEnv);expect(pushRequests).toHaveLength(1);
   expect((await call('monitoring',listener,{id:crypto.randomUUID(),enabled:false})).status).toBe(200);
   vi.spyOn(Date,'now').mockReturnValue(Date.now()+6000);
   expect(await runReminder(testEnv,parent.deviceId)).toBe(false);expect(pushRequests).toHaveLength(1);
@@ -3782,16 +4993,37 @@ describe('late Snooze delivery',()=>{
   const saved=await env.DB.prepare('SELECT event_id,acknowledged_at FROM events').all<{event_id:string;acknowledged_at:string|null}>();
   expect(saved.results.find(e=>e.event_id===event.eventId)?.acknowledged_at).not.toBeNull();
   expect(saved.results.find(e=>e.event_id===newer.eventId)?.acknowledged_at).toBeNull();
-  expect(await env.DB.prepare('SELECT alerts_muted_until FROM devices WHERE id=?').bind(parent.deviceId).first()).toEqual({alerts_muted_until:0});
+  expect(await env.DB.prepare('SELECT alerts_muted_until FROM devices WHERE id=?').bind(parent.deviceId).first()).toEqual({alerts_muted_until:now+301000});
   clock.mockReturnValue(now+20*60000+6000);mockPush();
   expect(await runReminder(testEnv,parent.deviceId)).toBe(true);expect(pushRequests).toHaveLength(3);
+ });
+ it('keeps reminding, with a new alarm request, when a Snooze arrives after its window during ongoing crying',async()=>{
+  const {parent,listener,event}=await crying();
+  await env.DB.prepare('UPDATE devices SET silent_watch_alarms=1,alarm_receipts_version=1 WHERE id=?').bind(parent.deviceId).run();
+  const pair=await env.DB.prepare('SELECT created_at FROM pairs WHERE parent_id=?').bind(parent.deviceId).first<{created_at:number}>();
+  const now=Date.now(),clock=vi.spyOn(Date,'now').mockReturnValue(now);
+  // This alarm was confirmed, so no further request is due until the snooze cycle changes.
+  await env.DB.prepare(`INSERT INTO silent_alarm_cycles(parent_id,episode_id,listener_id,pair_created_at,cycle_at,cycle_id,first_requested_at,last_requested_at,request_count,request_claim_id,request_event_ids,confirmed_at)
+   VALUES(?,?,?,?,0,?,?,?,1,?,json_array(?),?)`).bind(parent.deviceId,event.episodeId,listener.deviceId,pair!.created_at,crypto.randomUUID(),now,now,crypto.randomUUID(),event.eventId,now).run();
+  clock.mockReturnValue(now+302000);
+  expect((await call('alert/acknowledge',parent,{eventId:event.eventId,actedAt:new Date(now+1000).toISOString()})).status).toBe(200);
+  // Old crying evidence alone cannot restart it.
+  expect(await runReminder(testEnv,parent.deviceId)).toBe(false);
+  clock.mockReturnValue(now+304000);
+  expect((await call('listener/heartbeat',listener,{listenerId:listener.deviceId,timestamp:new Date(now+304000).toISOString(),monitoring:true,powerConnected:true,
+   state:'crying',episodes:[],currentEpisode:{id:event.episodeId,startedAt:event.cryStartedAt}})).status).toBe(200);
+  await env.DB.prepare('UPDATE heartbeats SET received_at=? WHERE listener_id=?').bind(new Date(now+304000).toISOString(),listener.deviceId).run();
+  const sent=pushRequests.length;mockPush();
+  expect(await runReminder(testEnv,parent.deviceId)).toBe(true);
+  expect(pushRequests).toHaveLength(sent+1);
+  expect(await env.DB.prepare('SELECT cycle_at,confirmed_at FROM silent_alarm_cycles').first()).toEqual({cycle_at:now+301000,confirmed_at:null});
  });
  it('keeps a snooze that is still running from the tap, and never shortens a longer one',async()=>{
   const {parent,event}=await crying();
   const now=Date.now();
   expect((await call('alert/acknowledge',parent,{eventId:event.eventId,actedAt:new Date(now-30000).toISOString()})).status).toBe(200);
   const first=await env.DB.prepare('SELECT alerts_muted_until,alerts_muted_at FROM devices WHERE id=?').bind(parent.deviceId).first<{alerts_muted_until:number;alerts_muted_at:number}>();
-  expect(first!.alerts_muted_until).toBeGreaterThanOrEqual(now+29000);expect(first!.alerts_muted_until).toBeLessThanOrEqual(now+31000);
+  expect(first!.alerts_muted_until).toBeGreaterThanOrEqual(now+269000);expect(first!.alerts_muted_until).toBeLessThanOrEqual(now+271000);
   expect((await call('alert/acknowledge',parent,{eventId:event.eventId})).status).toBe(200);
   expect(await env.DB.prepare('SELECT alerts_muted_until FROM devices WHERE id=?').bind(parent.deviceId).first()).toEqual({alerts_muted_until:first!.alerts_muted_until});
   expect((await call('alert/acknowledge',parent,{eventId:event.eventId,actedAt:'not-a-date'})).status).toBe(200); // already acknowledged: no-op
@@ -3801,7 +5033,7 @@ describe('late Snooze delivery',()=>{
   const now=Date.now();
   expect((await call('alert/acknowledge',parent,{eventId:event.eventId,actedAt:new Date(now+3600000).toISOString()})).status).toBe(200);
   const saved=await env.DB.prepare('SELECT alerts_muted_until FROM devices WHERE id=?').bind(parent.deviceId).first<{alerts_muted_until:number}>();
-  expect(saved!.alerts_muted_until).toBeLessThanOrEqual(Date.now()+61000);
+  expect(saved!.alerts_muted_until).toBeLessThanOrEqual(Date.now()+301000);
  });
 });
 
@@ -3911,7 +5143,7 @@ describe('two caregiver families',()=>{
   expect(rows.map(row=>row.operation)).toEqual(['caregiver_invite','caregiver_join','caregiver_duty','unpair']);
   expect(JSON.parse(rows[2].details!).caregiver).toMatchObject({phase:'duty_changed',member:'owner',primary:'partner',secondary_enabled:false,escalation_seconds:60});
   expect(JSON.parse(rows[3].details!).caregiver).toMatchObject({phase:'member_removed',member:'partner',repaired_events:1});
-  for(const row of rows){const text=JSON.stringify(row);for(const value of ['Jordan','Alex',parent.deviceId,partner.deviceId,listener.deviceId,parent.secret])expect(text).not.toContain(value);}
+  for(const row of rows){const text=JSON.stringify(row);for(const value of ['Sam','Alex',parent.deviceId,partner.deviceId,listener.deviceId,parent.secret])expect(text).not.toContain(value);}
  });
 
  it.each(['same phone','replacement phone','deleted phone'] as const)('keeps ongoing alerts on the owner after the primary leaves and rejoins with %s',async(mode)=>{
@@ -3922,7 +5154,7 @@ describe('two caregiver families',()=>{
   expect((await call(mode==='deleted phone'?'device/delete':'pairing/remove',partner)).status).toBe(200);
   const next=mode==='same phone'?partner:device('parent');if(next!==partner)await register(next);
   await tokens(next,'c');
-  const invitation=await(await call('caregivers/invite',parent,{name:'Jordan'})).json() as {code:string};
+  const invitation=await(await call('caregivers/invite',parent,{name:'Sam'})).json() as {code:string};
   expect((await call('caregivers/join',next,{code:invitation.code,name:'Alex'})).status).toBe(200);
   expect((await status(parent)).caregiverDuty.primaryId).toBe(parent.deviceId);
   expect((await status(parent)).notificationRelevance.cryEpisodeIDs).toContain(event.episodeId);
@@ -3946,7 +5178,7 @@ describe('two caregiver families',()=>{
    const result=await execute();
    if(!replaced&&sql.startsWith('SELECT caregiver_plan,created_at FROM events')&&method==='first'){
     replaced=true;expect((await call('pairing/remove',partner)).status).toBe(200);
-    const invitation=await(await call('caregivers/invite',parent,{name:'Jordan'})).json() as {code:string};
+    const invitation=await(await call('caregivers/invite',parent,{name:'Sam'})).json() as {code:string};
     expect((await call('caregivers/join',partner,{code:invitation.code,name:'Alex'})).status).toBe(200);
    }
    return result;
@@ -4003,7 +5235,7 @@ describe('two caregiver families',()=>{
 
  async function family(){
   const {parent,listener}=await paired(),partner=device('parent');await register(partner);
-  const invitation=await(await call('caregivers/invite',parent,{name:'Jordan'})).json() as {code:string};
+  const invitation=await(await call('caregivers/invite',parent,{name:'Sam'})).json() as {code:string};
   expect((await call('caregivers/join',partner,{code:invitation.code,name:'Alex'})).status).toBe(200);
   return {parent,listener,partner,invitation};
  }
@@ -4012,6 +5244,245 @@ describe('two caregiver families',()=>{
   expect((await call('device/push-token',d,{token:letter.repeat(64)})).status).toBe(200);
   expect((await call('device/watch-push-token',d,{token:(letter==='a'?'b':'d').repeat(64)})).status).toBe(200);
  }
+ it('reports each caregiver’s own Watch token hash',async()=>{
+  const {parent,partner}=await family();
+  await tokens(parent,'a');
+  expect(await status(partner)).toMatchObject({watchPushRegistered:false,watchPushTokenHash:null});
+  await tokens(partner,'c');
+  expect(await status(parent)).toMatchObject({watchPushRegistered:true,watchPushTokenHash:await sha256('b'.repeat(64))});
+  expect(await status(partner)).toMatchObject({watchPushRegistered:true,watchPushTokenHash:await sha256('d'.repeat(64))});
+ });
+ it.each(['APNs 503','no phone token'])('retries only the original family iPhone alert after %s and Watch acceptance',async(failure)=>{
+  const {parent,listener}=await family(),event=alert(listener),phone='a'.repeat(64),watch='b'.repeat(64);
+  if(failure==='APNs 503'){await tokens(parent,'a');mockPush(503);}
+  else expect((await call('device/watch-push-token',parent,{token:watch})).status).toBe(200);
+  mockPush();
+  expect((await call('listener/event',listener,event)).status).toBe(200);
+  const targets=()=>pushRequests.map(push=>push.url.split('/').at(-1));
+  const firstTargets=failure==='APNs 503'?[phone,watch]:[watch];
+  expect(targets()).toEqual(firstTargets);
+  const retryAt=await env.DB.prepare('SELECT next_attempt FROM events WHERE event_id=?').bind(event.eventId).first<number>('next_attempt');
+  expect(retryAt).not.toBeNull();
+  vi.spyOn(Date,'now').mockReturnValue(retryAt!+1);
+  if(failure==='no phone token')expect((await call('device/push-token',parent,{token:phone})).status).toBe(200);
+  mockPush();
+  await flushPending(testEnv);
+  expect(targets()).toEqual([...firstTargets,phone]);
+  expect(JSON.parse(String(pushRequests.at(-1)?.init?.body))).toMatchObject({eventId:event.eventId,aps:{alert:{title:'Baby is crying'}}});
+  expect(await env.DB.prepare('SELECT status FROM events WHERE event_id=?').bind(event.eventId).first('status')).toBe('sent');
+ });
+ it('keeps family reminders independent of the original iPhone retry after Watch acceptance',async()=>{
+  const {parent,listener}=await family(),event=alert(listener),watch='b'.repeat(64),now=Date.now();
+  vi.spyOn(Date,'now').mockReturnValue(now);
+  expect((await call('device/watch-push-token',parent,{token:watch})).status).toBe(200);
+  mockPush();expect((await call('listener/event',listener,event)).status).toBe(200);
+  vi.mocked(Date.now).mockReturnValue(now+6000);
+  mockPush();expect(await runReminder(testEnv,parent.deviceId)).toBe(true);
+  expect(pushRequests.map(push=>push.url.split('/').at(-1))).toEqual([watch,watch]);
+  const reminder=JSON.parse(String(pushRequests.at(-1)?.init?.body));
+  expect(reminder).toMatchObject({episodeId:event.episodeId,aps:{alert:{title:'Repeat alert · Check on baby'}}});expect(reminder.eventId).not.toBe(event.eventId);
+  expect(await env.DB.prepare('SELECT status FROM events WHERE event_id=?').bind(event.eventId).first('status')).toBe('pending');
+ });
+ it('sends a fresh family reminder after an uncertain Watch push with no iPhone token',async()=>{
+  const {parent,listener}=await family(),event=alert(listener),now=Date.now();
+  vi.spyOn(Date,'now').mockReturnValue(now);
+  expect((await call('device/watch-push-token',parent,{token:'b'.repeat(64)})).status).toBe(200);
+  pushResponses.push(new Error('Watch APNs transport timed out'));
+  expect((await call('listener/event',listener,event)).status).toBe(200);
+  expect(await env.DB.prepare("SELECT state FROM caregiver_deliveries WHERE event_id=? AND target='watch'").bind(event.eventId).first('state')).toBe('uncertain');
+  vi.mocked(Date.now).mockReturnValue(now+6000);
+  mockPush();expect(await runReminder(testEnv,parent.deviceId)).toBe(true);
+  expect(pushRequests).toHaveLength(2);
+  const reminder=await env.DB.prepare('SELECT event_id,status FROM events WHERE reminder_of=?').bind(event.eventId).first<{event_id:string;status:string}>();
+  expect(reminder?.status).toBe('sent');
+  expect(JSON.parse(String(pushRequests[1].init?.body))).toMatchObject({eventId:reminder?.event_id,episodeId:event.episodeId});
+ });
+ it.each(['snoozed','partner left','owner left','partner left, re-uploaded','retry interrupted'])('keeps an accepted family alert sent, without another Watch push, when %s before the iPhone retry',async(reason)=>{
+  const {parent,partner,listener}=await family();await tokens(parent,'a');
+  const now=Date.now(),event=alert(listener);
+  vi.spyOn(Date,'now').mockReturnValue(now);
+  mockPush(503);mockPush();
+  expect(await (await call('listener/event',listener,event)).json()).toEqual({status:'pending'});
+  vi.mocked(Date.now).mockReturnValue(now+6000);
+  vi.mocked(fetch).mockImplementation(async(input,init)=>{pushRequests.push({url:String(input),init});return new Response(null,{status:200});});
+  if(reason==='snoozed')expect((await call('alert/acknowledge',parent,{eventId:event.eventId})).status).toBe(200);
+  else if(reason==='retry interrupted')await env.DB.prepare("UPDATE events SET status='sending',lease_until=? WHERE event_id=?").bind(now,event.eventId).run();
+  else if(reason==='owner left')await env.DB.prepare('DELETE FROM caregiver_families WHERE owner_id=?').bind(parent.deviceId).run();
+  else expect((await call('pairing/remove',partner,{})).status).toBe(200);
+  if(reason==='partner left, re-uploaded')expect((await call('listener/event',listener,event)).status).toBe(200);
+  await flushPending(testEnv);
+  expect(pushRequests).toHaveLength(2);
+  expect(await env.DB.prepare('SELECT status,sent_at,last_error FROM events WHERE event_id=?').bind(event.eventId).first())
+   .toEqual({status:'sent',sent_at:new Date(now).toISOString(),last_error:null});
+ });
+ it('retries only the original alert, not each repeat, after an iPhone APNs outage',async()=>{
+  const {parent,listener}=await family();await tokens(parent,'a');
+  const now=Date.now(),event=alert(listener),phone='a'.repeat(64);let down=true;
+  vi.spyOn(Date,'now').mockReturnValue(now);
+  vi.mocked(fetch).mockImplementation(async(input,init)=>{
+   const url=String(input);pushRequests.push({url,init});
+   return url.endsWith(phone)&&down?new Response(JSON.stringify({reason:'ServiceUnavailable'}),{status:503}):new Response(null,{status:200});
+  });
+  expect(await (await call('listener/event',listener,event)).json()).toEqual({status:'pending'});
+  for(let i=1;i<=3;i++){vi.mocked(Date.now).mockReturnValue(now+i*6000);expect(await runReminder(testEnv,parent.deviceId)).toBe(true);}
+  expect((await env.DB.prepare('SELECT status FROM events WHERE reminder_of IS NOT NULL').all()).results).toEqual(Array(3).fill({status:'sent'}));
+  down=false;pushRequests.length=0;
+  vi.mocked(Date.now).mockReturnValue(now+24000);await flushPending(testEnv);
+  expect(pushRequests.map(push=>[push.url.split('/').at(-1),JSON.parse(String(push.init?.body)).eventId])).toEqual([[phone,event.eventId]]);
+ });
+ it('keeps an original family retry from adding the secondary after escalation',async()=>{
+  const {parent,partner,listener}=await family();await tokens(parent,'a');await tokens(partner,'c');
+  const now=Date.now(),event=alert(listener);
+  vi.spyOn(Date,'now').mockReturnValue(now);
+  mockPush(503);mockPush();expect(await (await call('listener/event',listener,event)).json()).toEqual({status:'pending'});
+  vi.mocked(Date.now).mockReturnValue(now+121000);
+  vi.mocked(fetch).mockImplementation(async(input,init)=>{pushRequests.push({url:String(input),init});return new Response(null,{status:200});});
+  expect(await runReminder(testEnv,parent.deviceId)).toBe(true);
+  const reminder=await env.DB.prepare('SELECT event_id FROM events WHERE reminder_of=?').bind(event.eventId).first('event_id');
+  expect(reminder).not.toBeNull();
+  await flushPending(testEnv);
+  const sends=pushRequests.slice(2).map(push=>({eventId:JSON.parse(String(push.init?.body)).eventId,target:push.url.split('/').at(-1)}));
+  expect(sends).toEqual([
+   ...['a','b','c','d'].map(letter=>({eventId:reminder,target:letter.repeat(64)})),
+   {eventId:event.eventId,target:'a'.repeat(64)}
+  ]);
+ });
+ it('can escalate the original family alert if no destination has accepted it',async()=>{
+  const {parent,partner,listener}=await family();await tokens(partner,'c');
+  const now=Date.now(),event=alert(listener);
+  vi.spyOn(Date,'now').mockReturnValue(now);
+  expect(await (await call('listener/event',listener,event)).json()).toEqual({status:'pending'});
+  expect(pushRequests).toHaveLength(0);
+  vi.mocked(Date.now).mockReturnValue(now+121000);
+  mockPush(200,2);expect(await runReminder(testEnv,parent.deviceId)).toBe(true);
+  expect(pushRequests.map(push=>[push.url.split('/').at(-1),JSON.parse(String(push.init?.body)).eventId]))
+   .toEqual([['c'.repeat(64),event.eventId],['d'.repeat(64),event.eventId]]);
+ });
+ it('completes family delivery when the iPhone accepts and no Watch is registered',async()=>{
+  const {parent,listener}=await family();
+  expect((await call('device/push-token',parent,{token:'a'.repeat(64)})).status).toBe(200);
+  mockPush();expect(await (await call('listener/event',listener,alert(listener))).json()).toEqual({status:'sent'});
+  expect(pushRequests).toHaveLength(1);
+ });
+ it.each([false,true])('does not requeue accepted family reminders for a secondary with no iPhone (Watch registered: %s)',async(hasWatch)=>{
+  const {parent,partner,listener}=await family();await tokens(parent,'a');
+  if(hasWatch)expect((await call('device/watch-push-token',partner,{token:'d'.repeat(64)})).status).toBe(200);
+  const now=Date.now(),event=alert(listener);
+  vi.spyOn(Date,'now').mockReturnValue(now);
+  mockPush(200,2);expect((await call('listener/event',listener,event)).status).toBe(200);
+  vi.mocked(Date.now).mockReturnValue(now+121000);
+  mockPush(200,hasWatch?3:2);expect(await runReminder(testEnv,parent.deviceId)).toBe(true);
+  const reminder=env.DB.prepare('SELECT status,attempts FROM events WHERE reminder_of=?').bind(event.eventId);
+  expect(await reminder.first()).toEqual({status:'sent',attempts:1});
+  vi.mocked(Date.now).mockReturnValue(now+181000);await flushPending(testEnv);
+  expect(await reminder.first()).toEqual({status:'sent',attempts:1});
+  expect(pushRequests).toHaveLength(hasWatch?5:4);
+ });
+ it.each(['missing phone token','APNs 503'])('keeps Watch acceptance when the family retry for %s expires',async(failure)=>{
+  const {parent,listener}=await family(),now=Date.now(),event=alert(listener);
+  vi.spyOn(Date,'now').mockReturnValue(now);
+  if(failure==='APNs 503'){await tokens(parent,'a');mockPush(503);}
+  else expect((await call('device/watch-push-token',parent,{token:'b'.repeat(64)})).status).toBe(200);
+  mockPush();expect(await (await call('listener/event',listener,event)).json()).toEqual({status:'pending'});
+  vi.mocked(Date.now).mockReturnValue(now+(failure==='APNs 503'?86400000:120000)+1);
+  await flushPending(testEnv);
+  expect(await env.DB.prepare('SELECT status,sent_at,last_error FROM events WHERE event_id=?').bind(event.eventId).first())
+   .toEqual({status:'sent',sent_at:new Date(now).toISOString(),last_error:null});
+  expect(pushRequests).toHaveLength(failure==='APNs 503'?2:1);
+ });
+ it('escalates an undelivered family cry while a newer connection-loss alert owns the reminder timer',async()=>{
+  const {parent,partner,listener}=await family();await tokens(partner,'c');
+  const phone='a'.repeat(64);
+  expect((await call('device/push-token',parent,{token:phone})).status).toBe(200);
+  const now=Date.now(),event=alert(listener);
+  vi.spyOn(Date,'now').mockReturnValue(now);
+  expect((await call('listener/heartbeat',listener,{listenerId:listener.deviceId,timestamp:new Date(now).toISOString(),
+   monitoring:true,powerConnected:true,state:'quiet',episodes:[],appliedConfiguration:defaultConfiguration})).status).toBe(200);
+  await flushConnections(testEnv);
+  await env.DB.prepare('UPDATE heartbeats SET received_at=? WHERE listener_id=?').bind(new Date(now-120000).toISOString(),listener.deviceId).run();
+  vi.mocked(fetch).mockImplementation(async(input,init)=>{
+   const url=String(input),payload=JSON.parse(String(init?.body)) as Alert;
+   pushRequests.push({url,init});
+   return payload.type==='sustained_cry'&&url.endsWith(phone)
+    ?new Response(JSON.stringify({reason:'ServiceUnavailable'}),{status:503}):new Response(null,{status:200});
+  });
+  expect(await (await call('listener/event',listener,event)).json()).toEqual({status:'pending'});
+  vi.mocked(Date.now).mockReturnValue(now+61000);
+  await flushConnections(testEnv);
+  expect(JSON.parse(String(pushRequests.at(-1)?.init?.body)).type).toBe('listener_disconnected');
+  vi.mocked(Date.now).mockReturnValue(now+121000);
+  expect(await runReminder(testEnv,parent.deviceId)).toBe(true);
+  expect(JSON.parse(String(pushRequests.at(-1)?.init?.body)).type).toBe('listener_disconnected');
+  await flushPending(testEnv);
+  const backupTokens=['c'.repeat(64),'d'.repeat(64)];
+  const backupCries=pushRequests.filter(push=>JSON.parse(String(push.init?.body)).eventId===event.eventId&&backupTokens.some(token=>push.url.endsWith(token)));
+  expect(backupCries.map(push=>push.url.split('/').at(-1))).toEqual(backupTokens);
+ });
+ it.each([
+  ['both destinations are rejected','a',413],['the only registered phone is rejected','phone',502]
+ ] as const)('keeps reminding the primary caregiver when %s',async(_name,registered,code)=>{
+  const {parent,partner,listener}=await family();
+  if(registered==='phone')await call('device/push-token',parent,{token:'a'.repeat(64)});else await tokens(parent,'a');
+  const duty=(await status(parent)).caregiverDuty;
+  expect((await call('caregivers/duty',parent,{revision:duty.revision,caregiverId:partner.deviceId,secondaryEnabled:false})).status).toBe(200);
+  const count=registered==='phone'?1:2;
+  for(let i=0;i<count;i++)pushResponses.push({body:JSON.stringify({reason:'PayloadTooLarge'}),status:code});
+  const event=alert(listener);expect(await (await call('listener/event',listener,event)).json()).toEqual({status:'failed'});
+  expect(pushRequests).toHaveLength(count);
+  vi.spyOn(Date,'now').mockReturnValue(Date.now()+6000);mockPush(200,count);
+  expect(await runReminder(testEnv,parent.deviceId)).toBe(true);expect(pushRequests).toHaveLength(count*2);
+ });
+ it('repairs a lost reminder timer after every family push was rejected',async()=>{
+  const {parent,listener}=await family();await tokens(parent,'a');
+  for(let i=0;i<2;i++)pushResponses.push({body:JSON.stringify({reason:'PayloadTooLarge'}),status:413});
+  await call('listener/event',listener,alert(listener));
+  const reminders=env.ALERT_REMINDERS.getByName(parent.deviceId);
+  await runInDurableObject(reminders,async(_instance,state)=>state.storage.deleteAlarm());
+  await flushPending(testEnv);
+  expect(await runInDurableObject(reminders,async(_instance,state)=>state.storage.getAlarm())).not.toBeNull();
+ });
+ it('recovers a family event already stuck on rejected or cancelled deliveries',async()=>{
+  const {parent,listener}=await family();await tokens(parent,'a');
+  mockPush(200,2);const event=alert(listener);await call('listener/event',listener,event);
+  await env.DB.batch([env.DB.prepare("UPDATE events SET status='blocked',next_attempt=0,sent_at=NULL WHERE event_id=?").bind(event.eventId),
+   env.DB.prepare("UPDATE caregiver_deliveries SET state=CASE target WHEN 'phone' THEN 'failed' ELSE 'cancelled' END WHERE event_id=?").bind(event.eventId)]);
+  const now=Date.now(),clock=vi.spyOn(Date,'now').mockReturnValue(now+6000);
+  await runReminder(testEnv,parent.deviceId);expect(pushRequests).toHaveLength(2);
+  clock.mockReturnValue(now+12000);mockPush(200,2);
+  await runReminder(testEnv,parent.deviceId);expect(pushRequests).toHaveLength(4);
+ });
+ it('sends a partner’s own test to that partner, who alone can confirm it',async()=>{
+  const {parent,partner}=await family();await tokens(parent,'a');await tokens(partner,'c');
+  mockPush(200,2);expect(await (await call('test-push',partner)).json()).toEqual({status:'sent'});
+  expect(pushRequests.map(r=>r.url.slice(-64)).sort()).toEqual(['c'.repeat(64),'d'.repeat(64)]);
+  const own=(await status(partner)).alerts;expect(own).toHaveLength(1);expect(own[0].isTest).toBe(true);
+  expect((await status(parent)).alerts).toHaveLength(0);
+  expect((await call('alert/acknowledge',parent,{eventId:own[0].eventId})).status).toBe(403);
+  expect((await call('alert/acknowledge',partner,{eventId:own[0].eventId})).status).toBe(200);
+  expect((await status(partner)).alerts[0].acknowledgedAt).not.toBeNull();
+  // Once confirmed it still belongs only to the partner.
+  expect((await status(parent)).alerts).toHaveLength(0);
+  mockPush(200,2);expect((await call('test-push',parent)).status).toBe(200);
+  expect(pushRequests.slice(2).map(r=>r.url.slice(-64)).sort()).toEqual(['a'.repeat(64),'b'.repeat(64)]);
+ });
+ it.each([['phone','a Watch',503,'Watch'],['watch','an iPhone',503,'iPhone']] as const)('tells the partner when only the %s test was sent, not %s',async(sent,_other,code,named)=>{
+  const {partner}=await family();await tokens(partner,'c');
+  vi.stubGlobal('fetch',vi.fn(async(input:string|URL|Request)=>{
+   const target=String(input).endsWith('d'.repeat(64))?'watch':'phone';
+   return target===sent?new Response('',{status:200}):new Response(JSON.stringify({reason:'ServiceUnavailable'}),{status:503});
+  }));
+  const response=await call('test-push',partner);
+  expect(response.status).toBe(code);expect(await response.text()).toContain(`your ${named}.`);
+  expect(await env.DB.prepare('SELECT status FROM events').first('status')).toBe('uncertain');
+ });
+ it('drops a partner’s rejected token and never retries that test to the owner',async()=>{
+  const {parent,partner}=await family();await tokens(parent,'a');await tokens(partner,'c');
+  pushResponses.push({body:JSON.stringify({reason:'Unregistered'}),status:410},{body:JSON.stringify({reason:'Unregistered'}),status:410});
+  expect((await call('test-push',partner)).status).toBe(503);
+  expect(await env.DB.prepare('SELECT push_token,watch_push_token FROM devices WHERE id=?').bind(partner.deviceId).first()).toEqual({push_token:null,watch_push_token:null});
+  expect((await call('test-push',partner)).status).toBe(409);
+  await flushPending(testEnv);expect(pushRequests).toHaveLength(2);
+ });
  it('joins once, shares nursery configuration, and keeps per-person opt-outs through exclusive role swaps',async()=>{
   const {parent,partner,listener,invitation}=await family();
   const owner=await status(parent),member=await status(partner);
@@ -4056,6 +5527,34 @@ describe('two caregiver families',()=>{
   expect((await status(parent)).snoozedBy).toBe(partner.deviceId);
   const before=pushRequests.length;expect(await runReminder(testEnv,parent.deviceId)).toBe(true);expect(pushRequests).toHaveLength(before);
  });
+ it('keeps the escalation deadline when unanswered crying continues as a new episode',async()=>{
+  const {parent,partner,listener}=await family();await tokens(parent,'a');await tokens(partner,'c');
+  const start=Date.now();vi.spyOn(Date,'now').mockReturnValue(start);
+  const at=(ms:number)=>vi.mocked(Date.now).mockReturnValue(start+ms);
+  const planned=async(id:string)=>JSON.parse((await env.DB.prepare('SELECT caregiver_plan FROM events WHERE event_id=?').bind(id).first<string>('caregiver_plan'))!);
+  const toPartner=()=>pushRequests.filter(p=>p.url.includes('c'.repeat(64))||p.url.includes('d'.repeat(64)));
+  const first=alert(listener);mockPush(200,2);await call('listener/event',listener,first);
+  at(90000);mockPush(200,2);await runReminder(testEnv,parent.deviceId);
+  // Playing a nursery sound restarts the microphone: same cry, new episode.
+  at(95000);const second={...alert(listener),createdAt:new Date(start+95000).toISOString()};
+  mockPush(200,2);await call('listener/event',listener,second);
+  expect((await planned(second.eventId)).started).toBe((await planned(first.eventId)).started);
+  expect(toPartner()).toHaveLength(0);
+  at(121000);mockPush(200,4);await runReminder(testEnv,parent.deviceId);
+  expect(toPartner()).toHaveLength(2);
+ });
+ it.each(['acknowledged','settled','stale'] as const)('starts a new escalation timer after an earlier alert was %s',async(earlier)=>{
+  const {parent,partner,listener}=await family();await tokens(parent,'a');await tokens(partner,'c');
+  const start=Date.now();vi.spyOn(Date,'now').mockReturnValue(start);
+  const first=alert(listener);mockPush(200,2);await call('listener/event',listener,first);
+  const column={acknowledged:'acknowledged_at',settled:'resolved_at',stale:null}[earlier];
+  if(column)await env.DB.prepare(`UPDATE events SET ${column}=? WHERE event_id=?`).bind(new Date(start).toISOString(),first.eventId).run();
+  const later=start+(earlier==='stale'?120000:30000);vi.mocked(Date.now).mockReturnValue(later);
+  const second={...alert(listener),createdAt:new Date(later).toISOString()};
+  mockPush(200,2);await call('listener/event',listener,second);
+  const plan=JSON.parse((await env.DB.prepare('SELECT caregiver_plan FROM events WHERE event_id=?').bind(second.eventId).first<string>('caregiver_plan'))!);
+  expect(plan.started).toBe(later);
+ });
  it('honors secondary opt-out immediately, allows a new primary, and revokes only the departing partner',async()=>{
   const {parent,partner,listener}=await family();await tokens(parent,'a');await tokens(partner,'c');
   let duty=(await status(parent)).caregiverDuty;
@@ -4064,7 +5563,7 @@ describe('two caregiver families',()=>{
   expect(pushRequests.map(p=>p.url)).toEqual(expect.arrayContaining([expect.stringContaining('c'.repeat(64)),expect.stringContaining('d'.repeat(64))]));
   expect((await status(parent)).alerts).toHaveLength(0);
   const secondPartner=device('parent');await register(secondPartner);
-  expect((await call('caregivers/invite',parent,{name:'Jordan'})).status).toBe(409);
+  expect((await call('caregivers/invite',parent,{name:'Sam'})).status).toBe(409);
   expect((await call('pairing/remove',partner)).status).toBe(200);
   expect((await status(partner)).paired).toBe(false);expect((await status(parent)).paired).toBe(true);
   expect((await status(parent)).caregiverDuty.primaryId).toBe(parent.deviceId);
@@ -4120,6 +5619,51 @@ describe('two caregiver families',()=>{
   expect((await status(parent)).alerts).toHaveLength(0);expect((await status(partner)).alerts).toHaveLength(1);
  });
 
+ const repeatingPhoneTest={alarmKit:false,phone:true,watch:false,repeatInterval:5,count:3,
+  sharedCollapseIDs:false,distinctRequestIDs:false,coalesceRepeats:false,groupNotifications:false,phoneHeadStartMS:0};
+
+ it('lets the nursery view and stop an invited caregiver’s repeating test after its first push',async()=>{
+  const {parent,partner,listener}=await family();await tokens(partner,'c');
+  expect(await (await call('alert-test',listener,undefined,'GET')).json()).toEqual({session:null});
+  const id=crypto.randomUUID(),now=Date.now(),clock=vi.spyOn(Date,'now').mockReturnValue(now);
+  expect((await call('alert-test',partner,{id,configuration:repeatingPhoneTest})).status).toBe(200);
+  const pair=await env.DB.prepare('SELECT created_at FROM pairs WHERE parent_id=?').bind(parent.deviceId).first<{created_at:number}>();
+  const stub=env.ALERT_TESTS.get(env.ALERT_TESTS.idFromName(`${parent.deviceId}|${listener.deviceId}|${pair!.created_at}|${partner.deviceId}`));
+  clock.mockReturnValue(now+10000);
+  mockPush();expect(await runDurableObjectAlarm(stub)).toBe(true);
+  expect(pushRequests.map(r=>r.url)).toEqual([expect.stringContaining('c'.repeat(64))]);
+  expect.soft(await (await call('alert-test',listener,undefined,'GET')).json()).toMatchObject({session:{id,state:'running',completedCount:1}});
+  expect.soft(await (await call('alert-test/stop',listener,{id})).json()).toMatchObject({session:{id,state:'stopped',nextAt:null}});
+  clock.mockReturnValue(now+15000);
+  await runDurableObjectAlarm(stub);
+  expect(pushRequests).toHaveLength(1);
+ });
+
+ it('lets the nursery stop either caregiver’s test by ID and ignores a stale stop',async()=>{
+  const {parent,partner,listener}=await family();await tokens(parent,'a');await tokens(partner,'c');
+  const partnerId=crypto.randomUUID(),ownerId=crypto.randomUUID(),now=Date.now(),clock=vi.spyOn(Date,'now').mockReturnValue(now);
+  expect((await call('alert-test',partner,{id:partnerId,configuration:repeatingPhoneTest})).status).toBe(200);
+  clock.mockReturnValue(now+1000);
+  expect((await call('alert-test',parent,{id:ownerId,configuration:repeatingPhoneTest})).status).toBe(200);
+  expect(await (await call('alert-test',listener,undefined,'GET')).json()).toMatchObject({session:{id:ownerId,state:'scheduled'}});
+  expect((await call('alert-test/stop',listener,{id:'not-a-uuid'})).status).toBe(400);
+  expect(await (await call('alert-test/stop',listener,{id:crypto.randomUUID()})).json()).toMatchObject({session:{id:ownerId,state:'scheduled'}});
+  expect(await (await call('alert-test',partner,undefined,'GET')).json()).toMatchObject({session:{id:partnerId,state:'scheduled'}});
+  expect(await (await call('alert-test/stop',listener,{id:ownerId})).json()).toMatchObject({session:{id:ownerId,state:'stopped'}});
+  expect(await (await call('alert-test',listener,undefined,'GET')).json()).toMatchObject({session:{id:partnerId,state:'scheduled'}});
+  expect(await (await call('alert-test/stop',listener,{id:crypto.randomUUID()})).json()).toMatchObject({session:{id:partnerId,state:'scheduled'}});
+  expect(await (await call('alert-test/stop',listener,{id:partnerId})).json()).toMatchObject({session:{id:partnerId,state:'stopped'}});
+  expect(await (await call('alert-test',listener,undefined,'GET')).json()).toMatchObject({session:{id:ownerId,state:'stopped'}});
+ });
+
+ it('expires a family alert by its createdAt even when the upload arrives late',async()=>{
+  const {parent,partner,listener}=await family();await tokens(parent,'a');await tokens(partner,'c');
+  const pairedAt=Date.now()-30*3600000,createdAt=Date.now()-25*3600000;
+  await env.DB.batch([env.DB.prepare('UPDATE pairs SET created_at=? WHERE parent_id=?').bind(pairedAt,parent.deviceId),env.DB.prepare('UPDATE caregiver_families SET pair_created_at=? WHERE owner_id=?').bind(pairedAt,parent.deviceId)]);
+  const event={...alert(listener),createdAt:new Date(createdAt).toISOString(),cryStartedAt:new Date(createdAt-300000).toISOString()};
+  expect((await call('listener/event',listener,event)).status).toBe(200);expect(pushRequests).toHaveLength(0);
+  expect(await env.DB.prepare('SELECT last_error FROM events WHERE event_id=?').bind(event.eventId).first('last_error')).toBe('expired_event');
+ });
  it('starts escalation from server dispatch rather than a delayed upload’s client timestamp',async()=>{
   const {parent,partner,listener}=await family();await tokens(parent,'a');await tokens(partner,'c');
   const began=Date.now(),pairedAt=began-3600000;
@@ -4199,7 +5743,7 @@ describe('two caregiver families',()=>{
   const replacement=device('listener');await register(replacement);
   const nursery=await(await call('pairing/create',parent)).json() as {code:string};
   expect((await call('pairing/claim',replacement,{code:nursery.code})).status).toBe(200);
-  const invite=await(await call('caregivers/invite',parent,{name:'Jordan'})).json() as {code:string};
+  const invite=await(await call('caregivers/invite',parent,{name:'Sam'})).json() as {code:string};
   expect((await call('caregivers/join',partner,{code:invite.code,name:'Alex'})).status).toBe(200);
  });
  it('does not send secondary notifications after an opt-out during primary delivery',async()=>{
@@ -4257,7 +5801,7 @@ describe('two caregiver families',()=>{
  it('repairs stale family records from an earlier nursery pairing when inviting again',async()=>{
   const {parent,partner}=await family();
   await env.DB.prepare('UPDATE caregiver_families SET pair_created_at=pair_created_at-1').run();
-  const response=await call('caregivers/invite',parent,{name:'Jordan'});expect(response.status).toBe(200);
+  const response=await call('caregivers/invite',parent,{name:'Sam'});expect(response.status).toBe(200);
   const {code}=await response.json() as {code:string};
   expect((await call('caregivers/join',partner,{code,name:'Alex'})).status).toBe(200);
   expect((await status(parent)).caregiverDuty.caregivers).toHaveLength(2);
@@ -4295,6 +5839,24 @@ describe('two caregiver families',()=>{
   expect((await status(listener)).monitoring).toBe(true);
   expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM monitoring_commands').first('n')).toBe(0);
  });
+ it('journals which side made a control request, by role only',async()=>{
+  const {parent,partner,listener}=await family(),single=await paired();
+  const actor=async(d:TestDevice,path:string,body?:unknown,method='POST')=>{
+   const response=await call(path,d,body,method);expect(response.status).toBe(200);
+   const row=await env.DB.prepare('SELECT details FROM diagnostics WHERE request_id=?').bind(response.headers.get('x-request-id')).first<{details:string|null}>();
+   return {actor:JSON.parse(row?.details??'{}').actor,details:row?.details??''};
+  };
+  const pause=()=>({id:crypto.randomUUID(),enabled:false});
+  expect((await actor(parent,'monitoring',pause())).actor).toBe('owner');
+  const fromPartner=await actor(partner,'monitoring',pause());
+  expect(fromPartner.actor).toBe('partner');
+  expect((await actor(listener,'monitoring',pause())).actor).toBe('listener');
+  expect((await actor(single.parent,'monitoring',pause())).actor).toBe('parent');
+  // A label, never an identity, and only on people's control actions.
+  for(const id of [parent.deviceId,partner.deviceId,listener.deviceId])expect(fromPartner.details).not.toContain(id);
+  expect(fromPartner.details).not.toContain('Alex');
+  expect((await actor(partner,'timeline',undefined,'GET')).actor).toBeUndefined();
+ });
  it('lets the paired nursery snooze and resume the household without stopping monitoring',async()=>{
   const {parent,partner,listener}=await family(),event=alert(listener);
   expect((await call('listener/heartbeat',listener,{listenerId:listener.deviceId,timestamp:new Date().toISOString(),monitoring:true,microphoneActive:true,powerConnected:true,state:'quiet',episodes:[]})).status).toBe(200);
@@ -4309,6 +5871,17 @@ describe('two caregiver families',()=>{
   expect(Date.parse((await status(parent)).alertsMutedUntil)).toBeLessThanOrEqual(Date.now());
   expect((await status(listener)).monitoring).toBe(true);
   expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM monitoring_commands').first('n')).toBe(0);
+ });
+ it('lets either caregiver extend the shared snooze and shows who did',async()=>{
+  const {parent,partner,listener}=await family(),event=alert(listener);await call('listener/event',listener,event);
+  await call('alert/acknowledge',parent,{eventId:event.eventId});
+  const before=await status(parent);expect(before.snoozedBy).toBe(parent.deviceId);
+  expect((await call('alert/extend',partner,{expectedUntil:Date.parse(before.alertsMutedUntil),duration:1200})).status).toBe(200);
+  const after=await status(parent);
+  expect(Date.parse(after.alertsMutedUntil)).toBeGreaterThan(Date.now()+1190000);expect(after.snoozedBy).toBe(partner.deviceId);
+  expect((await status(partner)).alertsMutedUntil).toBe(after.alertsMutedUntil);
+  const other=await paired();
+  expect((await call('alert/extend',other.parent,{expectedUntil:Date.parse(after.alertsMutedUntil),duration:600})).status).toBe(409);
  });
  it('rejects an unpaired or different nursery and does not let the Listener acknowledge caregiver tests',async()=>{
   const {parent,listener}=await family(),event=alert(listener);await call('listener/event',listener,event);
@@ -4340,7 +5913,7 @@ describe('two caregiver families',()=>{
  it('invalidates an unused nursery pairing code when a caregiver joins a family',async()=>{
   const {parent,listener}=await paired(),partner=device('parent');await register(partner);
   const nurseryCode=await(await call('pairing/create',partner)).json() as {code:string};
-  const invitation=await(await call('caregivers/invite',parent,{name:'Jordan'})).json() as {code:string};
+  const invitation=await(await call('caregivers/invite',parent,{name:'Sam'})).json() as {code:string};
   expect((await call('caregivers/join',partner,{code:invitation.code,name:'Alex'})).status).toBe(200);
   const otherListener=device('listener');await register(otherListener);
   expect((await call('pairing/claim',otherListener,{code:nurseryCode.code})).status).toBe(400);

@@ -14,6 +14,8 @@ import UIKit
     private(set) var status = "Off. Existing notifications remain enabled."
     weak var log: DiagnosticLog?
     private let defaults: UserDefaults
+    private let activeAlarmIDs: () throws -> [UUID]
+    private let cancelAlarm: (UUID) throws -> Void
     private static let alertSession: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.waitsForConnectivity = false
@@ -48,8 +50,12 @@ import UIKit
         get { (defaults.data(forKey: recordsKey)).flatMap { try? JSONDecoder().decode([Record].self, from: $0) } ?? [] }
         set { defaults.set(try? JSONEncoder().encode(newValue), forKey: recordsKey) }
     }
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard,
+         activeAlarmIDs: @escaping () throws -> [UUID] = { try AlarmManager.shared.alarms.map(\.id) },
+         cancelAlarm: @escaping (UUID) throws -> Void = { try AlarmManager.shared.cancel(id: $0) }) {
         self.defaults = defaults
+        self.activeAlarmIDs = activeAlarmIDs
+        self.cancelAlarm = cancelAlarm
         enabled = defaults.bool(forKey: "silentWatchAlarmsEnabled")
         appWakeEnabled = defaults.object(forKey: "alarmMethodAppWake") as? Bool ?? true
         extensionEnabled = defaults.bool(forKey: "alarmMethodExtension")
@@ -250,6 +256,7 @@ import UIKit
                 acknowledgementPending: !(defaults.stringArray(forKey: pendingKey) ?? []).isEmpty,
                 localMutedUntil: defaults.object(forKey: "silentCryAlarmMutedUntil") as? Date,
                 stoppedBefore: defaults.object(forKey: "silentCryAlarmStoppedBefore") as? Date,
+                syncedAt: defaults.object(forKey: "silentCryAlarmAcknowledgementsSyncedAt") as? Date,
                 evidence: serverEvidence, now: Date())
         }
         do {
@@ -323,7 +330,7 @@ import UIKit
             saved.append(Record(episodeID: request.episodeID, eventID: request.eventID, snoozeDuration: snoozeDuration, scheduledAt: Date(),
                                 isTest: request.isTest ? true : nil, alarmAt: fireAt))
             records = Array(saved.suffix(64))
-            let configuration = SilentAlarmScheduling.configuration(for: request, at: fireAt)
+            let configuration = SilentAlarmScheduling.configuration(for: request, at: fireAt, snoozeDuration: snoozeDuration)
             stage = .schedule; record("started")
             // Local processing can also stall. Discard expired validation and
             // fall back to the push, still honoring all newer negative evidence.
@@ -391,18 +398,43 @@ import UIKit
         mergeExtensionAttempts()
         defer { publishSnapshot() }
         guard enabled || records.contains(where: { $0.eventID == eventID }) else { return }
-        guard SilentCryAlarmSnooze(defaults: defaults).apply(eventID: eventID, duration: duration, now: actedAt ?? Date()) else { return }
-        revision += 1
-        cancelAll(reason: "snoozed")
-        status = "Alerts snoozed. Acknowledgement syncs when connected."
+        let now = Date(), tappedAt = min(actedAt ?? now, now), until = tappedAt.addingTimeInterval(duration)
+        guard SilentCryAlarmSnooze(defaults: defaults).apply(eventID: eventID, duration: duration, now: tappedAt) else { return }
+        if until > now {
+            revision += 1
+            pendingReceipts = []
+            let ids = Set(records.filter { $0.isTest != true }.map(\.episodeID))
+            if !ids.isEmpty { cancel(ids, reason: "snoozed", operation: "cancel_real_alarms") }
+            status = "Alerts snoozed. Acknowledgement syncs when connected."
+        }
+        // A Snooze that arrives after its window ended leaves alarms alone: the episode
+        // may be active again, and the service would not request another alarm for it.
+        // The next status sync cancels alarms for episodes that are over.
         trace("snoozed", eventID)
     }
 
-    func acknowledgeKnownEvent(_ eventID: UUID) {
+    /// A Snooze tapped on the Watch can be relayed long after the tap, so it counts from then.
+    func receiveWatchSnooze(_ command: WatchCommand, eventID: UUID, duration: Double) {
+        if command.isTest == false {
+            snoozeLocally(eventID: eventID, duration: duration, actedAt: command.issuedAt)
+            return
+        }
+
         mergeExtensionAttempts()
-        guard let record = records.first(where: { $0.eventID == eventID }) else { return }
-        guard record.isTest != true else { cancelTestAlarms(); return }
-        snoozeLocally(eventID: eventID, duration: record.snoozeDuration)
+        guard let record = records.first(where: { $0.eventID == eventID }) else {
+            // Each round of a repeating test has its own event, but its alarm keeps the
+            // event that started it. Stop test alarms the tap could refer to, never a
+            // test alarm scheduled after it.
+            guard command.isTest == true else { return }
+            let ids = Set(records.filter { $0.isTest == true && $0.scheduledAt <= command.issuedAt }.map(\.episodeID))
+            if !ids.isEmpty { cancel(ids, reason: "test_stopped", operation: "cancel_tests") }
+            return
+        }
+        if record.isTest == true {
+            cancel([record.episodeID], reason: "test_stopped", operation: "cancel_tests")
+        } else if command.isTest == nil {
+            snoozeLocally(eventID: eventID, duration: record.snoozeDuration, actedAt: command.issuedAt)
+        }
     }
 
     func flushAcknowledgements(using client: any BackendServing, limit: Int = 2) async {
@@ -475,10 +507,10 @@ import UIKit
 
     private func cancel(_ ids: Set<UUID>, reason: String, operation: String) {
         do {
-            for alarm in try AlarmManager.shared.alarms where ids.contains(alarm.id) {
-                try AlarmManager.shared.cancel(id: alarm.id)
-                (log ?? DiagnosticLog()).silentCryAlarmCancelled(episodeID: alarm.id,
-                    eventID: records.first(where: { $0.episodeID == alarm.id })?.eventID, reason: reason)
+            for id in try activeAlarmIDs() where ids.contains(id) {
+                try cancelAlarm(id)
+                (log ?? DiagnosticLog()).silentCryAlarmCancelled(episodeID: id,
+                    eventID: records.first(where: { $0.episodeID == id })?.eventID, reason: reason)
             }
         } catch { trace("failed", operation: operation, error: error) }
     }
@@ -585,7 +617,8 @@ import UIKit
             localMutedUntil: defaults.object(forKey: "silentCryAlarmMutedUntil") as? Date,
             stoppedBefore: defaults.object(forKey: "silentCryAlarmStoppedBefore") as? Date,
             evidence: serverEvidence, snoozeDuration: snoozeDuration, publishedAt: .distantPast,
-            handledExtensionStopKeys: defaults.stringArray(forKey: "alarmExtensionConsumedStopKeys") ?? [])
+            handledExtensionStopKeys: defaults.stringArray(forKey: "alarmExtensionConsumedStopKeys") ?? [],
+            acknowledgementsSyncedAt: defaults.object(forKey: "silentCryAlarmAcknowledgementsSyncedAt") as? Date)
         // Polling refreshes only the evidence timestamp; rewrite when anything else changes.
         if let last = lastSnapshot {
             var comparable = snapshot; comparable.evidence = last.evidence

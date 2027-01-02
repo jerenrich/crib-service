@@ -17,6 +17,9 @@ public struct SoundLevelFrame: Codable, Equatable, Sendable {
     public var requestIDs: [String]?
     /// Unix timestamps of alert notifications created within the visible chart window.
     public var notificationTimes: [TimeInterval]?
+    /// The baby-cry score (0…1) that was current at each reading in `levels`,
+    /// nil where none was fresh. Absent from older Listeners.
+    public var cryScores: [Double?]? = nil
 
     public var isValid: Bool {
         type == "levels" && sampledAt.isFinite && (0...32_503_680_000).contains(sampledAt) && levels.count == Self.barCount
@@ -29,8 +32,85 @@ public struct SoundLevelFrame: Codable, Equatable, Sendable {
         && (requestID.map { UUID(uuidString: $0) != nil } ?? true)
         && (requestIDs?.count ?? 0) <= 16
         && (requestIDs ?? []).allSatisfy { UUID(uuidString: $0) != nil }
+        && (cryScores.map { scores in
+            scores.count == Self.barCount && scores.allSatisfy { $0.map { $0.isFinite && (0...1).contains($0) } ?? true }
+        } ?? true)
     }
     public var episodeDuration: TimeInterval? { episodeStartedAt.map { max(0, sampledAt - $0) } }
+
+    /// The Worker's per-message limit, in bytes (the JSON is ASCII). It closes
+    /// the socket on a larger message.
+    public static let maximumRelayBytes = 4096
+    /// JSON for the relay, within the Worker's limit. A frame that is too big
+    /// first has its levels rounded to 0.01 dB, finer than either phone shows,
+    /// so the Parent keeps its cry lane; only then is the optional lane dropped.
+    /// Nil if it still doesn't fit.
+    public func relayData() -> Data? {
+        let encoder = JSONEncoder()
+        var frame = self
+        for shrink in 0...2 {
+            if shrink == 1 { frame.levels = levels.map { ($0 * 100).rounded() / 100 } }
+            if shrink == 2 { guard frame.cryScores != nil else { return nil }; frame.cryScores = nil }
+            guard let data = try? encoder.encode(frame) else { return nil }
+            if data.count <= Self.maximumRelayBytes { return data }
+        }
+        return nil
+    }
+}
+
+/// The classifier's baby-cry score beside each chart reading, so the cry lane
+/// lines up with the sound bars without mapping the model's clock onto wall
+/// time. Each reading takes the latest score received no more than
+/// `maximumAge` before it. Presentation only: detection never reads this.
+public struct CryScoreTrack: Sendable, Equatable {
+    public static let maximumAge: TimeInterval = 3
+    public private(set) var scores: [Double?] = Array(repeating: nil, count: SoundLevelFrame.barCount)
+    private var latest: Double?
+    private var latestAt: Date?
+    /// The current capture, once seen: late results from an earlier one are not shown.
+    private var captureID: UUID?
+    public init() {}
+    /// A fixed history ending at the newest reading, for UI tests.
+    init(scores: [Double?]) {
+        self.scores = Array((Array(repeating: nil, count: SoundLevelFrame.barCount) + scores).suffix(SoundLevelFrame.barCount))
+    }
+
+    /// The score beside the newest reading.
+    public var current: Double? { scores.last ?? nil }
+
+    mutating func receive(_ event: SoundClassificationEvent, at now: Date) {
+        switch event {
+        case .result(let score):
+            // The callback stamp is always fresh; bound the audio's own capture
+            // time too, as the detector does, so a lagging reply is not "now".
+            let capturedEnd = score.audioWindowEndAt ?? score.windowEnd
+            guard captureID.map({ score.captureID == $0 }) ?? true,
+                  score.confidence.isFinite, (0...1).contains(score.confidence),
+                  (-1...Self.maximumAge).contains(now.timeIntervalSince(score.observedAt)),
+                  (-1...Self.maximumAge).contains(now.timeIntervalSince(capturedEnd)) else { return }
+            // Two decimals are all the chart can show and keep frames small.
+            // Round down, so a score below the alert threshold never reads as at it.
+            // The epsilon keeps an exact 0.29 (28.999… after scaling) at 29%.
+            latest = (score.confidence * 100 + 1e-9).rounded(.down) / 100; latestAt = now
+        case .started(let id, _, _, _, _):
+            captureID = id
+            latest = nil; latestAt = nil
+        case .stopped, .unavailable, .droppedEvents:
+            // A new or lost capture must not lend its last score to later sound.
+            latest = nil; latestAt = nil
+        case .droppedBuffers, .unmappedResult:
+            break
+        }
+    }
+
+    mutating func append(readingAt time: Date) {
+        let fresh = latestAt.map { (-1...Self.maximumAge).contains(time.timeIntervalSince($0)) } ?? false
+        scores.append(fresh ? latest : nil)
+        scores.removeFirst(scores.count - SoundLevelFrame.barCount)
+    }
+
+    /// Clears the lane with the meter. The capture itself carries on.
+    mutating func reset() { let id = captureID; self = CryScoreTrack(); captureID = id }
 }
 
 /// A Parent-issued challenge bounds end-to-end age without requiring the two

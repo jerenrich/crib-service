@@ -29,16 +29,30 @@ export interface TimingDetails {
   member?:'owner'|'partner';duty?:'primary'|'secondary';primary?:'owner'|'partner';
   revision?:number;repaired_events?:number;escalation_seconds?:number;secondary_enabled?:boolean;
  };
+ /** Who made a control request, by role only. Never a device identity or name. */
+ actor?:'listener'|'parent'|'owner'|'partner';
  live_sound?:{
   phase:'connected'|'command_relayed'|'confirmation_relayed'|'rejected'|'failed'|'closed';
   role?:'parent'|'listener';reason?:'invalid_message'|'rate_limit'|'wrong_role'|'pairing_store'|'internal_error'|'transport'|'pairing_ended'|'peer_closed'|'playbackFailed'|'expired'|'unavailable';
   close_code?:number;recipients?:number;connection_id?:string;
  };
+ /** Reported minus accepted alert duration, when validation corrected it. */
+ alert_duration_corrected_s?:number;
+ /** Seconds validation moved cryStartedAt to keep a clamped duration consistent. */
+ alert_start_corrected_s?:number;
+ /** Unknown alert fields discarded by validation. */
+ alert_ignored_fields?:number;
+ /** An unsupported alert reason was discarded by validation. */
+ alert_reason_ignored?:boolean;
+ /** A corrected alert was too old to notify anyone; it was stored as expired. */
+ alert_stale?:boolean;
  alarm_wake_requested?:boolean;alarm_extension_requested?:boolean;alarm_attempt?:AlarmAttemptDetails;
  spans?:Partial<Record<Span,number>>;
  db_stages?:Partial<Record<Span,DatabaseMetrics>>;
  db_calls?:number; db_sql_ms?:number; db_rows_read?:number; db_rows_written?:number; db_attempts?:number;
  apns_reason?:AppleReason; apns_environment?:'development'|'production';
+ /** The configured APNs host rejected the token as BadDeviceToken; the other host was tried once. */
+ apns_environment_fallback?:boolean;
  transport?:'timeout'|'network'; provider_token_cached?:boolean; provider_token_age_s?:number;
  provider_token_source?:'memory'|'in_flight'|'coordinator_reused'|'coordinator_created';provider_token_ref?:string;
  apns_started_at_ms?:number; apns_response_at_ms?:number; apns_unique_id?:string; colo?:string;
@@ -49,7 +63,8 @@ export interface TimingDetails {
  claim_result_source?:'reply'|'receipt';claim_receipt_outcome?:'matched'|'missing'|'error';
  heartbeat_result_source?:'reply'|'receipt';heartbeat_receipt_outcome?:'matched'|'missing'|'error';
  client_request_id?:string;in_flight_span?:Span;in_flight_ms?:number;
- dispatch_source?:'upload'|'reminder'|'maintenance'|'connection'|'watch_test';
+ dispatch_source?:'upload'|'reminder'|'maintenance'|'connection'|'watch_test'|'restart_warning'|'network_check_in';
+ restart_warning?:'heads_up'|'reminder'|'home';
  observed_status?:'pending'|'sending'|'sent'|'blocked'|'uncertain'|'failed';
  exit_reason?:'acknowledged'|'suppressed'|'resolved'|'in_flight'|'already_sent'|'backoff'|'not_pending'|'not_found'|'not_created'|'no_pair'|'monitoring_stopped'|'no_pending_alert'|'stale_heartbeat'|'not_crying'|'below_threshold'|'muted'|'not_due'|'superseded';
  push_outcome?:'sent'|'retry'|'blocked'|'uncertain'|'failed';
@@ -274,7 +289,14 @@ export function safeTimingDetails(value:TimingDetails|undefined):string|null {
   if(typeof live.connection_id==='string'&&/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(live.connection_id))detail.connection_id=live.connection_id.toLowerCase();
   safe.live_sound=detail;
  }
+ if(['listener','parent','owner','partner'].includes(value.actor!))safe.actor=value.actor;
  if(typeof value.alarm_wake_requested==='boolean')safe.alarm_wake_requested=value.alarm_wake_requested;
+ const seconds=(n:unknown)=>typeof n==='number'&&Number.isFinite(n)&&Math.abs(n)<=1e9?Math.round(n*1000)/1000:undefined;
+ const corrected=seconds(value.alert_duration_corrected_s);if(corrected!==undefined&&Math.abs(corrected)<=604800)safe.alert_duration_corrected_s=corrected;
+ const moved=seconds(value.alert_start_corrected_s);if(moved!==undefined)safe.alert_start_corrected_s=moved;
+ const ignored=value.alert_ignored_fields;if(typeof ignored==='number'&&Number.isInteger(ignored)&&ignored>0&&ignored<=1000)safe.alert_ignored_fields=ignored;
+ if(value.alert_reason_ignored===true)safe.alert_reason_ignored=true;
+ if(value.alert_stale===true)safe.alert_stale=true;
  if(typeof value.alarm_extension_requested==='boolean')safe.alarm_extension_requested=value.alarm_extension_requested;
  if(value.alarm_attempt)safe.alarm_attempt=safeAlarmAttempt(value.alarm_attempt);
  const number=(n:unknown)=>typeof n==='number'&&Number.isFinite(n)&&n>=0&&n<=1e15;
@@ -322,6 +344,7 @@ export function safeTimingDetails(value:TimingDetails|undefined):string|null {
  if(spans.includes(value.in_flight_span!))safe.in_flight_span=value.in_flight_span;
  if(appleReasons.includes(value.apns_reason!))safe.apns_reason=value.apns_reason;
  if(['development','production'].includes(value.apns_environment!))safe.apns_environment=value.apns_environment;
+ if(value.apns_environment_fallback===true)safe.apns_environment_fallback=true;
  if(['timeout','network'].includes(value.transport!))safe.transport=value.transport;
  if(typeof value.apns_unique_id==='string'&&/^(?:[0-9a-f]{32,64}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.test(value.apns_unique_id))safe.apns_unique_id=value.apns_unique_id.toLowerCase();
  if(value.apns_id_mode==='distinct_request')safe.apns_id_mode=value.apns_id_mode;
@@ -334,7 +357,8 @@ export function safeTimingDetails(value:TimingDetails|undefined):string|null {
  if(['memory','in_flight','coordinator_reused','coordinator_created'].includes(value.provider_token_source!))safe.provider_token_source=value.provider_token_source;
  if(typeof value.provider_token_ref==='string'&&/^[0-9a-f]{64}$/.test(value.provider_token_ref))safe.provider_token_ref=value.provider_token_ref;
  if(spans.includes(value.failed_span!))safe.failed_span=value.failed_span;
- if(['upload','reminder','maintenance','connection','watch_test'].includes(value.dispatch_source!))safe.dispatch_source=value.dispatch_source;
+ if(['upload','reminder','maintenance','connection','watch_test','restart_warning','network_check_in'].includes(value.dispatch_source!))safe.dispatch_source=value.dispatch_source;
+ if(['heads_up','reminder','home'].includes(value.restart_warning!))safe.restart_warning=value.restart_warning;
  if(['pending','sending','sent','blocked','uncertain','failed'].includes(value.observed_status!))safe.observed_status=value.observed_status;
  if(['sent','retry','blocked','uncertain','failed'].includes(value.push_outcome!))safe.push_outcome=value.push_outcome;
  if(['acknowledged','suppressed','resolved','in_flight','already_sent','backoff','not_pending','not_found','not_created','no_pair','monitoring_stopped','no_pending_alert','stale_heartbeat','not_crying','below_threshold','muted','not_due','superseded'].includes(value.exit_reason!))safe.exit_reason=value.exit_reason;

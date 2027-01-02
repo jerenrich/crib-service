@@ -7,6 +7,8 @@ enum Palette {
     static let mint = Color(red: 0.55, green: 0.86, blue: 0.76)
     static let muted = Color(red: 0.64, green: 0.73, blue: 0.79)
     static let amber = Color(red: 1, green: 0.75, blue: 0.44)
+    /// The classifier's baby-cry score, apart from the lavender sound level.
+    static let rose = Color(red: 0.933, green: 0.561, blue: 0.69)
 }
 func durationText(_ seconds: Double) -> String {
     let value = max(0, Int(seconds)); return String(format: "%02d:%02d", value / 60, value % 60)
@@ -51,5 +53,85 @@ struct NurseryMonitoringInstruction: View {
         .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("nurseryMonitoringInstruction")
+    }
+}
+
+/// A slider over fixed stops that saves once per gesture. Dragging only updates
+/// the displayed value; `commit` runs when the drag ends, or immediately for a
+/// VoiceOver adjustment, so settings sync is not flooded mid-drag. The chosen stop
+/// stays shown while `commit` runs; afterwards `value` (saved or not) is shown. A
+/// saved value that is not a stop stays displayed until the slider is moved.
+struct SteppedSlider: View {
+    let title: String
+    let stops: [Double]
+    let value: Double
+    let label: (Double) -> String
+    var lowLabel: String? = nil
+    var highLabel: String? = nil
+    var identifier: String
+    let commit: (Double) async -> Void
+    @State private var draft: Int?
+    @State private var saving = SliderSaveTracker()
+    @State private var editing = false
+
+    private var nearest: Int {
+        stops.indices.min { abs(stops[$0] - value) < abs(stops[$1] - value) } ?? 0
+    }
+    private var shownIndex: Int? { draft ?? saving.index }
+    private var shown: Double { shownIndex.map { stops[$0] } ?? value }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(title)
+                Spacer()
+                Text(label(shown)).monospacedDigit().foregroundStyle(.secondary)
+            }.accessibilityHidden(true)
+            Slider(value: Binding(get: { Double(shownIndex ?? nearest) }, set: { raw in
+                let index = min(max(Int(raw.rounded()), 0), stops.count - 1)
+                draft = index
+                if !editing { finish() }
+            }), in: 0...Double(max(stops.count - 1, 1)), step: 1) {
+                Text(title)
+            } onEditingChanged: { active in
+                editing = active
+                if !active { finish() }
+            }
+            .disabled(stops.count < 2)
+            .accessibilityValue(label(shown))
+            .accessibilityIdentifier(identifier)
+            if lowLabel != nil || highLabel != nil {
+                HStack {
+                    Text(lowLabel ?? ""); Spacer(); Text(highLabel ?? "")
+                }.font(.caption).foregroundStyle(.secondary).accessibilityHidden(true)
+            }
+        }
+    }
+
+    private func finish() {
+        guard let draft else { return }
+        let chosen = stops[draft]
+        self.draft = nil
+        guard chosen != value else { return }
+        saving.begin(draft)
+        Task {
+            await commit(chosen)
+            saving.end()
+        }
+    }
+}
+
+/// The stop a slider shows while saves run: the latest choice, until every save
+/// has finished. An earlier save finishing, or a later one returning at once
+/// because a running save will apply it, cannot snap the thumb back.
+struct SliderSaveTracker {
+    private(set) var index: Int?
+    private var running = 0
+    mutating func begin(_ index: Int) {
+        running += 1; self.index = index
+    }
+    mutating func end() {
+        running = max(running - 1, 0)
+        if running == 0 { index = nil }
     }
 }

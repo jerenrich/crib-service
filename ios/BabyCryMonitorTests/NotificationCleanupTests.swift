@@ -49,6 +49,37 @@ final class NotificationCleanupTests: XCTestCase {
         XCTAssertFalse(NotificationCleanup.shouldDismiss(content(isTest: true), testEventID: event))
         XCTAssertFalse(NotificationCleanup.shouldDismiss(content(event: event), testEventID: event))
     }
+    @MainActor func testDuplicateSnoozeFromHistoryDoesNotDismissNewerRealAlert() async {
+        let center = UNUserNotificationCenter.current(), delegate = center.delegate
+        defer { center.delegate = delegate }
+        let old = UUID(), newer = content()
+        var removedNewerAlert = false
+        var acknowledgements: [UUID] = []
+        let service = NotificationService { testEventID, _, _ in
+            removedNewerAlert = NotificationCleanup.shouldDismiss(newer, testEventID: testEventID)
+        }
+        service.onAcknowledge = { acknowledgements.append($0) }
+        await service.handleResponse(action: WatchNotification.acknowledge, crying: true, receipt: nil,
+                                     eventID: old, isTest: false, cutoff: Date())
+        XCTAssertEqual(acknowledgements, [old])
+        XCTAssertFalse(removedNewerAlert, "Snoozing an old notification must not remove a newer real alert")
+    }
+    @MainActor func testSnoozeFromTestNotificationDismissesOnlyItsTest() async {
+        let center = UNUserNotificationCenter.current(), delegate = center.delegate
+        defer { center.delegate = delegate }
+        let testID = UUID()
+        let notifications = [content(), content(isTest: true), content(isTest: true, event: testID)]
+        var dismissals: [UNMutableNotificationContent] = []
+        var acknowledgements: [UUID] = []
+        let service = NotificationService { testEventID, _, _ in
+            dismissals = notifications.filter { NotificationCleanup.shouldDismiss($0, testEventID: testEventID) }
+        }
+        service.onAcknowledge = { acknowledgements.append($0) }
+        await service.handleResponse(action: WatchNotification.acknowledge, crying: true, receipt: nil,
+                                     eventID: testID, isTest: true, cutoff: Date())
+        XCTAssertEqual(dismissals, [notifications[2]])
+        XCTAssertEqual(acknowledgements, [testID])
+    }
     func testExplicitDismissalClearsReceivedCryAndTestHistoryAcrossEpisodesButPreservesNewArrivals() {
         let cutoff = Date()
         for notification in [content(), content(), content(isTest: true)] {
@@ -83,6 +114,22 @@ final class NotificationCleanupTests: XCTestCase {
         XCTAssertFalse(stale(content(), at: cutoff.addingTimeInterval(1)))
         let connection = content(); connection.categoryIdentifier = "listener-connection"
         XCTAssertFalse(stale(connection, at: cutoff))
+    }
+    func testWatchRealSnoozeCleanupPreservesReminderUntilServerSettlesEpisode() {
+        let episode = UUID(), test = UUID(), checkedAt = Date()
+        let old = content(episode: episode), reminder = content(episode: episode)
+        let testAlert = content(isTest: true, event: test)
+        let afterDuplicateSnooze = NotificationRelevance(cryEpisodeIDs: [episode], testEventIDs: [test])
+        let afterAcceptedSnooze = NotificationRelevance(testEventIDs: [test])
+
+        func removals(using relevance: NotificationRelevance) -> [UNMutableNotificationContent] {
+            [old, reminder, testAlert].filter {
+                NotificationCleanup.isIrrelevant($0, deliveredAt: checkedAt, using: relevance, deliveredBefore: checkedAt)
+            }
+        }
+
+        XCTAssertEqual(removals(using: afterDuplicateSnooze), [])
+        XCTAssertEqual(removals(using: afterAcceptedSnooze), [old, reminder])
     }
 }
 #endif

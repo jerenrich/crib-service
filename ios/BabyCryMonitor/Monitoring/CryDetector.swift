@@ -4,7 +4,20 @@ import Foundation
 /// observations, not callback counts; holes contribute no positive time. Keep
 /// at most the longest supported wait, coalescing adjacent equivalent evidence.
 struct SoundEvidenceWindow: Sendable {
-    static let requiredFraction = 0.8
+    /// Share of the full observation window that must qualify. Real crying comes in
+    /// bursts: at 80% an audible 2.5-minute cry peaked at 75% loud and never alerted.
+    static let requiredFraction = 0.75
+    /// Share of the latest `recentDuration`, so an alert still needs crying now.
+    static let recentFraction = 0.8
+    /// Stop-start crying can stay under both shares for as long as it lasts. The cry
+    /// score also alerts on one observation window's worth of crying, however broken
+    /// up, within this many windows. Shorter windows still need 30 seconds within 90.
+    static let runningTotalSpan = 3.0
+    static let runningTotalMinimum: TimeInterval = 30
+    static var markers: String {
+        String(format: "required_fraction=%.2f;recent_window_s=%.0f;recent_fraction=%.2f;running_total_span=%.2f",
+               locale: Locale(identifier: "en_US_POSIX"), requiredFraction, recentDuration, recentFraction, runningTotalSpan)
+    }
     static let recentDuration: TimeInterval = 5
     private struct Interval: Sendable { var start: Date; var end: Date; let positive: Bool }
     private var intervals: [Interval] = []
@@ -42,14 +55,27 @@ struct SoundEvidenceWindow: Sendable {
         let duration = min(Self.recentDuration, end.timeIntervalSince(startedAt))
         guard duration > 0 else { return false }
         return positiveDuration(from: end.addingTimeInterval(-duration), to: end) + 1e-9
-            >= duration * Self.requiredFraction
+            >= duration * Self.recentFraction
+    }
+
+    /// The start of the earliest positive time counted, once positive time adds up to `duration`
+    /// (at least the minimum) over the running-total span; otherwise nil. Anything before `cutoff`
+    /// is ignored. Pauses and missing audio add nothing.
+    func runningTotalStart(at end: Date, duration: TimeInterval, since cutoff: Date?) -> Date? {
+        guard endedAt == end else { return nil }
+        let duration = max(duration, Self.runningTotalMinimum)
+        let spanStart = end.addingTimeInterval(-duration * Self.runningTotalSpan)
+        let start = max(spanStart, cutoff ?? spanStart)
+        guard positiveDuration(from: start, to: end) + 1e-9 >= duration,
+              let first = intervals[head...].first(where: { $0.positive && $0.end > start }) else { return nil }
+        return max(start, first.start)
     }
 
     /// Whether everything observed since `start` is still at least 80% positive.
     func sustains(since start: Date, at end: Date) -> Bool {
         guard endedAt == end, end > start else { return false }
         return positiveDuration(from: start, to: end) + 1e-9
-            >= end.timeIntervalSince(start) * Self.requiredFraction
+            >= end.timeIntervalSince(start) * Self.recentFraction
     }
 
     private func positiveDuration(from start: Date, to end: Date) -> TimeInterval {

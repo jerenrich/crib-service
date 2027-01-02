@@ -2,10 +2,13 @@ import Foundation
 
 struct ParentStatus: Codable, Sendable {
     var paired: Bool
+    /// When the Listener's iOS inactivity restart is due (15-minute margin applied).
+    var listenerRestartAt: Date? = nil
     var pairingID: String?
     var caregiverDuty: CaregiverDuty? = nil
     var snoozedBy: UUID? = nil
     var watchPushRegistered: Bool?
+    var watchPushTokenHash: String? = nil
     var phonePushRegistered: Bool?
     var silentWatchAlarmsEnabled: Bool? = nil
     var alarmMethods: AlarmMethods? = nil
@@ -15,7 +18,11 @@ struct ParentStatus: Codable, Sendable {
         enum CodingKeys: String, CodingKey { case appWake, extensionMethod = "extension" }
     }
     var connectionAlertsEnabled: Bool?
+    /// Seconds without a Listener update before the server sends a connection-loss alert.
+    var connectionAlertDelay: TimeInterval? = nil
     var alertsMutedUntil: Date?
+    /// When the running snooze began; missing from older services.
+    var alertsMutedAt: Date? = nil
     var listenerConfiguration: MonitoringConfiguration?
     var listenerId: UUID?
     var lastHeartbeat: Date?
@@ -113,10 +120,15 @@ struct Heartbeat: Codable, Sendable {
     var timelineEvents: [TimelineEvent]? = nil
     var microphoneActive: Bool? = nil
     var detectionPaused: String? = nil
+    /// When this iPhone was last seen unlocked, for predicting iOS's 72-hour
+    /// inactivity restart. See `InactivityRestartTracker`.
+    var inactivityRestart: InactivityRestartReport? = nil
     /// The same check-in without fields an older server would reject outright.
     func compatible(with features: ServerFeatures) -> Heartbeat {
-        guard !features.detectionPause else { return self }
         var value = self
+        if !features.unlockTracking { value.inactivityRestart = nil }
+        if detectionPaused == CryAlert.audioInterruptedReason, !features.audioInterruption { value.detectionPaused = nil }
+        guard !features.detectionPause else { return value }
         value.detectionPaused = nil
         value.timelineEvents = timelineEvents?.map { event in
             var event = event
@@ -135,6 +147,12 @@ final class ServerFeatures: @unchecked Sendable {
     private let lock = NSLock()
     private var advertised: Set<String> = []
     var detectionPause: Bool { lock.withLock { advertised.contains("detection-pause") } }
+    /// Heartbeats may report `detectionPaused: "audio_interrupted"`.
+    var audioInterruption: Bool { lock.withLock { advertised.contains("audio-interruption") } }
+    /// A monitoring heartbeat received after an applied Stop expires records a Start.
+    var heartbeatStart: Bool { lock.withLock { advertised.contains("heartbeat-start") } }
+    /// Heartbeats may report `inactivityRestart`.
+    var unlockTracking: Bool { lock.withLock { advertised.contains("unlock-tracking") } }
     func observe(_ header: String?) {
         let values = Set((header ?? "").split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty })
         lock.withLock { advertised = values }
@@ -160,10 +178,13 @@ protocol BackendServing: AlertSending {
     /// `actedAt` is when the person tapped Snooze, for a queued/late delivery.
     func acknowledge(_ id: UUID, actedAt: Date?) async throws
     func resumeAlerts(until: Date) async throws
+    /// Replaces what is left of the snooze ending at `until` with `duration` from now.
+    func extendSnooze(until: Date, duration: TimeInterval) async throws
     func stopAlerts(eventIDs: [UUID]) async throws
     func pushToken(_ token: String) async throws
     func watchPushToken(_ token: String?) async throws
     func connectionAlerts(_ enabled: Bool) async throws
+    func connectionAlertDelay(_ seconds: Int) async throws
     func requestTestPush() async throws
     func alertTest() async throws -> AlertTestResponse
     func startAlertTest(id: UUID, configuration: AlertTestConfiguration) async throws -> AlertTestResponse
@@ -190,10 +211,12 @@ extension BackendServing {
     func reportAlarmAttempts(_ attempts: [AlarmAttempt]) async throws { throw BackendError.message("Alarm attempt reports require an updated connection service.") }
     func sendWatchTest() async throws { throw BackendError.message("Watch test mode requires an updated connection service.") }
     func resumeAlerts(until: Date) async throws { throw BackendError.message("Resume alerts requires an updated connection service.") }
+    func extendSnooze(until: Date, duration: TimeInterval) async throws { throw BackendError.message("Longer snoozes require an updated connection service.") }
     func setMonitoring(_ enabled: Bool, id: UUID) async throws -> MonitoringCommand { throw BackendError.message("Monitoring controls require an updated connection service.") }
     func completeMonitoring(_ id: UUID, succeeded: Bool) async throws { throw BackendError.message("Monitoring confirmation unavailable.") }
     func timeline() async throws -> TimelineResponse { throw BackendError.message("Timeline requires an updated connection service.") }
     func connectionAlerts(_ enabled: Bool) async throws { throw BackendError.message("Connection alerts unavailable.") }
+    func connectionAlertDelay(_ seconds: Int) async throws { throw BackendError.message("Connection alerts unavailable.") }
     func requestTestPush() async throws { throw BackendError.message("Remote test unavailable.") }
     func unpair() async throws { throw BackendError.message("Unpairing unavailable.") }
     func deleteDevice() async throws { throw BackendError.message("Deletion unavailable.") }
@@ -243,6 +266,9 @@ struct BackendClient: BackendServing {
     func resumeAlerts(until: Date) async throws {
         let _: EmptyResponse = try await request("/v1/alert/resume", body: ["expectedUntil": Int64((until.timeIntervalSince1970 * 1000).rounded())])
     }
+    func extendSnooze(until: Date, duration: TimeInterval) async throws {
+        let _: EmptyResponse = try await request("/v1/alert/extend", body: ["expectedUntil": Int64((until.timeIntervalSince1970 * 1000).rounded()), "duration": Int64(duration)])
+    }
     func pushToken(_ token: String) async throws {
         struct Request: Encodable { let token: String; let alarmReceiptsVersion: Int? }
         let version: Int? = if #available(iOS 26.0, *) { 1 } else { nil }
@@ -270,6 +296,7 @@ struct BackendClient: BackendServing {
         let _: EmptyResponse = try await request("/v1/alarm/attempts", body: ["attempts": items])
     }
     func connectionAlerts(_ enabled: Bool) async throws { let _: EmptyResponse = try await request("/v1/connection-alerts", body: ["enabled": enabled]) }
+    func connectionAlertDelay(_ seconds: Int) async throws { let _: EmptyResponse = try await request("/v1/connection-alerts", body: ["delaySeconds": seconds]) }
     func alertTest() async throws -> AlertTestResponse {
         try await request("/v1/alert-test", method: "GET", body: Optional<String>.none)
     }
@@ -292,6 +319,7 @@ struct BackendClient: BackendServing {
         // A lost success response leaves a revoked credential. Retrying deletion is safe.
         do { let _: EmptyResponse = try await request("/v1/device/delete", body: [String:String]()) }
         catch BackendError.response(401, _) { return }
+        catch is DeviceAuthenticationRejected { return }
     }
     func watchPushToken(_ token: String?) async throws {
         struct Token: Encodable { let token: String?; enum CodingKeys: String, CodingKey { case token }
@@ -306,10 +334,12 @@ struct BackendClient: BackendServing {
         request.httpMethod = method; request.timeoutInterval = requestTimeout
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(credential.deviceId.uuidString.lowercased()).\(credential.secret)", forHTTPHeaderField: "Authorization")
+        // Restart warnings arrive in each caregiver's own waking hours.
+        request.setValue(TimeZone.current.identifier, forHTTPHeaderField: "X-Crib-Time-Zone")
         let operation = ["/v1/device/register": "register", "/v1/pairing/create": "pairing_create", "/v1/pairing/claim": "pairing_claim",
                          "/v1/alarm/scheduled": "alarm_scheduled", "/v1/alarm/attempts": "alarm_attempts", "/v1/silent-watch-alarms": "alarm_settings", "/v1/device/push-token": "push_token", "/v1/device/watch-push-token": "watch_token",
                          "/v1/listener/heartbeat": "heartbeat", "/v1/listener/event": "alert", "/v1/listener/status": "status",
-                         "/v1/timeline": "timeline", "/v1/monitoring": "monitoring", "/v1/monitoring/complete": "monitoring_complete", "/v1/settings": "settings", "/v1/alert/acknowledge": "acknowledge", "/v1/test-push": "test_push", "/v1/alert-test": "test_push", "/v1/alert-test/stop": "test_push", "/v1/watch-test": "test_push", "/v1/watch-test/push": "test_push", "/v1/listener/silent-alarm-test": "test_push", "/v1/alert/resume": "resume_alerts", "/v1/alert/stop": "stop_alerts",
+                         "/v1/timeline": "timeline", "/v1/monitoring": "monitoring", "/v1/monitoring/complete": "monitoring_complete", "/v1/caregivers/duty": "caregiver_duty", "/v1/settings": "settings", "/v1/alert/acknowledge": "acknowledge", "/v1/test-push": "test_push", "/v1/alert-test": "test_push", "/v1/alert-test/stop": "test_push", "/v1/watch-test": "test_push", "/v1/watch-test/push": "test_push", "/v1/listener/silent-alarm-test": "test_push", "/v1/alert/resume": "resume_alerts", "/v1/alert/stop": "stop_alerts",
                          "/v1/connection-alerts": "connection_preferences", "/v1/pairing/remove": "unpair", "/v1/device/delete": "delete_device"][path].map {
                              // Test status is polled every few seconds; starting a test is not.
                              method == "GET" && path == "/v1/alert-test" ? "alert_test_status" : $0 } ?? "unknown"
@@ -356,8 +386,20 @@ struct BackendClient: BackendServing {
         guard (200..<300).contains(response.statusCode) else {
             await log?.network(operation: operation, outcome: "http_error", status: response.statusCode, requestID: requestID,
                                elapsedMS: DiagnosticTiming.elapsedMS(since: started), storageUnavailable: storageUnavailable, eventID: eventID, benchmarkAttempt: benchmarkAttempt, serverDiagnosticMS: serverDiagnosticMS, diagnosticState: diagnosticState, metrics: metricsCollector.snapshot, clock: clock, monotonic: true, clientRequestID: clientRequestID)
-            let reason = (try? JSONDecoder().decode(ErrorBody.self, from: data).error) ?? "Backend request failed (\(response.statusCode))."
-            throw BackendError.response(response.statusCode, reason)
+            let decoded = try? JSONDecoder().decode(ErrorBody.self, from: data)
+            // Retire an alert only on the Worker's explicit "alert_invalid" code: no
+            // later attempt can succeed. Any other 400 (an older or rolled-back Worker,
+            // version skew that the next attempt's feature flags may heal, a captive
+            // portal or proxy) stays a retryable BackendError.response.
+            if path == "/v1/listener/event", response.statusCode == 400, requestID != nil,
+               let decoded, decoded.code == AlertRejection.code {
+                throw AlertRejection(message: decoded.error)
+            }
+            // Likewise only the Worker can say it does not know this credential.
+            if response.statusCode == 401, requestID != nil, let decoded {
+                throw DeviceAuthenticationRejected(message: decoded.error)
+            }
+            throw BackendError.response(response.statusCode, decoded?.error ?? "Backend request failed (\(response.statusCode)).")
         }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .custom { decoder in
@@ -388,7 +430,24 @@ enum BackendError: LocalizedError {
     var errorDescription: String? { switch self { case .message(let text), .response(_, let text): text } }
 }
 
-private struct ErrorBody: Decodable { let error: String }
+/// The Worker rejected an alert upload as invalid (HTTP 400, code "alert_invalid").
+/// No later attempt can succeed, so the outbox retires it instead of retrying.
+struct AlertRejection: LocalizedError, Equatable {
+    /// The Worker's error code for an alert no later attempt can make acceptable.
+    static let code = "alert_invalid"
+    let message: String
+    var errorDescription: String? { message }
+}
+
+/// The Worker rejected this device's credential (HTTP 401), for example after its
+/// registration was lost. The app registers the same credential again; the server
+/// never lets registration replace an existing secret.
+struct DeviceAuthenticationRejected: LocalizedError, Equatable {
+    let message: String
+    var errorDescription: String? { message }
+}
+
+private struct ErrorBody: Decodable { let error: String; let code: String? }
 
 
 /// Per-task delegate keeps the shared session and its connection pool unchanged.

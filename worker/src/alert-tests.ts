@@ -7,6 +7,7 @@ import {Latency} from './latency';
 import {eventReference,recordDiagnostic} from './diagnostics';
 
 type Pair={parent_id:string;listener_id:string;created_at:number;recipient_id?:string};
+type Operation='status'|'start'|'stop';
 export interface AlertTestConfiguration {
  alarmKit:boolean;phone:boolean;watch:boolean;repeatInterval:number;count:number;
  sharedCollapseIDs:boolean;distinctRequestIDs:boolean;coalesceRepeats:boolean;groupNotifications:boolean;
@@ -30,23 +31,44 @@ export function alertTestConfiguration(value:Record<string,unknown>):AlertTestCo
 function room(env:Env,pair:Pair) {
  return env.ALERT_TESTS.get(env.ALERT_TESTS.idFromName(`${pair.parent_id}|${pair.listener_id}|${pair.created_at}${pair.recipient_id?`|${pair.recipient_id}`:''}`));
 }
-export async function configureAlertTest(env:Env,device:Device,operation:'status'|'start'|'stop',value:Record<string,unknown>={}) {
- const pair:Pair|null=await pairFor(env,device);
- if(!pair)throw new APIError(409,'Pair both iPhones before testing.');
- if(device.role==='parent'&&device.id!==pair.parent_id)pair.recipient_id=device.id;
- let input:Record<string,unknown>={pair};
- if(operation==='start'){
-  const id=uuid(value.id);
-  if(!value.configuration||typeof value.configuration!=='object'||Array.isArray(value.configuration))throw new APIError(400,'Test options required.');
-  input={pair,id,configuration:alertTestConfiguration(value.configuration as Record<string,unknown>)};
- }else if(operation==='stop')input={pair,id:uuid(value.id)};
- const response=await room(env,pair).fetch(new Request(`https://alert-tests/${operation}`,{method:'POST',body:JSON.stringify(input)}));
- const result=await response.json() as {error?:string};
+async function requestRoom(env:Env,pair:Pair,operation:Operation,input:{id?:string;configuration?:AlertTestConfiguration}) {
+ const response=await room(env,pair).fetch(new Request(`https://alert-tests/${operation}`,{method:'POST',body:JSON.stringify({pair,...input})}));
+ const result=await response.json() as {session:Session|null;error?:string};
  if(!response.ok)throw new APIError(response.status,result.error??'Test service unavailable.');
  return result;
 }
+function preferredSession(owner:Session|null,partner:Session|null) {
+ if(!owner||!partner)return owner??partner;
+ const isActive=(session:Session)=>session.state==='scheduled'||session.state==='running';
+ if(isActive(owner)!==isActive(partner))return isActive(owner)?owner:partner;
+ return Date.parse(partner.startsAt)>Date.parse(owner.startsAt)?partner:owner;
+}
+export async function configureAlertTest(env:Env,device:Device,operation:Operation,value:Record<string,unknown>={}) {
+ const pair:Pair|null=await pairFor(env,device);
+ if(!pair)throw new APIError(409,'Pair both iPhones before testing.');
+ if(device.role==='parent'&&device.id!==pair.parent_id)pair.recipient_id=device.id;
+ if(operation==='start'){
+  const id=uuid(value.id);
+  if(!value.configuration||typeof value.configuration!=='object'||Array.isArray(value.configuration))throw new APIError(400,'Test options required.');
+  return requestRoom(env,pair,operation,{id,configuration:alertTestConfiguration(value.configuration as Record<string,unknown>)});
+ }
+ const id=operation==='stop'?uuid(value.id):undefined;
+ if(device.role==='listener'){
+  const family=await env.DB.prepare('SELECT partner_id FROM caregiver_families WHERE owner_id=? AND pair_created_at=? AND partner_id IS NOT NULL')
+   .bind(pair.parent_id,pair.created_at).first<{partner_id:string}>();
+  if(family){
+   const [owner,partner]=await Promise.all([
+    requestRoom(env,pair,operation,{id}),
+    requestRoom(env,{...pair,recipient_id:family.partner_id},operation,{id})
+   ]);
+   const stopped=id?[owner.session,partner.session].find(session=>session?.id===id):undefined;
+   return {session:stopped??preferredSession(owner.session,partner.session)};
+  }
+ }
+ return requestRoom(env,pair,operation,{id});
+}
 
-// One bounded session per pairing. Each tick is reserved durably before any
+// One bounded session per pairing and recipient. Each tick is reserved durably before any
 // Apple request. Neither a crashed alarm callback nor an ambiguous send replays it.
 export class AlertTests {
  constructor(private ctx:DurableObjectState,private env:Env){}

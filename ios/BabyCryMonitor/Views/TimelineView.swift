@@ -150,7 +150,7 @@ struct TimelineView: View {
                             if let lastUpdate = missingHeartbeat(for: segment)?.endAt {
                                 Text("Last Listener update: \(lastUpdate.formatted(date: .abbreviated, time: .standard)).")
                             }
-                            if events.contains(where: { $0.occurredAt == segment.end && ($0.coverageState == .monitoring || $0.coverageState == .stopped) }) {
+                            if events.contains(where: { $0.occurredAt == segment.end && ["monitoring_observed", "standby_observed", "stopped_observed", "detection_paused_observed", "coverage_active", "coverage_standby", "coverage_stopped", "connection_restored"].contains($0.kind) }) {
                                 Text("Updates resumed: \(segment.end.formatted(date: .abbreviated, time: .standard)).")
                             } else {
                                 Text("No resumed updates are recorded in this interval.")
@@ -264,7 +264,8 @@ struct TimelineView: View {
             model.timeline?.truncated == true
                 ? "The history limit omitted some events. There is not enough history to reconstruct monitoring coverage reliably. Retained events still appear in the event log."
                 : "No monitoring history was recorded for this interval. It may be before timeline logging began or before the first recorded monitoring state. Missing history does not establish that the Listener was disconnected or stopped."
-        case .updatesMissing: "The backend stopped receiving expected Listener heartbeats for more than three minutes. The gap starts at the last received heartbeat. Monitoring may have continued locally; a missed update does not confirm that the microphone stopped."
+        case .updatesMissing:
+            "The backend stopped receiving expected Listener heartbeats \(missingHeartbeat(for: segment)?.missingThreshold.map { "for more than \(TimelineEvent.missingThresholdText($0))" } ?? "for longer than expected"). The gap starts at the last received heartbeat. Monitoring may have continued locally; a missed update does not confirm that the microphone stopped."
         case .unavailable: "This Parent iPhone could not get a fresh timeline from the backend. Earlier fetched history remains visible. This interval does not establish whether the Listener lost its connection or stopped monitoring."
         case .unverified: "The Listener relaunched after an active session. Monitoring after its last recorded audio sample could not be verified. This is separate from a missing-heartbeat report."
         }
@@ -335,6 +336,7 @@ private extension TimelineEvent {
     var destination: String { target == "both" ? "Parent iPhone and Apple Watch" : target == "watch" ? "Apple Watch" : target == "phone" ? "Parent iPhone" : "Receiver" }
     var timelineTitle: String {
         switch kind {
+        case _ where isServerRejection: kind == "connection_alert" ? "Monitoring alert rejected by server" : "Crying alert rejected by server"
         case "monitoring_observed": "Monitoring reported active"
         case "standby_observed": "Standby reported"
         case "monitoring_paused": "Monitoring paused · Microphone active"
@@ -362,6 +364,7 @@ private extension TimelineEvent {
             switch status {
             case "sent": kind == "test_alert" ? "Test notification sent" : kind == "connection_alert" ? "Connection alert sent" : "Alert sent · \(destination)"
             case "failed": "Alert delivery failed"
+            case "silenced": "Alert silenced · Not sent"
             case "uncertain": "Alert delivery uncertain"
             case "blocked": "Alert blocked"
             case "sending": "Sending alert"
@@ -372,8 +375,10 @@ private extension TimelineEvent {
     }
     var timelineSubtitle: String {
         switch kind {
+        case _ where isServerRejection: "No notification was sent · Recorded by backend"
         case "monitoring_observed", "stopped_observed", "standby_observed", "detection_paused_observed": "Backend observation · Exact transition time unknown"
         case "cry_ended": endAt.map { "Episode lasted \(durationText(occurredAt.timeIntervalSince($0)))" } ?? "Quiet period confirmed"
+        case "alert" where status == "silenced", "connection_alert" where status == "silenced": "Snooze, Stop or a settled cry kept this alert silent"
         case "alert", "test_alert", "connection_alert": "\(count ?? 1) \((count ?? 1) == 1 ? "alert" : "alerts, including reminders") · \(destination)"
         case "alert_acknowledged": endAt.map { "Alerts snoozed until \($0.formatted(date: .omitted, time: .standard))" } ?? "Confirmed by parent"
         case "heartbeat_missing": "Expected heartbeats stopped arriving"
@@ -388,6 +393,10 @@ private extension TimelineEvent {
     }
     var timelineDetail: String {
         switch kind {
+        case _ where isServerRejection:
+            let crying = kind != "connection_alert"
+            let upload = crying ? "detected crying and uploaded an alert" : "reported that monitoring stopped"
+            return "The Listener \(upload), but the backend rejected that alert as invalid, so no notification was sent. The Listener shows the failure and does not resend that alert\(crying ? "; if crying continues, it raises a new one after a minute" : ""). Check Worker diagnostics for the rejection."
         case "alert", "test_alert", "connection_alert":
             if status == "sent" { return "Apple accepted this notification for delivery. Acceptance does not confirm receipt or a wrist tap. Repeated notifications with the same episode, destination and status are grouped. Tests are labelled separately." }
             return "Current delivery status: \(status ?? "pending"). The timestamp is when the alert was created; it is not a confirmed delivery time. A queued, blocked, failed or uncertain notification is not shown as sent."
@@ -395,7 +404,9 @@ private extension TimelineEvent {
         case "detection_paused", "detection_paused_observed": return "Another app or system sound, such as Find My, was playing on the nursery iPhone. Its own speaker output would have reached the microphone, so crying detection paused while the microphone stayed on. Detection resumes after five seconds without that sound."
         case "monitoring_observed", "stopped_observed", "standby_observed": return "The backend received this monitoring state at the displayed time. It does not establish the exact time the Listener started or stopped."
         case "test_acknowledged": return "A parent acknowledged this test notification. It did not snooze real crying alerts."
-        case "heartbeat_missing": return "No heartbeat arrived for more than three minutes. \(endAt.map { "Last update: \($0.formatted(date: .omitted, time: .standard))." } ?? "") Monitoring may have continued locally, but its status could not be verified. The overview marks the interval since that last update as Listener updates missing."
+        case "heartbeat_missing":
+            let threshold = missingThreshold.map { "for more than \(Self.missingThresholdText($0))" } ?? "when expected"
+            return "No heartbeat arrived \(threshold). \(endAt.map { "Last update: \($0.formatted(date: .omitted, time: .standard))." } ?? "") Monitoring may have continued locally, but its status could not be verified. The overview marks the interval since that last update as Listener updates missing."
         case "connection_restored": return "Fresh Listener updates resumed. \(endAt.map { "The previous update was at \($0.formatted(date: .omitted, time: .standard))." } ?? "") This records when the backend observed recovery."
         case "cry_started": return "Sustained sound was confirmed on the Listener. This records crying-like sound activity; it does not identify every cry or distinguish all other room sounds. Audio remains on the Listener."
         case "cry_ended": return "The recorded sound episode ended after quiet was confirmed or capture stopped. This is sound activity, not a sleep state."
@@ -409,6 +420,7 @@ private extension TimelineEvent {
     }
     var timelineIcon: String {
         switch kind {
+        case _ where isServerRejection: "exclamationmark.triangle"
         case "monitoring_started", "audio_resumed", "detection_resumed": "play"
         case "monitoring_paused", "standby_observed": "pause"
         case "monitoring_stopped": "stop"

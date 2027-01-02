@@ -4,6 +4,22 @@ import Observation
 import BackgroundTasks
 #endif
 
+/// Capture configurations compared by the Diagnostics A/B test. `bypassed`
+/// keeps the .voiceChat session and Voice Processing I/O but bypasses its
+/// microphone processing, so it toggles without a session change.
+enum AudioCaptureTestMode: String, CaseIterable, Sendable {
+    case measurement, voiceProcessing = "voice_processing", bypassed
+}
+struct AudioCaptureTestResult: Sendable, Equatable {
+    var voiceProcessing: Bool
+    var bypassed: Bool
+    /// The graph was rebuilt (session reconfigured), not toggled live.
+    var rebuilt: Bool
+    /// "domain:code" when the requested mode could not be applied. Capture
+    /// was restored in the previous working configuration.
+    var failure: String?
+}
+
 /// Continuous research telemetry has its own retention budget, independent of
 /// the short operational diagnostic ring. No audio or device credentials enter it.
 @MainActor @Observable final class SoundAnalysisLog {
@@ -44,7 +60,7 @@ import BackgroundTasks
             capabilities = ";background_gpu_supported=\(BGTaskScheduler.supportedResources.contains(.gpu))"
         }
         #endif
-        append(kind: "run_start", at: Date(), detail: "schema=1;app=\(version);build=\(build);os=\(ProcessInfo.processInfo.operatingSystemVersionString)\(capabilities);alert_policy=time_coverage_v1;required_fraction=0.80;recent_window_s=5;confidence_threshold=\(CryConfidenceDetector.thresholdDescription);volume_timing=pcm_frames_v1")
+        append(kind: "run_start", at: Date(), detail: "schema=1;app=\(version);build=\(build);os=\(ProcessInfo.processInfo.operatingSystemVersionString)\(capabilities);alert_policy=time_coverage_v1;\(SoundEvidenceWindow.markers);confidence_threshold=\(CryConfidenceDetector.thresholdDescription);volume_timing=pcm_frames_v1")
     }
     func level(_ sample: AudioLevelSample, configuration: MonitoringConfiguration, state: CryState,
                alertQueued: Bool, episode: CryEpisode?, nurserySound: NurserySound?, appActive: Bool) {
@@ -71,7 +87,7 @@ import BackgroundTasks
         row[14] = number(configuration.alertDuration, digits: 2)
         row[15] = number(configuration.quietResetDuration, digits: 2)
         row[16] = nurserySound?.rawValue ?? "off"; row[17] = appActive ? "1" : "0"
-        if alertQueued { row[18] = "alert_trigger=volume;alert_policy=time_coverage_v1;required_fraction=0.80;recent_window_s=5" }
+        if alertQueued { row[18] = "alert_trigger=volume;alert_policy=time_coverage_v1;\(SoundEvidenceWindow.markers)" }
         if let window = sample.window {
             let timing = "volume_timing=pcm_frames_v1;audio_capture_id=\(window.captureID.uuidString.lowercased());audio_start_frame=\(window.startFrame);audio_end_frame=\(window.endFrame);audio_sample_rate=\(number(window.sampleRate, digits: 0))"
             row[18] += (row[18].isEmpty ? "" : ";") + timing
@@ -79,7 +95,7 @@ import BackgroundTasks
         enqueue(row)
     }
     func classification(_ event: SoundClassificationEvent, appActive: Bool? = nil, alert: CryAlert? = nil,
-                        handledAt: Date? = nil) {
+                        runningTotal: Bool = false, handledAt: Date? = nil) {
         let observationTime: Date
         if case .result(let score) = event { observationTime = score.observedAt } else { observationTime = Date() }
         let recovered = recovery.consume(event, at: handledAt ?? observationTime)
@@ -95,7 +111,7 @@ import BackgroundTasks
                 latestConfidence = nil; latestScoreAt = nil; classifierStatus = "Listening for classifications"
             }
             var row = emptyRow(kind: "capture_start", at: at); row[3] = id.uuidString.lowercased()
-            row[18] = "classifier=version1;window_s=\(number(CryConfidenceDetector.windowDuration, digits: 0));overlap=\(number(CryConfidenceDetector.overlapFactor, digits: 2));sample_rate=\(number(rate, digits: 0));voice_processing=\(voiceProcessing);reason=\(reason.rawValue)"
+            row[18] = "classifier=version1;window_s=\(number(CryConfidenceDetector.windowDuration, digits: 0));overlap=\(number(CryConfidenceDetector.overlapFactor, digits: 2));confidence_threshold=\(CryConfidenceDetector.thresholdDescription);sample_rate=\(number(rate, digits: 0));voice_processing=\(voiceProcessing);reason=\(reason.rawValue)"
             enqueue(context(row))
         case .result(let score):
             guard score.confidence.isFinite, (0...1).contains(score.confidence), score.windowEnd >= score.windowStart else { return }
@@ -116,7 +132,7 @@ import BackgroundTasks
             if let alert {
                 row[11] = "1"; row[12] = alert.episodeId.uuidString.lowercased()
                 row[13] = Self.date(alert.cryStartedAt)
-                row[18] += (row[18].isEmpty ? "" : ";") + "alert_trigger=classifier;confidence_threshold=\(CryConfidenceDetector.thresholdDescription);alert_policy=time_coverage_v1;required_fraction=0.80;recent_window_s=5"
+                row[18] += (row[18].isEmpty ? "" : ";") + "alert_trigger=classifier;alert_rule=\(runningTotal ? "running_total" : "window");confidence_threshold=\(CryConfidenceDetector.thresholdDescription);alert_policy=time_coverage_v1;\(SoundEvidenceWindow.markers)"
             }
             enqueue(context(row))
         case let .stopped(id, at):
@@ -163,6 +179,22 @@ import BackgroundTasks
         classifierStatus = enabled ? "Waiting for microphone audio" : "Monitoring paused or stopped"
         append(kind: enabled ? "monitoring_start" : "monitoring_stop", at: at)
         if !enabled { Task { await flush() } }
+    }
+    /// Diagnostics A/B test marker. Level and classification rows after it,
+    /// until the next marker, were captured in this mode.
+    func captureTest(phase: String, testID: UUID, mode: AudioCaptureTestMode?, result: AudioCaptureTestResult?,
+                     failure: String?, appActive: Bool, microphoneMode: String? = nil, at: Date = Date()) {
+        guard ["start", "segment", "end", "cancelled"].contains(phase) else { return }
+        var detail = "test_id=\(testID.uuidString.lowercased());phase=\(phase);app_active=\(appActive)"
+        if let mode { detail += ";mode=\(mode.rawValue)" }
+        if let result {
+            detail += ";voice_processing=\(result.voiceProcessing);bypassed=\(result.bypassed);rebuilt=\(result.rebuilt)"
+        }
+        if let failure = failure ?? result?.failure { detail += ";failure=\(failure)" }
+        if let microphoneMode, ["standard", "wide_spectrum", "voice_isolation", "unknown"].contains(microphoneMode) {
+            detail += ";mic_mode=\(microphoneMode)"
+        }
+        append(kind: "capture_test", at: at, detail: detail)
     }
     private func append(kind: String, at: Date, detail: String = "") {
         var row = emptyRow(kind: kind, at: at); row[18] = detail; enqueue(row)
@@ -458,7 +490,7 @@ actor SoundAnalysisLogWriter {
         write_failures=\(coverage.writeFailures) lost_rows=\(coverage.lostRows) memory_dropped_rows=\(coverage.memoryDroppedRows) memory_dropped_rows_this_run=\(droppedRows)
         Levels: approximately 4 Hz, only while monitoring, with applied threshold, trigger, detector state and initial alert creation.
         Native RMS rows marked volume_timing=pcm_frames_v1 carry audio_capture_id, audio_start_frame, audio_end_frame and audio_sample_rate in detail. Use these frame ranges for duration; callback-date jitter does not imply missing PCM. level_capture_gap marks frame/capture discontinuity, while level_delivery_delay denotes late delivery of contiguous PCM. Earlier rows without frame metadata cannot reconstruct exact covered audio time.
-        Classifier: version1 baby_crying, current build \(String(format: "%.0f", CryConfidenceDetector.windowDuration))-second windows, \(String(format: "%.0f", CryConfidenceDetector.overlapFactor * 100))% overlap, approximately one result per \(String(format: "%.0f", CryConfidenceDetector.resultStep)) second. Builds marked alert_policy=time_coverage_v1 require >=80% qualifying time over a full configured observation window and the latest 5 seconds, plus a qualifying latest reading, independently on each detector. The current build qualifies classifier scores at >=\(CryConfidenceDetector.thresholdDescription); overlapping results label only newly covered suffixes, without overwriting earlier evidence. Missing time never qualifies. For historical data use each capture_start's window_s and overlap, and each run's confidence_threshold marker when present; earlier time-coverage builds used two-second windows with 50% overlap and confidence 0.80. Earlier parallel-alert builds required consecutive high scores; historical observational-only builds did not use scores for alerts.
+        Classifier: version1 baby_crying, current build \(String(format: "%.0f", CryConfidenceDetector.windowDuration))-second windows, \(String(format: "%.0f", CryConfidenceDetector.overlapFactor * 100))% overlap, approximately one result per \(String(format: "%.0f", CryConfidenceDetector.resultStep)) second. Builds marked alert_policy=time_coverage_v1 require at least required_fraction (0.75 in this build, 0.80 in earlier ones) of a full configured observation window and 80% of the latest 5 seconds to qualify, plus a qualifying latest reading, independently on each detector. Builds with a running_total_span marker also alert when qualifying cry scores (not volume) add up to one observation window (at least 30 seconds) within that many times as long, however broken up, with a qualifying latest score; those rows say alert_rule=running_total. An episode that alerted does not count towards a later total. The current build qualifies classifier scores at >=\(CryConfidenceDetector.thresholdDescription); overlapping results label only newly covered suffixes, without overwriting earlier evidence. Missing time never qualifies. For historical data use each capture_start's window_s and overlap, and each run's confidence_threshold marker when present; earlier time-coverage builds used two-second windows with 50% overlap and confidence 0.80. Earlier parallel-alert builds required consecutive high scores; historical observational-only builds did not use scores for alerts.
         Join classification window_start_at/window_end_at to level recorded_at within the same run_id. recorded_at on classification rows is result receipt time, not audio time. Rows may arrive out of time order; sort by audio timestamps for analysis.
         In updated builds detail.audio_window_end_at independently maps the window's final frame to input-buffer arrival time. Use it to check total audio age; sample-clock window dates may drift relative to wall time during long captures. Inference completion never moves this input-derived timestamp forward.
         Volume is dBFS, not calibrated sound pressure. Above-threshold is the instantaneous volume test; detector_state is the combined volume/classifier state in updated builds. alert_queued marks local initial alert creation on either a level row or a classification row, not delivery; snooze, reminders and Watch delivery require operational diagnostics.

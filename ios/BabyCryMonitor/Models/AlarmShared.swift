@@ -45,6 +45,8 @@ struct AlarmSnapshot: Codable, Equatable, Sendable {
     var publishedAt: Date
     /// Consumed journal Stops are governed by the app snapshot, including early Resume.
     var handledExtensionStopKeys: [String]? = nil
+    /// When the last local Snooze reached the service. Missing from older snapshots.
+    var acknowledgementsSyncedAt: Date? = nil
 
     /// Why the extension had no snapshot, recorded with its `no_snapshot` rejection.
     enum Issue: String, Error { case appGroupUnavailable = "app_group_unavailable", missing, unreadable, undecodable }
@@ -87,7 +89,8 @@ struct AlarmSnapshot: Codable, Equatable, Sendable {
     func ineligibilityReason(for request: SilentCryAlarmRequest, now: Date) -> SilentCryAlarmRequest.Rejection? {
         guard extensionEnabled else { return .methodDisabled }
         return request.fallbackIneligibilityReason(enabled: enabled, acknowledgementPending: acknowledgementPending,
-            localMutedUntil: localMutedUntil, stoppedBefore: stoppedBefore, evidence: evidence, now: now)
+            localMutedUntil: localMutedUntil, stoppedBefore: stoppedBefore,
+            syncedAt: acknowledgementsSyncedAt, evidence: evidence, now: now)
     }
 }
 
@@ -203,4 +206,14 @@ struct SilentAlarmRecord: Codable, Equatable {
                           scheduledAt: attempt.finishedAt, isTest: attempt.isTest ? true : nil, alarmAt: attempt.alarmAt)
         return Array((records.filter { $0.episodeID != episodeID } + [record]).suffix(64))
     }
+}
+
+/// The AlarmKit alarm has a single button, and for a real alert it snoozes every
+/// alert for the chosen duration. Say so, so a half-asleep tap is understood.
+enum AlarmStopButton {
+    static func title(isTest: Bool, snoozeDuration: TimeInterval) -> String {
+        guard !isTest else { return "Stop test" }
+        return "Snooze \(max(1, Int((snoozeDuration / 60).rounded()))) min"
+    }
+    static func systemImageName(isTest: Bool) -> String { isTest ? "stop.circle" : "zzz" }
 }

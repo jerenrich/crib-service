@@ -143,6 +143,28 @@ struct DebugView: View {
                 }
             }
             if model.role == .listener {
+                Section {
+                    if let until = model.inactivityRestartTestUntil, until > Date() {
+                        Text("Reporting a restart at \(until.addingTimeInterval(-20 * 60).formatted(date: .omitted, time: .shortened)) until \(until.formatted(date: .omitted, time: .shortened))").font(.footnote)
+                        Button("End restart test", role: .destructive) { model.stopInactivityRestartTest() }
+                    } else {
+                        Button("Simulate restart in 20 minutes") { model.startInactivityRestartTest() }
+                    }
+                } header: { Text("Restart warning test") } footer: {
+                    Text("For 40 minutes this iPhone tells the server it was last unlocked 71 h 40 min ago, as if iOS will restart it 20 minutes from now. While monitoring, each caregiver in waking hours (07:30–21:30) gets the restart reminder within about a minute. To test the restart alarm too, close Crib in the app switcher within 20 minutes: about 3 minutes later the Parent gets \u{201C}Nursery iPhone restarted\u{201D} without the usual delay. Unlocking this iPhone or reopening Crib ends it.")
+                }
+                Section {
+                    if model.captureTestRunning {
+                        Button("Stop audio mode test", role: .destructive) { model.stopCaptureTest() }
+                    } else {
+                        Button("Start 2-minute audio mode test") { model.startCaptureTest() }
+                            .disabled(!model.monitoring)
+                            .accessibilityIdentifier("startCaptureTest")
+                    }
+                    if let status = model.captureTestStatus { Text(status).font(.footnote) }
+                } header: { Text("Audio mode A/B test") } footer: {
+                    Text("Requires monitoring. Every 15 seconds the microphone switches between measurement and voice processing, for 2 minutes. The screen stays on during the test. Play the same sounds near this iPhone throughout, some quiet and some loud. Alerts still go out. Export sound analysis afterwards.")
+                }
                 Section("Cry classifier observations") {
                     if let confidence = model.log.soundAnalysis.latestConfidence,
                        let at = model.log.soundAnalysis.latestScoreAt {
@@ -168,7 +190,7 @@ struct DebugView: View {
                         ShareLink(items: soundAnalysisExport) { Text("Share prepared sound analysis export") }
                             .disabled(preparingSoundAnalysis)
                     }
-                    Text("Logs sound levels about 4 times per second and Apple's baby-cry confidence about once per second. Either detector can alert after a full observation window with at least 80% qualifying time, 80% in the latest 5 seconds and a qualifying latest reading. A cry score qualifies at \(CryConfidenceDetector.thresholdDescription) or higher. Both detectors share one episode. Optional calibration audio is saved separately when enabled in Settings; there is no automatic audio upload.").font(.footnote)
+                    Text("Logs sound levels about 4 times per second and Apple's baby-cry confidence about once per second. Either detector can alert after a full observation window with at least 75% qualifying time, 80% in the latest 5 seconds and a qualifying latest reading. Cry scores can also alert when they add up to 30 seconds within 90, or to a longer window within three times its length. A cry score qualifies at \(CryConfidenceDetector.thresholdDescription) or higher. Both detectors share one episode. Optional calibration audio is saved separately when enabled in Settings; there is no automatic audio upload.").font(.footnote)
                     Text("Stored separately on this nursery iPhone for up to 42 days, capped at 2 GiB. The oldest files expire sooner if the cap is reached. Export regularly; app removal or device loss removes the data. An export needs additional free space and includes a coverage report explaining gaps and retention. Sudden termination can lose the latest few seconds.").font(.footnote)
                 }
             }

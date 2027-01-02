@@ -67,7 +67,7 @@ try {
     check((await request('alarm/scheduled', listener, alarmReceipt)).status === 403, 'Listener cannot confirm Parent alarm scheduling');
     check((await request('alarm/scheduled', parent, alarmReceipt)).status === 409, 'unknown alarm scheduling cycle rejected');
     const defaults = await request('listener/status', parent, null, 'GET');
-    check(defaults.body.configuration?.alertDuration === 5 && defaults.body.configuration?.snoozeDuration === 60, 'new-device five-second threshold and one-minute snooze');
+    check(defaults.body.configuration?.alertDuration === 5 && defaults.body.configuration?.snoozeDuration === 300, 'new-device five-second threshold and five-minute snooze');
     const config = {alertDuration: 5, quietResetDuration: 20, repeatInterval: 5, absoluteThreshold: -45, snoozeDuration: 120};
     check((await request('settings', parent, config)).status === 200, 'five-second shared settings accepted');
     check((await request('settings', parent, {...config, alertDuration: 4})).status === 400, 'durations below five seconds rejected');

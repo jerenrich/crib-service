@@ -6,13 +6,18 @@ import Observation
     private(set) var alert: WatchCryAlert?
     var acknowledgementPending: Bool { !pendingAcknowledgements.isEmpty }
     @ObservationIgnored var sendAcknowledgement: ((WatchCommand) -> Void)?
+    @ObservationIgnored var dismissTestNotification: ((UUID) -> Void)?
     @ObservationIgnored private let defaults: UserDefaults
-    private var localAlert: WatchCryAlert?
+    private var localAlert: (value: WatchCryAlert, receivedAt: Date)?
     private var acknowledgedEpisodes: [UUID]
     private var acknowledgedUntil: [String: Double]
     private let currentTime: () -> Date
     private var snoozeDuration: TimeInterval
     private var mutedUntil: Date?
+    private var mutedAt: Date?
+    /// A long snooze that a connection alert showed to be over, by its old deadline.
+    /// The phone may keep repeating that deadline until it next reaches the service.
+    private var endedSnooze: (until: Date, at: Date)?
     private var localMutedUntil: Date?
     private var pendingAcknowledgements: [UUID]
     private var pendingTests: [String: Bool]
@@ -24,8 +29,12 @@ import Observation
         self.currentTime = currentTime
         pendingTests = defaults.dictionary(forKey: "pendingAcknowledgementTests") as? [String: Bool] ?? [:]
         pendingActedAt = defaults.dictionary(forKey: "pendingAcknowledgementTimes") as? [String: Double] ?? [:]
-        snoozeDuration = defaults.object(forKey: "snoozeDuration") as? Double ?? 60
+        snoozeDuration = defaults.object(forKey: "snoozeDuration") as? Double ?? MonitoringConfiguration.defaultSnoozeDuration
         mutedUntil = defaults.object(forKey: "cryAlertsMutedUntil") as? Date
+        mutedAt = defaults.object(forKey: "cryAlertsMutedAt") as? Date
+        if let until = defaults.object(forKey: "endedSnoozeUntil") as? Date, let at = defaults.object(forKey: "endedSnoozeAt") as? Date {
+            endedSnooze = (until, at)
+        }
         localMutedUntil = defaults.object(forKey: "localCryAlertsMutedUntil") as? Date
         if let saved = defaults.dictionary(forKey: "episodeMutedUntil") as? [String: Double] {
             acknowledgedUntil = saved
@@ -46,7 +55,10 @@ import Observation
     func receive(_ value: WatchCryAlert, snapshot: WatchSnapshot? = nil, deliveredAt: Date? = nil) {
         guard snapshot?.notificationIsInactive(value, deliveredAt: deliveredAt) != true else { return }
         guard !isSuppressed(value) else { return }
-        localAlert = value
+        noteEndedSnooze(value)
+        if let alert, !alert.isTest, !value.isTest,
+           alert.episodeId == value.episodeId, value.createdAt < alert.createdAt { return }
+        localAlert = (value, deliveredAt ?? currentTime())
         alert = value
     }
 
@@ -54,7 +66,7 @@ import Observation
                                               snapshot: WatchSnapshot? = nil, deliveredAt: Date? = nil) -> Bool {
         guard snapshot?.notificationIsInactive(value, deliveredAt: deliveredAt) != true else { return false }
         if acknowledging { acknowledge(value) }
-        else { receive(value) }
+        else { receive(value, deliveredAt: deliveredAt) }
         return true
     }
 
@@ -64,7 +76,7 @@ import Observation
     }
 
     private func acknowledge(_ value: WatchCryAlert) {
-        guard !isEpisodeSuppressed(value) else { return }
+        guard !isEpisodeSuppressed(value) || outlivesSnooze(value) else { return }
         acknowledgedUntil[value.episodeId.uuidString] = currentTime().timeIntervalSince1970 + snoozeDuration
         acknowledgedEpisodes.removeAll { $0 == value.episodeId }
         acknowledgedEpisodes.append(value.episodeId)
@@ -77,28 +89,35 @@ import Observation
         if !value.isTest {
             localMutedUntil = currentTime().addingTimeInterval(snoozeDuration)
             if alert?.isTest == false { alert = nil }
-            if localAlert?.isTest == false { localAlert = nil }
+            if localAlert?.value.isTest == false { localAlert = nil }
         } else {
             if alert?.eventId == value.eventId { alert = nil }
-            if localAlert?.eventId == value.eventId { localAlert = nil }
+            if localAlert?.value.eventId == value.eventId { localAlert = nil }
         }
         persist()
         retryPendingAcknowledgement()
+        if value.isTest { dismissTestNotification?(value.eventId) }
     }
 
     func acceptAlert(from value: WatchSnapshot) {
-        snoozeDuration = value.snoozeDuration ?? 60
+        snoozeDuration = value.snoozeDuration ?? MonitoringConfiguration.defaultSnoozeDuration
         if value.statusAvailable {
             mutedUntil = value.alertsMutedUntil
+            mutedAt = value.alertsMutedAt
             if pendingAcknowledgements.isEmpty { localMutedUntil = mutedUntil }
-            if let until = mutedUntil, until > currentTime() || pendingAcknowledgements.isEmpty {
+            if let until = mutedUntil, until != endedSnooze?.until, until > currentTime() || pendingAcknowledgements.isEmpty {
                 for id in acknowledgedEpisodes { acknowledgedUntil[id.uuidString] = until.timeIntervalSince1970 }
             }
         }
         persist()
         if let incoming = value.alert, !isSuppressed(incoming) {
-            if localAlert == nil || incoming.createdAt >= localAlert!.createdAt { alert = incoming }
-        } else if value.statusAvailable && (localAlert == nil || value.updatedAt >= localAlert!.createdAt) {
+            if localAlert.map({ incoming.createdAt >= $0.value.createdAt }) ?? true { alert = incoming }
+        } else if value.statusAvailable {
+            if let localAlert {
+                guard let checkedAt = value.notificationsCheckedAt,
+                      checkedAt >= localAlert.receivedAt,
+                      checkedAt >= localAlert.value.createdAt else { return }
+            }
             alert = nil; localAlert = nil
         }
     }
@@ -127,14 +146,45 @@ import Observation
     }
 
     private func isSuppressed(_ value: WatchCryAlert) -> Bool {
-        if !value.isTest, let localMutedUntil, value.createdAt < localMutedUntil { return true }
-        if !value.isTest, let mutedUntil, value.createdAt < mutedUntil { return true }
+        if endsLongSnooze(value) { return isEpisodeSuppressed(value) }
+        if !value.isTest, let end = snoozeEnd(localMutedUntil), value.createdAt < end { return true }
+        if !value.isTest, let end = snoozeEnd(mutedUntil), value.createdAt < end { return true }
         return isEpisodeSuppressed(value)
+    }
+
+    /// The service ends a long snooze for a new nursery connection problem. Its alert
+    /// can arrive before the snapshot that says so, and must not look snoozed. A
+    /// Snooze tapped here and not yet confirmed still counts.
+    private func endsLongSnooze(_ value: WatchCryAlert) -> Bool {
+        guard value.isDisconnected || value.isMonitoringFailure, !value.isTest, pendingAcknowledgements.isEmpty, let mutedAt else { return false }
+        return value.createdAt > mutedAt
+    }
+
+    /// The service sends this alert during a long snooze only after ending it, so
+    /// crying alerts created from now on are new too.
+    private func noteEndedSnooze(_ value: WatchCryAlert) {
+        guard endsLongSnooze(value), let mutedAt, let mutedUntil, value.createdAt < mutedUntil, endedSnooze?.until != mutedUntil,
+              MonitoringConfiguration.endsEarly(from: mutedAt, until: mutedUntil) else { return }
+        endedSnooze = (mutedUntil, value.createdAt)
+        persist()
+    }
+
+    /// The service sends nothing during a snooze, so this alert, newer than the one
+    /// the phone last confirmed, shows that it ended. Always honor Snooze on it.
+    private func outlivesSnooze(_ value: WatchCryAlert) -> Bool {
+        guard !value.isTest, pendingAcknowledgements.isEmpty, let mutedAt, let mutedUntil else { return false }
+        return value.createdAt > mutedAt && acknowledgedUntil[value.episodeId.uuidString] == mutedUntil.timeIntervalSince1970
+    }
+
+    private func snoozeEnd(_ until: Date?) -> Date? {
+        guard let until, let endedSnooze, endedSnooze.until == until else { return until }
+        return endedSnooze.at
     }
 
     private func isEpisodeSuppressed(_ value: WatchCryAlert) -> Bool {
         guard acknowledgedEpisodes.contains(value.episodeId) else { return false }
         guard let time = acknowledgedUntil[value.episodeId.uuidString] else { return true }
+        if let endedSnooze, time == endedSnooze.until.timeIntervalSince1970 { return value.createdAt < endedSnooze.at }
         // Old notifications stay dismissed; a new alert after the mute may wake again.
         return value.createdAt.timeIntervalSince1970 < time
     }
@@ -144,6 +194,9 @@ import Observation
         defaults.set(acknowledgedUntil, forKey: "episodeMutedUntil")
         defaults.set(snoozeDuration, forKey: "snoozeDuration")
         defaults.set(mutedUntil, forKey: "cryAlertsMutedUntil")
+        defaults.set(mutedAt, forKey: "cryAlertsMutedAt")
+        defaults.set(endedSnooze?.until, forKey: "endedSnoozeUntil")
+        defaults.set(endedSnooze?.at, forKey: "endedSnoozeAt")
         defaults.set(localMutedUntil, forKey: "localCryAlertsMutedUntil")
         defaults.set(acknowledgedEpisodes.map(\.uuidString), forKey: "acknowledgedEpisodes")
         defaults.set(pendingAcknowledgements.map(\.uuidString), forKey: "pendingAcknowledgements")

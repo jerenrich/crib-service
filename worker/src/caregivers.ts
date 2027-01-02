@@ -1,12 +1,16 @@
 import {APIError,requireRole,type Device,type Env,type Alert,type StoredEvent} from './types';
 import {pairFor} from './devices';
-import {rateLimit,sha256,uuid} from './security';
+import {pushTokenHash,rateLimit,sha256,uuid} from './security';
 import {sendPush} from './apns';
 import {Latency,type TimingDetails} from './latency';
 import {eventReference,recordDiagnostics,type Diagnostic,type Outcome} from './diagnostics';
 import {stoppedMonitoringSQL,lateUploadSuppressedSQL} from './monitoring';
 import {scheduleReminders} from './reminders';
 import {revokeLiveSound} from './live-sound';
+
+const missingTokenGraceMs=120000;
+// An unanswered alert repeats every few seconds, so one this recent is still live.
+const liveAlertMs=60000;
 
 export interface Family {owner_id:string;partner_id:string|null;pair_created_at:number;primary_id:string;escalation_seconds:number;revision:number}
 interface Caregiver {id:string;caregiver_name:string;secondary_enabled:number;push_token:string|null;watch_push_token:string|null;silent_watch_alarms:number;alarm_app_wake:number;alarm_extension:number;alarm_receipts_version?:number}
@@ -145,7 +149,10 @@ export async function dispatchFamilyEvent(env:Env,eventId:string,requestId=crypt
   env.DB.prepare(`UPDATE events SET resolved_at=(SELECT r.resolved_at FROM resolved_episodes r JOIN pairs p ON p.parent_id=r.parent_id AND p.listener_id=r.listener_id AND p.created_at=r.pair_created_at WHERE r.parent_id=events.parent_id AND r.listener_id=events.listener_id AND r.episode_id=events.episode_id) WHERE event_id=? AND resolved_at IS NULL`).bind(eventId),
   // Same late-upload rules as the single-parent path: judge by recorded createdAt.
   env.DB.prepare(`UPDATE events SET acknowledged_at=? WHERE event_id=? AND acknowledged_at IS NULL AND ${lateUploadSuppressedSQL}`).bind(new Date(now).toISOString(),eventId,now,now),
-  env.DB.prepare("UPDATE events SET status='failed',last_error='expired_event' WHERE event_id=? AND created_at<?").bind(eventId,now-86400000),
+  // Judge age by the Listener's createdAt too: a long-retried upload is inserted late.
+  env.DB.prepare(`UPDATE events SET status=CASE WHEN sent_at IS NULL THEN 'failed' ELSE 'sent' END,
+   last_error=CASE WHEN sent_at IS NULL THEN 'expired_event' ELSE NULL END WHERE event_id=? AND status IN ('pending','blocked')
+   AND (created_at<? OR json_extract(payload,'$.createdAt')<?)`).bind(eventId,now-86400000,new Date(now-86400000).toISOString()),
   env.DB.prepare("UPDATE caregiver_deliveries SET state='uncertain',lease_until=NULL WHERE event_id=? AND state='sending' AND lease_until<=?").bind(eventId,now)
  ]);
  const claimed=await env.DB.prepare(`UPDATE events SET status='sending',claim_id=?,lease_until=?,attempts=attempts+1 WHERE event_id=?
@@ -165,9 +172,18 @@ export async function dispatchFamilyEvent(env:Env,eventId:string,requestId=crypt
  const caregivers=(await env.DB.prepare('SELECT * FROM devices WHERE id=? OR id=?').bind(f.owner_id,f.partner_id).all<Caregiver>()).results;
  let plan=claimed.caregiver_plan?JSON.parse(claimed.caregiver_plan) as Plan:null;
  if(!plan){
-  const first=await env.DB.prepare('SELECT caregiver_plan,created_at FROM events WHERE parent_id=? AND episode_id=? AND caregiver_plan IS NOT NULL ORDER BY created_at ASC,event_id ASC LIMIT 1').bind(event.parent_id,event.episode_id).first<{caregiver_plan:string|null;created_at:number}>();
+  const [first,unanswered]=await Promise.all([
+   env.DB.prepare('SELECT caregiver_plan,created_at FROM events WHERE parent_id=? AND episode_id=? AND caregiver_plan IS NOT NULL ORDER BY created_at ASC,event_id ASC LIMIT 1').bind(event.parent_id,event.episode_id).first<{caregiver_plan:string|null;created_at:number}>(),
+   // A microphone restart (nursery sound, route change) splits one cry into two
+   // episodes. While the earlier alert is still unanswered, keep its deadline:
+   // a new episode must not make the secondary caregiver wait all over again.
+   env.DB.prepare(`SELECT MIN(json_extract(caregiver_plan,'$.started')) AS started FROM events
+    WHERE parent_id=? AND listener_id=? AND episode_id<>? AND caregiver_plan IS NOT NULL
+     AND acknowledged_at IS NULL AND resolved_at IS NULL AND created_at>=?`)
+    .bind(event.parent_id,event.listener_id,event.episode_id,Math.max(f.pair_created_at,now-liveAlertMs)).first<number>('started')
+  ]);
   const secondary=caregivers.find(d=>d.id!==f.primary_id);
-  plan=first?.caregiver_plan?JSON.parse(first.caregiver_plan) as Plan:{primary:f.primary_id,secondary:secondary?.secondary_enabled===1?secondary.id:null,after:f.escalation_seconds,started:now};
+  plan=first?.caregiver_plan?JSON.parse(first.caregiver_plan) as Plan:{primary:f.primary_id,secondary:secondary?.secondary_enabled===1?secondary.id:null,after:f.escalation_seconds,started:Math.min(unanswered??now,now)};
   // A disconnect can repair the episode while this read is in flight. Never
   // overwrite that repair with a plan from an earlier family revision.
   const saved=await env.DB.prepare(`UPDATE events SET caregiver_plan=? WHERE event_id=? AND claim_id=?
@@ -186,8 +202,10 @@ export async function dispatchFamilyEvent(env:Env,eventId:string,requestId=crypt
  const normalized=currentPlan(plan,f);
  if(normalized!==plan)routing({phase:'plan_repaired',reason:normalized.primary!==plan.primary?'primary_departed':'secondary_departed',revision:f.revision,primary:normalized.primary===f.owner_id?'owner':'partner'},'ok',undefined,claimed.attempts);
  plan=normalized;
- let accepted=false,retry=false,uncertain=false;
- for(const id of planRecipients(plan,now)){
+ const withinTokenGrace=!alert.isRepeat&&now<claimed.created_at+missingTokenGraceMs;
+ let accepted=!!claimed.sent_at,retry=false,missingToken=false,recoverableToken=false,uncertain=false,failed=false;
+ const routeAt=claimed.sent_at?Date.parse(claimed.sent_at):now;
+ for(const id of planRecipients(plan,routeAt)){
   const recipient=caregivers.find(d=>d.id===id);
   const recipientDetails={member:id===f.owner_id?'owner' as const:'partner' as const,duty:id===plan.primary?'primary' as const:'secondary' as const,revision:f.revision};
   if(!recipient||(id===plan.secondary&&recipient.secondary_enabled!==1)){
@@ -195,10 +213,19 @@ export async function dispatchFamilyEvent(env:Env,eventId:string,requestId=crypt
   }
   for(const target of ['phone','watch'] as const){
    const token=target==='phone'?recipient.push_token:recipient.watch_push_token;
-   if(!token){retry=true;routing({phase:'skipped',reason:'no_push_token',...recipientDetails},'no_push_token',target,claimed.attempts);continue;}
+   const readState=()=>env.DB.prepare('SELECT state FROM caregiver_deliveries WHERE event_id=? AND device_id=? AND target=?').bind(eventId,id,target).first<string>('state');
+   if(!token){
+    const state=claimed.attempts>1?await readState():null;
+    accepted ||= state==='sent';uncertain ||= state==='uncertain';failed ||= state==='failed'||state==='cancelled';
+    if(state==='pending'||state==='blocked'||(state===null&&target==='phone')){
+     missingToken=true;
+     recoverableToken ||= withinTokenGrace&&(state!==null||!!recipient.watch_push_token);
+    }
+    routing({phase:'skipped',reason:'no_push_token',...recipientDetails},'no_push_token',target,claimed.attempts);continue;
+   }
    await env.DB.prepare(`INSERT INTO caregiver_deliveries(event_id,device_id,target) VALUES(?,?,?) ON CONFLICT DO NOTHING`).bind(eventId,id,target).run();
    const receipt=await env.DB.prepare(`UPDATE caregiver_deliveries SET state='sending',claim_id=?,lease_until=? WHERE event_id=? AND device_id=? AND target=? AND state IN ('pending','blocked') RETURNING *`).bind(claim,now+30000,eventId,id,target).first();
-   if(!receipt){const old=await env.DB.prepare('SELECT state FROM caregiver_deliveries WHERE event_id=? AND device_id=? AND target=?').bind(eventId,id,target).first<{state:string}>();accepted ||= old?.state==='sent';uncertain ||= old?.state==='uncertain';routing({phase:'skipped',reason:'receipt_retained',...recipientDetails},'claim_skipped',target,claimed.attempts);continue;}
+   if(!receipt){const state=await readState();accepted ||= state==='sent';uncertain ||= state==='uncertain';failed ||= state==='failed'||state==='cancelled';routing({phase:'skipped',reason:'receipt_retained',...recipientDetails},'claim_skipped',target,claimed.attempts);continue;}
    // Recheck revocation, episode resolution, mute and Stop immediately before APNs.
    const eligible=await env.DB.prepare(`SELECT 1 FROM events e JOIN pairs p ON p.parent_id=e.parent_id AND p.listener_id=e.listener_id JOIN caregiver_families f ON f.owner_id=p.parent_id AND f.pair_created_at=p.created_at JOIN devices d ON d.id=f.owner_id JOIN devices recipient ON recipient.id=? WHERE e.event_id=? AND e.claim_id=? AND e.status='sending' AND e.lease_until>? AND e.acknowledged_at IS NULL AND e.resolved_at IS NULL AND d.alerts_muted_until<=? AND (f.owner_id=? OR f.partner_id=?) AND (?=0 OR recipient.secondary_enabled=1) AND NOT (${stoppedMonitoringSQL.replaceAll('events.','e.')})`).bind(id,eventId,claim,Date.now(),Date.now(),id,id,Number(id===plan.secondary),Date.now()).first();
    if(!eligible){await env.DB.prepare("UPDATE caregiver_deliveries SET state='cancelled' WHERE event_id=? AND device_id=? AND target=? AND claim_id=?").bind(eventId,id,target,claim).run();routing({phase:'skipped',reason:'not_eligible',...recipientDetails},'claim_skipped',target,claimed.attempts);continue;}
@@ -224,11 +251,17 @@ export async function dispatchFamilyEvent(env:Env,eventId:string,requestId=crypt
     throw error;
    }
    record({started,operation:'dispatch',stage:'push',outcome:result.reason??result.status,target,attempt:claimed.attempts,httpStatus:result.httpStatus,details:timing.progressDetails()},pushStarted);
-   accepted ||= status==='sent';retry ||= status==='pending'||status==='blocked';uncertain ||= status==='uncertain';
+   accepted ||= status==='sent';retry ||= status==='pending';uncertain ||= status==='uncertain';failed ||= status==='failed';
+   if(status==='blocked'){missingToken=true;recoverableToken ||= withinTokenGrace;}
   }
  }
- await env.DB.prepare("UPDATE events SET status=?,sent_at=CASE WHEN ? THEN ? ELSE sent_at END,next_attempt=?,lease_until=NULL WHERE event_id=? AND claim_id=? AND status='sending'")
-  .bind(accepted?'sent':uncertain?'uncertain':retry?'pending':'blocked',Number(accepted),new Date(now).toISOString(),now+5000,eventId,claim).run();
+ // With no acceptance, terminal receipts must not hold back fresh reminders.
+ // Once accepted, only the original alert is retried: later reminders already cover a
+ // repeat, and retrying each one would deliver a burst of stale alerts after an outage.
+ const status=accepted?((retry&&!alert.isRepeat)||recoverableToken?'pending':'sent'):
+  uncertain?'uncertain':failed?'failed':retry||missingToken?'pending':'blocked';
+ await env.DB.prepare("UPDATE events SET status=?,sent_at=CASE WHEN ? THEN COALESCE(sent_at,?) ELSE sent_at END,next_attempt=?,lease_until=NULL WHERE event_id=? AND claim_id=? AND status='sending'")
+  .bind(status,Number(accepted),new Date(now).toISOString(),now+5000,eventId,claim).run();
  return true;
  }catch(error){
   const timing=new Latency();timing.failure(error);
@@ -259,8 +292,9 @@ export async function decorateFamilyStatus(env:Env,device:Device,f:Family,result
  });
  const ids=new Set(allowed.map(r=>r.event_id));
  return {...status,caregiverDuty:await familyStatus(env,device,f),phonePushRegistered:!!actual.push_token,watchPushRegistered:!!actual.watch_push_token,
+ watchPushTokenHash:status.paired===true?await pushTokenHash(env,actual.watch_push_token):null,
  silentWatchAlarmsEnabled:actual.silent_watch_alarms===1,alarmMethods:{appWake:actual.alarm_app_wake!==0,extension:actual.alarm_extension===1},
- alerts:Array.isArray(status.alerts)?status.alerts.filter(a=>ids.has(a.eventId)||a.acknowledgedAt||a.resolvedAt):[],
+ alerts:Array.isArray(status.alerts)?status.alerts.filter(a=>a.isTest?device.id===(a.targetCaregiverId??f.owner_id):ids.has(a.eventId)||a.acknowledgedAt||a.resolvedAt):[],
  notificationRelevance:rows.length>1000?null:{cryEpisodeIDs:allowed.filter(r=>!(JSON.parse(r.payload) as Alert).isTest).map(r=>r.episode_id),testEventIDs:allowed.filter(r=>(JSON.parse(r.payload) as Alert).isTest).map(r=>r.event_id)}};
 }
 

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Observation
 
@@ -10,6 +11,7 @@ import Observation
     private(set) var registrationCommand: WatchCommand?
     private(set) var awaitingConnection = false
     private var awaitingPushToken = false
+    private var confirmedTokenHash: String?
     /// True once Watch Connectivity has accepted the command for durable delivery.
     @ObservationIgnored var sendRegistration: ((WatchCommand) -> Bool)?
 
@@ -67,25 +69,39 @@ import Observation
 
     func receivedToken(_ token: String) {
         guard notificationsAllowed else { return }
+        let alreadyRegistered = phase == .registered && registrationCommand?.token == token
         registrationCommand = WatchCommand(kind: .registerToken, token: token)
         awaitingPushToken = false
-        phase = .syncing
-        detail = "Open Crib Service in Parent Mode on your paired iPhone to finish registration."
+        if !alreadyRegistered {
+            phase = .syncing
+            detail = "Open Crib Service in Parent Mode on your paired iPhone to finish registration."
+        }
         retryRegistration()
     }
 
     func retryRegistration() {
         guard let command = registrationCommand else { return }
         awaitingConnection = sendRegistration?(command) != true
-        if notificationsAllowed, phase != .requestingPermission, phase != .registeringPush, phase != .blocked {
+        if notificationsAllowed, phase != .requestingPermission, phase != .registeringPush,
+           phase != .registered, phase != .blocked {
             phase = .syncing
         }
     }
 
     func accept(_ snapshot: WatchSnapshot) {
-        guard notificationsAllowed, hasToken, !awaitingConnection, !awaitingPushToken,
+        guard notificationsAllowed, let token = registrationCommand?.token, !awaitingConnection, !awaitingPushToken,
               phase != .requestingPermission, phase != .registeringPush else { return }
-        if snapshot.parentMode && snapshot.watchPushRegistered {
+        let tokenHash = Self.pushTokenHash(token)
+        let confirmed: Bool
+        if let serverHash = snapshot.watchPushTokenHash {
+            confirmed = serverHash == tokenHash
+        } else {
+            // An older Worker, or a token it cannot read, sends no hash. A message may report a
+            // failed upload, so it blocks a first confirmation but never undoes an earlier one.
+            confirmed = confirmedTokenHash == tokenHash || (confirmedTokenHash == nil && snapshot.message == nil)
+        }
+        if snapshot.parentMode && snapshot.watchPushRegistered && confirmed {
+            confirmedTokenHash = tokenHash
             phase = .registered
             detail = "Setup complete. Send a test push from your nursery Listener to check delivery."
         } else if !snapshot.parentMode {
@@ -96,6 +112,10 @@ import Observation
             phase = .syncing
             detail = "Open Crib Service on your Parent iPhone and check its internet connection. Waiting for registration confirmation."
         }
+    }
+
+    nonisolated static func pushTokenHash(_ token: String) -> String {
+        SHA256.hash(data: Data(token.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
     func fail(_ message: String) {
