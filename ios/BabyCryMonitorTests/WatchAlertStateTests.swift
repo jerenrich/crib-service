@@ -61,6 +61,48 @@ final class WatchAlertStateTests: XCTestCase {
         XCTAssertFalse(relevant.notificationIsInactive(real, deliveredAt: delivered))
     }
 
+    @MainActor func testOpeningRetainedReminderKeepsLatestAlertInActiveEpisode() throws {
+        let (old, delivered, resolved) = notificationFixture()
+        let now = old.createdAt.addingTimeInterval(301)
+        let current = WatchCryAlert(eventId: UUID(), episodeId: old.episodeId, startedAt: old.startedAt,
+                                    createdAt: now, duration: 5, isTest: false)
+        var active = resolved
+        active.updatedAt = now
+        active.notificationsCheckedAt = now
+        active.notificationRelevance?.cryEpisodeIDs = [old.episodeId]
+
+        for selectedFromSnapshot in [false, true] {
+            let fixture = try Fixture()
+            let state = fixture.makeState(currentTime: { now })
+            if selectedFromSnapshot {
+                active.alert = current
+                state.acceptAlert(from: active)
+            } else {
+                state.receive(current, snapshot: active, deliveredAt: now)
+            }
+            XCTAssertEqual(state.alert?.eventId, current.eventId)
+            XCTAssertTrue(state.handleNotification(old, acknowledging: false, snapshot: active, deliveredAt: delivered))
+            XCTAssertEqual(state.alert?.eventId, current.eventId, "Selected from snapshot: \(selectedFromSnapshot)")
+        }
+    }
+
+    @MainActor func testOpeningEqualTimestampOrNewerReminderUpdatesCurrentAlert() throws {
+        let (initial, delivered, resolved) = notificationFixture()
+        let fixture = try Fixture()
+        let state = fixture.makeState()
+        var active = resolved
+        active.notificationRelevance?.cryEpisodeIDs = [initial.episodeId]
+        state.receive(initial, snapshot: active, deliveredAt: delivered)
+
+        for offset: TimeInterval in [0, 1] {
+            let incoming = WatchCryAlert(eventId: UUID(), episodeId: initial.episodeId, startedAt: initial.startedAt,
+                                         createdAt: initial.createdAt.addingTimeInterval(offset), duration: 5, isTest: false)
+            XCTAssertTrue(state.handleNotification(incoming, acknowledging: false, snapshot: active,
+                                                   deliveredAt: delivered.addingTimeInterval(offset)))
+            XCTAssertEqual(state.alert?.eventId, incoming.eventId)
+        }
+    }
+
     @MainActor func testEmptyStatusStartedBeforeWatchPushDoesNotClearAlert() throws {
         let fixture = try Fixture()
         let state = fixture.makeState()
