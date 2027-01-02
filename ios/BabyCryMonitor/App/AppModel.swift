@@ -2360,6 +2360,9 @@ import UIKit
             paired = status.paired; defaults.set(paired, forKey: pairingKey)
             notificationsCheckedAt = checkedAt
             publishWatch()
+            if let relevance = status.notificationRelevance {
+                await notifications.cleanUpAlerts(using: relevance, deliveredBefore: checkedAt)
+            }
         }
     }
     /// With `notBefore`, a caller arriving mid-fetch gets a follow-up fetch only
@@ -2427,7 +2430,7 @@ import UIKit
                 if alert.isTest == true { SilentCryAlarmService.shared.cancelTestAlarms() }
                 else { SilentCryAlarmService.shared.snoozeLocally(eventID: id, duration: configuration.snoozeDuration) }
             }
-            await notifications.dismissCryingAlerts(testEventID: alert.isTest == true ? id : nil)
+            if alert.isTest == true { await notifications.dismissCryingAlerts(testEventID: id) }
         }
         let revision = environmentRevision
         do {

@@ -40,7 +40,10 @@ extension NotificationProviding {
     /// the app delegate to the model yet; AppModel sets it during app init.
     static var onCheckIn: (@MainActor () async -> Void)?
     weak var log: DiagnosticLog?
-    override init() {
+    typealias DismissAlerts = @MainActor (UUID?, (([UNNotification]) -> Void)?, DiagnosticLog?) async -> Void
+    private let dismissAlerts: DismissAlerts
+    init(dismissAlerts: @escaping DismissAlerts = NotificationCleanup.dismissCryingAlerts) {
+        self.dismissAlerts = dismissAlerts
         super.init()
         UNUserNotificationCenter.current().delegate = self
         let action = UNNotificationAction(identifier: "OPEN_CRY", title: "Open nursery", options: [.foreground])
@@ -53,8 +56,7 @@ extension NotificationProviding {
             beforeRemoving: { [weak self] in self?.recordDelivered($0) }, log: log)
     }
     func dismissCryingAlerts(testEventID: UUID?) async {
-        await NotificationCleanup.dismissCryingAlerts(testEventID: testEventID,
-            beforeRemoving: { [weak self] in self?.recordDelivered($0) }, log: log)
+        await dismissAlerts(testEventID, { [weak self] in self?.recordDelivered($0) }, log)
     }
     func register() async {
         #if DEBUG
@@ -168,7 +170,7 @@ extension NotificationProviding {
             completionHandler()
         }
     }
-    private func handleResponse(action: String, crying: Bool, receipt: (UUID, UUID, Date, Int)?,
+    func handleResponse(action: String, crying: Bool, receipt: (UUID, UUID, Date, Int)?,
                                 eventID: UUID?, isTest: Bool, cutoff: Date) async {
         if action == UNNotificationDismissActionIdentifier {
             if crying { await clearReceivedCryingAlerts(deliveredBefore: cutoff) }
@@ -176,7 +178,7 @@ extension NotificationProviding {
         }
         recordReceipt(receipt, phase: "opened")
         if action == WatchNotification.acknowledge, let eventID {
-            await dismissCryingAlerts(testEventID: isTest ? eventID : nil)
+            if isTest { await dismissCryingAlerts(testEventID: eventID) }
             await acknowledge(eventID)
         }
         refresh()
