@@ -9,6 +9,7 @@ import UserNotifications
     let log = DiagnosticLog()
     private(set) var snapshot = WatchSnapshot()
     var alert: WatchCryAlert? { alertState.alert }
+    var effectiveSnoozeDeadline: Date? { alertState.effectiveSnoozeDeadline(for: snapshot) }
     let alertSetup = WatchAlertSetup()
     var notificationsAllowed: Bool { alertSetup.notificationsAllowed }
     private(set) var refreshing = false
@@ -195,7 +196,7 @@ import UserNotifications
         alertState.handleNotification(value, acknowledging: acknowledging, snapshot: snapshot, deliveredAt: deliveredAt)
     }
     func resumeAlerts() {
-        guard let until = snapshot.alertsMutedUntil, until > Date() else { return }
+        guard let until = effectiveSnoozeDeadline, until > Date() else { return }
         guard WCSession.isSupported(), WCSession.default.activationState == .activated, WCSession.default.isReachable else {
             notice = "Open the Parent app on your iPhone to resume alerts."
             return
@@ -204,7 +205,7 @@ import UserNotifications
         send(WatchCommand(kind: .resumeAlerts, snoozeDeadline: until))
     }
     func extendSnooze(by duration: TimeInterval) {
-        guard let until = snapshot.alertsMutedUntil, until > Date() else { return }
+        guard let until = effectiveSnoozeDeadline, until > Date() else { return }
         guard WCSession.isSupported(), WCSession.default.activationState == .activated, WCSession.default.isReachable else {
             notice = "Open the Parent app on your iPhone to snooze for longer."
             return

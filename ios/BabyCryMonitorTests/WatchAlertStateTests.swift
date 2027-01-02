@@ -90,6 +90,36 @@ final class WatchAlertStateTests: XCTestCase {
         }
     }
 
+    @MainActor func testWatchSnoozeDeadlineDisappearsWhenAnOutageEndsTheSnooze() throws {
+        let suite = "WatchAlertStateTests.\(UUID())", defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let endedAt = start.addingTimeInterval(300)
+        let state = WatchAlertState(defaults: defaults, currentTime: { endedAt })
+        let stale = WatchSnapshot(statusAvailable: true, alertsMutedUntil: start.addingTimeInterval(900), alertsMutedAt: start)
+        state.acceptAlert(from: stale)
+        XCTAssertEqual(state.effectiveSnoozeDeadline(for: stale), stale.alertsMutedUntil)
+
+        let outage = WatchCryAlert(eventId: UUID(), episodeId: UUID(), startedAt: endedAt, createdAt: endedAt,
+                                  duration: 0, isTest: false, type: "listener_disconnected")
+        state.receive(outage, snapshot: stale)
+        XCTAssertEqual(state.alert?.eventId, outage.eventId)
+        XCTAssertNil(state.effectiveSnoozeDeadline(for: stale), "The phone's old deadline should not offer snooze controls")
+
+        state.acceptAlert(from: stale)
+        let restarted = WatchAlertState(defaults: defaults, currentTime: { endedAt })
+        XCTAssertNil(restarted.effectiveSnoozeDeadline(for: stale), "The old deadline can also come from the cached phone snapshot")
+
+        let newStart = endedAt.addingTimeInterval(60)
+        let newer = WatchSnapshot(statusAvailable: true, alertsMutedUntil: newStart.addingTimeInterval(900), alertsMutedAt: newStart)
+        restarted.acceptAlert(from: newer)
+        XCTAssertEqual(restarted.effectiveSnoozeDeadline(for: newer), newer.alertsMutedUntil)
+
+        let sameDeadline = WatchSnapshot(statusAvailable: true, alertsMutedUntil: stale.alertsMutedUntil, alertsMutedAt: newStart)
+        restarted.acceptAlert(from: sameDeadline)
+        XCTAssertEqual(restarted.effectiveSnoozeDeadline(for: sameDeadline), stale.alertsMutedUntil)
+    }
+
     /// The connection alert came while the Watch app was closed, so it never saw the end.
     @MainActor func testWatchSnoozeWorksOnAnAlertSentAfterAnUnseenEndOfTheSnooze() throws {
         let suite = "WatchAlertStateTests.\(UUID())", defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
