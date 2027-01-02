@@ -19,9 +19,12 @@ export async function saveHeartbeat(env:Env,device:Device,value:Record<string,un
  const observedAt=Date.now(),receiptID=crypto.randomUUID();
  // Server receive time is authoritative for freshness, never a client's clock.
  const heartbeatWrite=env.DB.prepare('INSERT INTO heartbeats(listener_id,received_at,metadata) SELECT ?,?,? WHERE EXISTS(SELECT 1 FROM pairs WHERE parent_id=? AND listener_id=? AND created_at=?) ON CONFLICT(listener_id) DO UPDATE SET received_at=excluded.received_at,metadata=excluded.metadata').bind(device.id,new Date().toISOString(),JSON.stringify({...heartbeat,__heartbeatReceipt:receiptID}),pair.parent_id,pair.listener_id,pair.created_at);
- // Only an explicit quiet reset retires alerts. Interruption, suspension, a
- // missing heartbeat and old clients' ended episodes are not evidence of quiet.
- const resolutions=heartbeat.episodes.filter(e=>e.quietConfirmed===true&&e.endedAt&&e.id!==heartbeat.currentEpisode?.id);
+ // An interruption alone does not retire alerts. Confirmed quiet also settles
+ // earlier ended episodes, so reminders cannot fall back to a pre-restart cry.
+ const ended=heartbeat.episodes.flatMap(e=>e.endedAt&&e.id!==heartbeat.currentEpisode?.id
+  ?[{id:e.id,endedAt:Date.parse(e.endedAt),quietConfirmed:e.quietConfirmed}]:[]);
+ const latestQuietAt=Math.max(...ended.filter(e=>e.quietConfirmed===true).map(e=>e.endedAt));
+ const resolutions=ended.filter(e=>e.endedAt<=latestQuietAt);
  const resolutionWrites=resolutions.map(e=>env.DB.prepare(`INSERT INTO resolved_episodes(parent_id,listener_id,pair_created_at,episode_id,resolved_at)
   SELECT ?,?,?,?,? WHERE EXISTS(SELECT 1 FROM pairs WHERE parent_id=? AND listener_id=? AND created_at=?)
   ON CONFLICT DO NOTHING`).bind(pair.parent_id,pair.listener_id,pair.created_at,e.id,new Date(observedAt).toISOString(),pair.parent_id,pair.listener_id,pair.created_at));

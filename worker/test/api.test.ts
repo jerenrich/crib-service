@@ -3250,6 +3250,16 @@ describe('settled episode resolution and notification cleanup',()=>{
   status=await (await call('listener/status',parent,undefined,'GET')).json() as any;
   expect(status.notificationRelevance).toEqual({cryEpisodeIDs:[],testEventIDs:[]});
  });
+ it('keeps a later interrupted episode relevant after an earlier quiet confirmation',async()=>{
+  const {parent,listener}=await setup(),quiet=alert(listener),interrupted=alert(listener);
+  for(const event of [quiet,interrupted])expect((await call('listener/event',listener,event)).status).toBe(200);
+  const heartbeat=beat(listener,quiet,true);
+  const settled={...heartbeat.episodes[0],endedAt:new Date(Date.now()-20000).toISOString()};
+  const ended={id:interrupted.episodeId,startedAt:interrupted.cryStartedAt,endedAt:heartbeat.timestamp,quietConfirmed:false};
+  expect((await call('listener/heartbeat',listener,{...heartbeat,episodes:[ended,settled]})).status).toBe(200);
+  const status=await (await call('listener/status',parent,undefined,'GET')).json() as any;
+  expect(status.notificationRelevance.cryEpisodeIDs).toEqual([interrupted.episodeId]);
+ });
  it('keeps relevance complete beyond the latest 100 displayed reminders and clears pairing tombstones',async()=>{
   const {parent,listener}=await setup(),old=alert(listener),current=alert(listener);
   await call('listener/event',listener,old);
@@ -5542,6 +5552,61 @@ describe('two caregiver families',()=>{
   expect(toPartner()).toHaveLength(0);
   at(121000);mockPush(200,4);await runReminder(testEnv,parent.deviceId);
   expect(toPartner()).toHaveLength(2);
+ });
+ it.each(['two caregivers','single parent','partner departed'] as const)('stops reminders when a split cry reaches confirmed quiet (%s)',async(mode)=>{
+  const pairing=mode==='single parent'?await paired():await family();
+  const {parent,listener}=pairing,partner='partner' in pairing?pairing.partner:null;
+  await tokens(parent,'a');
+  if(partner){
+   await tokens(partner,'c');
+   const {revision}=(await status(parent)).caregiverDuty;
+   expect((await call('caregivers/duty',parent,{revision,caregiverId:partner.deviceId,secondaryEnabled:true,escalationSeconds:120})).status).toBe(200);
+  }
+  const start=Date.now()+30000;
+  const clock=vi.spyOn(Date,'now').mockReturnValue(start);
+  const stamp=(seconds:number)=>new Date(start+seconds*1000).toISOString();
+  const first={...alert(listener),cryStartedAt:stamp(-29),durationSeconds:29,createdAt:stamp(0)};
+  mockPush(200,2);expect((await call('listener/event',listener,first)).status).toBe(200);
+  clock.mockReturnValue(start+50000);
+  mockPush(200,2);expect(await runReminder(testEnv,parent.deviceId)).toBe(true);
+  const interrupted={id:first.episodeId,startedAt:first.cryStartedAt,endedAt:stamp(60),quietConfirmed:false};
+  const heartbeat={listenerId:listener.deviceId,monitoring:true,microphoneActive:true,powerConnected:true,state:'quiet'};
+  clock.mockReturnValue(start+60000);
+  expect((await call('listener/heartbeat',listener,{...heartbeat,timestamp:stamp(60),episodes:[interrupted]})).status).toBe(200);
+  clock.mockReturnValue(start+91000);
+  const second={...alert(listener),cryStartedAt:stamp(61),durationSeconds:30,createdAt:stamp(91)};
+  mockPush(200,2);expect((await call('listener/event',listener,second)).status).toBe(200);
+  const planned=async(id:string)=>JSON.parse((await env.DB.prepare('SELECT caregiver_plan FROM events WHERE event_id=?').bind(id).first<string>('caregiver_plan'))!);
+  if(partner){
+   expect(await planned(first.eventId)).toMatchObject({primary:parent.deviceId,secondary:partner.deviceId,started:start,after:120});
+   expect(await planned(second.eventId)).toEqual(await planned(first.eventId));
+  }
+  expect(pushRequests).toHaveLength(6);
+  expect(pushRequests.every(p=>!p.url.includes('c'.repeat(64))&&!p.url.includes('d'.repeat(64)))).toBe(true);
+  if(mode==='partner departed'&&partner){
+   expect((await call('pairing/remove',partner)).status).toBe(200);
+   expect((await status(partner)).paired).toBe(false);
+   expect((await planned(first.eventId)).secondary).toBeNull();
+  }
+  clock.mockReturnValue(start+119000);
+  const settled={id:second.episodeId,startedAt:second.cryStartedAt,endedAt:stamp(92),quietConfirmed:true};
+  expect((await call('listener/heartbeat',listener,{...heartbeat,timestamp:stamp(119),episodes:[interrupted,settled]})).status).toBe(200);
+  expect((await status(parent)).alerts.find((e:Alert)=>e.eventId===second.eventId).resolvedAt).toBeTypeOf('string');
+  clock.mockReturnValue(start+121000);
+  const before=pushRequests.length;
+  expect.soft(await runReminder(testEnv,parent.deviceId)).toBe(false);
+  expect.soft(pushRequests.slice(before).map(p=>JSON.parse(String(p.init?.body)).episodeId)).toEqual([]);
+  const owner=await status(parent);
+  expect.soft(owner.notificationRelevance.cryEpisodeIDs).toEqual([]);
+  if(mode==='two caregivers'&&partner)expect.soft((await status(partner)).notificationRelevance.cryEpisodeIDs).toEqual([]);
+  expect(owner.alerts.filter((e:Alert)=>e.episodeId===first.episodeId)).toMatchObject([
+   {isRepeat:true,resolvedAt:expect.any(String),acknowledgedAt:null},
+   {isRepeat:false,resolvedAt:expect.any(String),acknowledgedAt:null}
+  ]);
+  for(const event of [first,{...first,eventId:crypto.randomUUID(),isRepeat:true}]){
+   expect(await (await call('listener/event',listener,event)).json()).toEqual({status:'resolved'});
+  }
+  expect(pushRequests).toHaveLength(before);
  });
  it.each(['acknowledged','settled','stale'] as const)('starts a new escalation timer after an earlier alert was %s',async(earlier)=>{
   const {parent,partner,listener}=await family();await tokens(parent,'a');await tokens(partner,'c');
