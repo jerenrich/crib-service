@@ -17,7 +17,7 @@ struct WatchHomeView: View {
                         if model.acknowledgementPending {
                             Text("Waiting to sync with iPhone. Other devices may keep alerting until then. A snooze counts from your tap.").font(.caption2).foregroundStyle(.orange)
                         }
-                        if let until = model.snapshot.alertsMutedUntil, until > context.date {
+                        if let until = model.effectiveSnoozeDeadline, until > context.date {
                             VStack(spacing: 4) {
                                 Text("Alerts resume in")
                                 Text(timerInterval: context.date...until, countsDown: true).monospacedDigit()

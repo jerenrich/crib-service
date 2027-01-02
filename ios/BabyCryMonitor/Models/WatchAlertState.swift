@@ -127,6 +127,13 @@ import Observation
         confirmAcknowledgement(snapshot.discardedAcknowledgementEventId)
     }
 
+    func effectiveSnoozeDeadline(for snapshot: WatchSnapshot) -> Date? {
+        guard let until = snapshot.alertsMutedUntil else { return nil }
+        if let endedSnooze, endedSnooze.until == until,
+           (snapshot.alertsMutedAt ?? .distantPast) <= endedSnooze.at { return nil }
+        return until
+    }
+
     func confirmAcknowledgement(_ eventID: UUID?) {
         guard let eventID, pendingAcknowledgements.contains(eventID) else { return }
         pendingAcknowledgements.removeAll { $0 == eventID }
