@@ -13,6 +13,7 @@ import Observation
     private let currentTime: () -> Date
     private var snoozeDuration: TimeInterval
     private var mutedUntil: Date?
+    private var mutedAt: Date?
     private var localMutedUntil: Date?
     private var pendingAcknowledgements: [UUID]
     private var pendingTests: [String: Bool]
@@ -24,8 +25,9 @@ import Observation
         self.currentTime = currentTime
         pendingTests = defaults.dictionary(forKey: "pendingAcknowledgementTests") as? [String: Bool] ?? [:]
         pendingActedAt = defaults.dictionary(forKey: "pendingAcknowledgementTimes") as? [String: Double] ?? [:]
-        snoozeDuration = defaults.object(forKey: "snoozeDuration") as? Double ?? 60
+        snoozeDuration = defaults.object(forKey: "snoozeDuration") as? Double ?? MonitoringConfiguration.defaultSnoozeDuration
         mutedUntil = defaults.object(forKey: "cryAlertsMutedUntil") as? Date
+        mutedAt = defaults.object(forKey: "cryAlertsMutedAt") as? Date
         localMutedUntil = defaults.object(forKey: "localCryAlertsMutedUntil") as? Date
         if let saved = defaults.dictionary(forKey: "episodeMutedUntil") as? [String: Double] {
             acknowledgedUntil = saved
@@ -87,9 +89,10 @@ import Observation
     }
 
     func acceptAlert(from value: WatchSnapshot) {
-        snoozeDuration = value.snoozeDuration ?? 60
+        snoozeDuration = value.snoozeDuration ?? MonitoringConfiguration.defaultSnoozeDuration
         if value.statusAvailable {
             mutedUntil = value.alertsMutedUntil
+            mutedAt = value.alertsMutedAt
             if pendingAcknowledgements.isEmpty { localMutedUntil = mutedUntil }
             if let until = mutedUntil, until > currentTime() || pendingAcknowledgements.isEmpty {
                 for id in acknowledgedEpisodes { acknowledgedUntil[id.uuidString] = until.timeIntervalSince1970 }
@@ -132,9 +135,18 @@ import Observation
     }
 
     private func isSuppressed(_ value: WatchCryAlert) -> Bool {
+        if endsLongSnooze(value) { return isEpisodeSuppressed(value) }
         if !value.isTest, let localMutedUntil, value.createdAt < localMutedUntil { return true }
         if !value.isTest, let mutedUntil, value.createdAt < mutedUntil { return true }
         return isEpisodeSuppressed(value)
+    }
+
+    /// The service ends a long snooze for a new nursery connection problem. Its alert
+    /// can arrive before the snapshot that says so, and must not look snoozed. A
+    /// Snooze tapped here and not yet confirmed still counts.
+    private func endsLongSnooze(_ value: WatchCryAlert) -> Bool {
+        guard value.isDisconnected || value.isMonitoringFailure, !value.isTest, pendingAcknowledgements.isEmpty, let mutedAt else { return false }
+        return value.createdAt > mutedAt
     }
 
     private func isEpisodeSuppressed(_ value: WatchCryAlert) -> Bool {
@@ -149,6 +161,7 @@ import Observation
         defaults.set(acknowledgedUntil, forKey: "episodeMutedUntil")
         defaults.set(snoozeDuration, forKey: "snoozeDuration")
         defaults.set(mutedUntil, forKey: "cryAlertsMutedUntil")
+        defaults.set(mutedAt, forKey: "cryAlertsMutedAt")
         defaults.set(localMutedUntil, forKey: "localCryAlertsMutedUntil")
         defaults.set(acknowledgedEpisodes.map(\.uuidString), forKey: "acknowledgedEpisodes")
         defaults.set(pendingAcknowledgements.map(\.uuidString), forKey: "pendingAcknowledgements")

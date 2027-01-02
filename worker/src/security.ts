@@ -1,6 +1,6 @@
 import {Latency,type Span} from './latency';
 import {validateTimelineEvents} from './timeline';
-import {APIError, type Env, type Configuration, type Episode, type Alert, type Heartbeat, type DetectionPauseReason, detectionPauseReasons, type HeartbeatPauseReason, heartbeatPauseReasons, type InactivityRestartReport} from './types';
+import {APIError, defaultConfiguration, type Env, type Configuration, type Episode, type Alert, type Heartbeat, type DetectionPauseReason, detectionPauseReasons, type HeartbeatPauseReason, heartbeatPauseReasons, type InactivityRestartReport} from './types';
 export const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 export function uuid(value:unknown):string { if(typeof value!=='string'||!uuidPattern.test(value)) throw new APIError(400,'Invalid UUID.'); return value.toLowerCase(); }
 export async function sha256(value:string):Promise<string> {const result = await crypto.subtle.digest('SHA-256',new TextEncoder().encode(value));return [...new Uint8Array(result)].map(b=>b.toString(16).padStart(2,'0')).join('');}
@@ -21,7 +21,7 @@ export function configuration(value:Record<string,unknown>):Configuration {
  // Accept and discard the retired field in saved settings and older requests.
  onlyKeys(value,['alertDuration','quietResetDuration','sensitivity','repeatInterval','absoluteThreshold','snoozeDuration']);
  const {alertDuration,quietResetDuration,repeatInterval,absoluteThreshold}=value;
- const snoozeDuration=value.snoozeDuration??60;
+ const snoozeDuration=value.snoozeDuration??defaultConfiguration.snoozeDuration;
  if(typeof snoozeDuration!=='number'||!Number.isInteger(snoozeDuration)||snoozeDuration<60||snoozeDuration>900||snoozeDuration%60!==0)throw new APIError(400,'Invalid snooze duration.');
  if(typeof alertDuration!=='number'||!Number.isFinite(alertDuration)||alertDuration<5||alertDuration>3600||typeof quietResetDuration!=='number'||![10,20,30,60].includes(quietResetDuration)||(repeatInterval!=null&&!([2,5,15,120,300] as unknown[]).includes(repeatInterval))||typeof absoluteThreshold!=='number'||!Number.isFinite(absoluteThreshold)||absoluteThreshold < -60||absoluteThreshold > -10)throw new APIError(400,'Invalid monitoring configuration.');
  return {alertDuration,quietResetDuration,repeatInterval:repeatInterval===2?2:5,absoluteThreshold,snoozeDuration:snoozeDuration as number};

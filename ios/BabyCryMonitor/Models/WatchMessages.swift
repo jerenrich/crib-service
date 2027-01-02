@@ -22,6 +22,8 @@ struct WatchSnapshot: Codable, Equatable, Sendable {
     var watchPushTokenHash: String? = nil
     var snoozeDuration: Double?
     var alertsMutedUntil: Date?
+    /// When the running snooze began. Missing from older phones.
+    var alertsMutedAt: Date? = nil
     var acknowledgedEventId: UUID?
     // Terminal queue resolution, distinct from an acknowledgement/snooze.
     var discardedAcknowledgementEventId: UUID?
@@ -91,11 +93,13 @@ struct WatchCryAlert: Codable, Equatable, Identifiable, Sendable {
 }
 
 struct WatchCommand: Codable, Sendable {
-    enum Kind: String, Codable, Sendable { case refresh, registerToken, acknowledge, resumeAlerts }
+    enum Kind: String, Codable, Sendable { case refresh, registerToken, acknowledge, resumeAlerts, extendSnooze }
     let kind: Kind
     var issuedAt = Date()
     var token: String?
     var eventId: UUID?
+    /// The snooze the person saw, for `resumeAlerts` and `extendSnooze`.
     var snoozeDeadline: Date?
+    var snoozeDuration: TimeInterval?
     var isTest: Bool?
 }

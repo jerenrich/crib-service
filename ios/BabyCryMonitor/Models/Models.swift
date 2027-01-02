@@ -8,7 +8,11 @@ public struct MonitoringConfiguration: Codable, Equatable, Sendable {
     public var alertDuration: TimeInterval = 5
     /// Every whole minute from 1 to 15. The Worker enforces the same set.
     public static let snoozeDurations: [TimeInterval] = (1...15).map { TimeInterval($0 * 60) }
-    public var snoozeDuration: TimeInterval = 60
+    public static let defaultSnoozeDuration: TimeInterval = 300
+    public var snoozeDuration: TimeInterval = defaultSnoozeDuration
+    /// Offered only while a snooze is running, counted from the tap. Not a saved
+    /// setting. The Worker accepts the same set.
+    public static let snoozeExtensions: [TimeInterval] = [600, 900, 1200, 1800]
     public var quietResetDuration: TimeInterval = 20
     public static let repeatIntervals: [TimeInterval] = [5, 2]
     public var repeatInterval: TimeInterval? = 5
@@ -22,7 +26,7 @@ public struct MonitoringConfiguration: Codable, Equatable, Sendable {
         alertDuration = try values.decode(TimeInterval.self, forKey: .alertDuration)
         quietResetDuration = try values.decode(TimeInterval.self, forKey: .quietResetDuration)
         absoluteThreshold = try values.decode(Double.self, forKey: .absoluteThreshold)
-        snoozeDuration = try values.decodeIfPresent(TimeInterval.self, forKey: .snoozeDuration) ?? 60
+        snoozeDuration = try values.decodeIfPresent(TimeInterval.self, forKey: .snoozeDuration) ?? Self.defaultSnoozeDuration
         // The server now owns reminders. Migrate the retired Off/15-second/2/5-minute choices.
         let savedRepeat = try values.decodeIfPresent(TimeInterval.self, forKey: .repeatInterval)
         repeatInterval = savedRepeat == 2 ? 2 : 5

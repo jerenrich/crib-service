@@ -21,6 +21,8 @@ struct ParentStatus: Codable, Sendable {
     /// Seconds without a Listener update before the server sends a connection-loss alert.
     var connectionAlertDelay: TimeInterval? = nil
     var alertsMutedUntil: Date?
+    /// When the running snooze began; missing from older services.
+    var alertsMutedAt: Date? = nil
     var listenerConfiguration: MonitoringConfiguration?
     var listenerId: UUID?
     var lastHeartbeat: Date?
@@ -176,6 +178,8 @@ protocol BackendServing: AlertSending {
     /// `actedAt` is when the person tapped Snooze, for a queued/late delivery.
     func acknowledge(_ id: UUID, actedAt: Date?) async throws
     func resumeAlerts(until: Date) async throws
+    /// Replaces what is left of the snooze ending at `until` with `duration` from now.
+    func extendSnooze(until: Date, duration: TimeInterval) async throws
     func stopAlerts(eventIDs: [UUID]) async throws
     func pushToken(_ token: String) async throws
     func watchPushToken(_ token: String?) async throws
@@ -207,6 +211,7 @@ extension BackendServing {
     func reportAlarmAttempts(_ attempts: [AlarmAttempt]) async throws { throw BackendError.message("Alarm attempt reports require an updated connection service.") }
     func sendWatchTest() async throws { throw BackendError.message("Watch test mode requires an updated connection service.") }
     func resumeAlerts(until: Date) async throws { throw BackendError.message("Resume alerts requires an updated connection service.") }
+    func extendSnooze(until: Date, duration: TimeInterval) async throws { throw BackendError.message("Longer snoozes require an updated connection service.") }
     func setMonitoring(_ enabled: Bool, id: UUID) async throws -> MonitoringCommand { throw BackendError.message("Monitoring controls require an updated connection service.") }
     func completeMonitoring(_ id: UUID, succeeded: Bool) async throws { throw BackendError.message("Monitoring confirmation unavailable.") }
     func timeline() async throws -> TimelineResponse { throw BackendError.message("Timeline requires an updated connection service.") }
@@ -260,6 +265,9 @@ struct BackendClient: BackendServing {
     }
     func resumeAlerts(until: Date) async throws {
         let _: EmptyResponse = try await request("/v1/alert/resume", body: ["expectedUntil": Int64((until.timeIntervalSince1970 * 1000).rounded())])
+    }
+    func extendSnooze(until: Date, duration: TimeInterval) async throws {
+        let _: EmptyResponse = try await request("/v1/alert/extend", body: ["expectedUntil": Int64((until.timeIntervalSince1970 * 1000).rounded()), "duration": Int64(duration)])
     }
     func pushToken(_ token: String) async throws {
         struct Request: Encodable { let token: String; let alarmReceiptsVersion: Int? }

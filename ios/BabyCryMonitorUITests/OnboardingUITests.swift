@@ -74,7 +74,7 @@ final class OnboardingUITests: XCTestCase {
         let snooze = app.buttons["nightstandSnooze"]
         XCTAssertTrue(snooze.waitForExistence(timeout: 5))
         XCTAssertTrue(snooze.isHittable)
-        XCTAssertEqual(snooze.label, "Snooze alerts for 1 min")
+        XCTAssertEqual(snooze.label, "Snooze alerts for 5 min")
         XCTAssertTrue(app.buttons["nightstandMonitoringControl"].isHittable)
         XCTAssertFalse(app.buttons["nightstandTestAlert"].exists)
         XCTAssertTrue(app.windows.firstMatch.frame.contains(snooze.frame))
@@ -205,7 +205,7 @@ final class OnboardingUITests: XCTestCase {
         let snooze = app.buttons["nightstandSnooze"]
         XCTAssertTrue(snooze.waitForExistence(timeout: 5))
         XCTAssertTrue(snooze.isHittable)
-        XCTAssertEqual(snooze.label, "Snooze alerts for 1 min")
+        XCTAssertEqual(snooze.label, "Snooze alerts for 5 min")
         XCTAssertEqual(app.staticTexts["nightstandState"].label, "Check on baby")
         XCTAssertTrue(app.buttons["Pause Monitoring"].isHittable, "Pausing must remain available during an alert")
         let chartFrame = chart.frame
@@ -214,10 +214,37 @@ final class OnboardingUITests: XCTestCase {
         app.buttons["nightstandDetails"].tap()
         let action = app.buttons["activeAlertAction"]
         XCTAssertTrue(action.waitForExistence(timeout: 5))
-        XCTAssertEqual(action.label, "Snooze alerts for 1 min")
+        XCTAssertEqual(action.label, "Snooze alerts for 5 min")
         app.buttons["Done"].tap()
         XCTAssertEqual(chart.frame, chartFrame)
         XCTAssertEqual(snooze.frame, snoozeFrame)
+    }
+
+    @MainActor func testSnoozedParentOffersLongerSnoozesWithoutHidingPause() {
+        let app = XCUIApplication()
+        let base = ["--uitesting-reset", "--uitesting-offline", "--uitesting-live-sound"]
+        for scenario in [["--uitesting-snoozed"], ["--uitesting-snoozed", "--uitesting-caregivers"]] {
+            app.launchArguments = base + scenario
+            app.launch()
+            XCTAssertTrue(app.buttons["nightstandResumeAlerts"].waitForExistence(timeout: 5))
+            let window = app.windows.firstMatch.frame
+            for minutes in [10, 15, 20, 30] {
+                let button = app.buttons["longerSnooze\(minutes)"]
+                XCTAssertTrue(button.exists); XCTAssertTrue(button.isHittable)
+                XCTAssertEqual(button.label, "Snooze for \(minutes) min from now")
+                XCTAssertGreaterThanOrEqual(button.frame.height, 44)
+                XCTAssertTrue(window.contains(button.frame))
+            }
+            XCTAssertTrue(app.buttons["nightstandMonitoringControl"].isHittable)
+            XCTAssertEqual(app.scrollViews.count, 0, "The chart should make room for the longer snoozes")
+            let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = "Longer snoozes \(scenario.count)"; shot.lifetime = .keepAlways; add(shot)
+            app.terminate()
+        }
+        // Before a snooze, one tap is the only choice.
+        app.launchArguments = base + ["--uitesting-active-alert"]
+        app.launch()
+        XCTAssertTrue(app.buttons["nightstandSnooze"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["longerSnooze10"].exists)
     }
 
     @MainActor func testSnoozeAndChartRecoveryAreProminent() {
@@ -315,9 +342,11 @@ final class OnboardingUITests: XCTestCase {
             XCTAssertLessThanOrEqual(actions.frame.maxY, app.tabBars.firstMatch.frame.minY)
             let frames = [details.frame, timing.frame, chart.frame, actions.frame, app.tabBars.firstMatch.frame]
             if let baseline {
-                for (actual, expected) in zip(frames, baseline) {
+                for (index, (actual, expected)) in zip(frames, baseline).enumerated() {
                     XCTAssertEqual(actual.minX, expected.minX, accuracy: 1)
                     XCTAssertEqual(actual.width, expected.width, accuracy: 1)
+                    // While snoozed, the chart (index 2) makes room for the longer snoozes.
+                    if index == 2, scenario.contains("--uitesting-snoozed") { XCTAssertLessThan(actual.height, expected.height); continue }
                     XCTAssertEqual(actual.height, expected.height, accuracy: 1)
                 }
             } else { baseline = frames }
@@ -873,7 +902,7 @@ final class OnboardingUITests: XCTestCase {
         let snooze = app.sliders["snoozeDurationSlider"]
         reveal(snooze)
         XCTAssertTrue(snooze.waitForExistence(timeout: 5))
-        XCTAssertEqual(snooze.value as? String, "1 minute")
+        XCTAssertEqual(snooze.value as? String, "5 minutes")
         // 7 minutes was not offered by the old picker.
         setSlider(snooze, stop: 6, in: snoozeLabels)
         // Terminate with Settings still open: saving must happen on selection.
@@ -886,9 +915,9 @@ final class OnboardingUITests: XCTestCase {
         XCTAssertEqual(threshold.value as? String, "-45 dBFS")
         reveal(snooze)
         XCTAssertEqual(snooze.value as? String, "7 minutes")
-        app.swipeUp()
         let diagnostics = app.buttons["Diagnostics & simulation"]
-        for _ in 0..<6 where !(diagnostics.exists && diagnostics.isHittable) { app.swipeUp() }
+        // A swipe from mid-screen can land on the snooze slider and not scroll.
+        for _ in 0..<15 where !(diagnostics.exists && diagnostics.isHittable) { scrollDown(in: settingsForm) }
         XCTAssertTrue(diagnostics.exists); diagnostics.tap()
         XCTAssertTrue(app.navigationBars["Diagnostics"].waitForExistence(timeout: 5))
         let form = app.descendants(matching: .any)["diagnosticsForm"]

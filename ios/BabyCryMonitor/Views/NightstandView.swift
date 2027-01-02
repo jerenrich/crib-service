@@ -28,6 +28,10 @@ struct NightstandView: View {
     /// The battery notice above Start (`PowerGateNotice`), with its spacing:
     /// up to three lines of text.
     @ScaledMetric(relativeTo: .body) private var powerGateNoticeHeight: CGFloat = 96
+    /// What the sound panel gives up for the longer snoozes (`LongerSnoozeButtons`).
+    /// They need 88 pt with their spacing; the rest comes from the spare room in
+    /// `parentReservedHeight`.
+    @ScaledMetric(relativeTo: .body) private var longerSnoozeHeight: CGFloat = 64
     /// The red warnings under the Parent's header, with their spacing. Measured,
     /// because their text runs from two lines to several.
     @State private var parentWarningsHeight: CGFloat = 0
@@ -119,6 +123,11 @@ struct NightstandView: View {
         guard let until = model.alertStatus?.alertsMutedUntil, until > model.now else { return nil }
         return until
     }
+    /// The fraction left of the whole snooze, including any longer one chosen since.
+    private func snoozeRemaining(until: Date, at date: Date) -> Double {
+        let total = model.alertStatus?.alertsMutedAt.map { until.timeIntervalSince($0) } ?? model.configuration.snoozeDuration
+        return max(0, until.timeIntervalSince(date)) / max(1, total)
+    }
     /// No alert asks for the restart, so the Stopped hero must stay on the main screen.
     private var listenerNeedsRestart: Bool { listener && model.needsRestart && !model.monitoring }
     /// The status circle offers Resume only while a restart isn't needed: there
@@ -204,7 +213,7 @@ struct NightstandView: View {
         default: break
         }
         if let until = snoozedUntil {
-            let remaining = max(0, until.timeIntervalSince(date)) / max(1, model.configuration.snoozeDuration)
+            let remaining = snoozeRemaining(until: until, at: date)
             let actor = (model.alertStatus?.snoozedBy).flatMap { id in
                 id == model.alertStatus?.listenerId ? "Nursery iPhone" : model.caregiverDuty?.caregivers.first { $0.id == id }?.name
             }
@@ -255,7 +264,7 @@ struct NightstandView: View {
             return Hero(title: "Stopped", detail: "Check the microphone before relying on alerts.", tone: .caution, icon: "mic.slash")
         }
         if let until = snoozedUntil {
-            let remaining = max(0, until.timeIntervalSince(date)) / max(1, model.configuration.snoozeDuration)
+            let remaining = snoozeRemaining(until: until, at: date)
             return Hero(title: "Alerts snoozed", detail: "Resumes in", tone: .caution,
                         ring: .progress(min(1, remaining)), icon: "bell.slash", resumesAt: until)
         }
@@ -387,6 +396,12 @@ struct NightstandView: View {
                     let panel = parentSoundPanelHeight(available: geometry.size.height)
                     ViewThatFits(in: .vertical) {
                         compactParentContents(soundPanelHeight: panel)
+                        // On a short screen the longer snoozes take the timing row's place,
+                        // so Pause stays above the tab bar. Settings still has the timing.
+                        if snoozedUntil != nil {
+                            compactParentContents(soundPanelHeight: panel, showsTiming: false)
+                            compactParentContents(soundPanelHeight: 60, showsTiming: false)
+                        }
                         ScrollView { compactParentContents(soundPanelHeight: panel) }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -487,7 +502,7 @@ struct NightstandView: View {
     /// its place while the status text above it changes.
     private func parentSoundPanelHeight(available: CGFloat) -> CGFloat {
         let reserved = (hasTwoCaregivers ? parentReservedHeightTwoCaregivers : parentReservedHeight) + (parentRestartNotice != nil ? restartGateNoticeHeight : 0) + (parentPowerNotice != nil ? powerGateNoticeHeight : 0)
-            + (parentHasWarnings ? parentWarningsHeight : 0)
+            + (parentHasWarnings ? parentWarningsHeight : 0) + (snoozedUntil != nil ? longerSnoozeHeight : 0)
         return min(260, max(hasTwoCaregivers ? 80 : 84, available - reserved))
     }
 
@@ -515,7 +530,7 @@ struct NightstandView: View {
     /// with larger text, the same content can scroll rather than being clipped.
     /// Start and Pause stay in the bottom action row in every layout, so they
     /// are always in the same place and always labeled.
-    private func compactParentContents(soundPanelHeight: CGFloat) -> some View {
+    private func compactParentContents(soundPanelHeight: CGFloat, showsTiming: Bool = true) -> some View {
         VStack(spacing: 8) {
             header
             if parentHasWarnings {
@@ -526,10 +541,11 @@ struct NightstandView: View {
                 .onGeometryChange(for: CGFloat.self) { $0.size.height + 8 } action: { parentWarningsHeight = $0 }
             }
             timedHero
+            if let until = snoozedUntil { LongerSnoozeButtons(until: until).padding(.vertical, 2) }
             soundPanel().frame(height: soundPanelHeight)
                 .accessibilityElement(children: .contain).accessibilityIdentifier("nightstandSoundPanel")
             if hasTwoCaregivers { CaregiverDutyRow { caregiversPresented = true } }
-            timingSummary
+            if showsTiming { timingSummary }
             NurserySoundButton { soundsPresented = true }
             if let restart = parentRestartNotice { RestartGateNotice(restartAt: restart, now: model.now, monitoring: monitoringActive) }
             if let power = parentPowerNotice { PowerGateNotice(readiness: power, listener: false, monitoring: monitoringActive) }
@@ -650,7 +666,7 @@ struct NightstandView: View {
                 parentCircle(hero, title: model.resumingAlerts ? "Resuming…" : "Resume", detail: "alerts", icon: "play.fill")
             }
             .buttonStyle(.plain)
-            .disabled(model.resumingAlerts || model.managingDevice)
+            .disabled(model.resumingAlerts || model.extendingSnooze != nil || model.managingDevice)
             .accessibilityLabel("Resume alerts")
             .accessibilityIdentifier("nightstandResumeAlerts")
         } else if let alert = model.activeAlert {
@@ -1363,6 +1379,49 @@ private struct NightstandStatusLines: ViewModifier {
         } else {
             content.lineLimit(lines, reservesSpace: true)
         }
+    }
+}
+
+/// Longer snoozes, offered once the first short one has stopped the alerts. Solid,
+/// like the app's other main buttons, so they read as buttons half-asleep.
+private struct LongerSnoozeButtons: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dynamicTypeSize) private var typeSize
+    let until: Date
+
+    var body: some View {
+        VStack(spacing: 8) {
+            Text("Need longer? Snooze from now for").font(.footnote).foregroundStyle(Palette.muted)
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: typeSize.isAccessibilitySize ? 2 : 4), spacing: 8) {
+                ForEach(MonitoringConfiguration.snoozeExtensions, id: \.self) { duration in
+                    Button { Task { await model.extendSnooze(by: duration, until: until) } } label: {
+                        Text(spokenDuration(duration)).opacity(model.extendingSnooze == duration ? 0 : 1)
+                            .overlay { if model.extendingSnooze == duration { ProgressView().tint(Palette.background) } }
+                    }
+                    .buttonStyle(LongerSnoozeButtonStyle())
+                    .accessibilityLabel("Snooze for \(spokenDuration(duration)) from now")
+                    .accessibilityIdentifier("longerSnooze\(Int(duration / 60))")
+                }
+            }
+            .disabled(model.extendingSnooze != nil || model.resumingAlerts || model.managingDevice)
+        }
+        .accessibilityElement(children: .contain)
+    }
+}
+
+private struct LongerSnoozeButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.headline).lineLimit(1).minimumScaleFactor(0.7)
+            .foregroundStyle(Palette.background)
+            .padding(.horizontal, 6)
+            .frame(maxWidth: .infinity, minHeight: 50)
+            .background(Palette.amber, in: RoundedRectangle(cornerRadius: 16))
+            .opacity(enabled ? 1 : 0.5)
+            .brightness(configuration.isPressed ? -0.15 : 0)
+            .scaleEffect(configuration.isPressed ? 0.96 : 1)
+            .contentShape(RoundedRectangle(cornerRadius: 16))
     }
 }
 

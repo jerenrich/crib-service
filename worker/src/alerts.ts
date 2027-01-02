@@ -7,7 +7,7 @@ import {stoppedMonitoringSQL,monitoringResumedSQL,lateUploadSuppressedSQL,coveri
 import {scheduleReminders} from './reminders';
 import {Latency} from './latency';
 import {APIError,requireRole,type Alert,type Device,type Env,type StoredEvent} from './types';
-import {alert as validateAlert,uuid,configuration,date} from './security';
+import {alert as validateAlert,uuid,configuration,date,onlyKeys} from './security';
 import {pairFor,sharedAccess} from './devices';
 import {sendPush,sendSilentCryAlarmPush,type PushIdentityOptions,type PushResult} from './apns';
 import {eventReference,recordDiagnostic,observeLateWrites,PushPreparationError,type Outcome,type Stage} from './diagnostics';
@@ -63,6 +63,8 @@ export async function receiveAlert(env:Env,device:Device,value:Record<string,unk
    ...(stale?[env.DB.prepare("UPDATE events SET status='failed',last_error='expired_event' WHERE event_id=? AND status='pending'").bind(alert.eventId)]:[]),
    // An accepted alert supersedes an earlier rejection of the same episode.
    env.DB.prepare("DELETE FROM timeline_events WHERE parent_id=? AND listener_id=? AND pair_created_at=? AND id=?").bind(pair.parent_id,pair.listener_id,pair.created_at,`rejected:${alert.episodeId}`),
+   // Before delivery; if this alert still counts as muted, the next reminder sends it.
+   ...(alert.type==='monitoring_failed'&&!alert.isTest&&!stale?endLongSnooze(env,pair,alert.eventId,Date.now()):[]),
    env.DB.prepare('SELECT * FROM events WHERE event_id=?').bind(alert.eventId)
   ]));
   record=inserted[inserted.length-1].results[0]??null;
@@ -388,30 +390,75 @@ export async function stopAlerts(env:Env,device:Device,value:Record<string,unkno
  await scheduleReminders(env,pair.parent_id);
  return {ok:true};
 }
-// End only the snooze the user saw. A delayed retry must not cancel a newer snooze.
-export async function resumeAlerts(env:Env,device:Device,value:Record<string,unknown>) {
- requireRole(device,'parent');
- const expected=value.expectedUntil;
- if(typeof expected!=='number'||!Number.isSafeInteger(expected)||expected<=0)throw new APIError(400,'A valid snooze deadline is required.');
- const pair=await pairFor(env,device);if(!pair)throw new APIError(409,'Pair a Listener first.');
- const now=Date.now(),access=sharedAccess(device);
- const guardSQL=`EXISTS(SELECT 1 FROM devices d JOIN pairs p ON p.parent_id=d.id
-  WHERE d.id=? AND d.alerts_muted_until=? AND p.listener_id=? AND p.created_at=?) AND ${access.sql}`;
- const scope=[device.id,expected,pair.listener_id,pair.created_at,...access.args];
- await env.DB.batch([
-  // Retain the actual muted interval so delayed uploads from that interval stay silent.
+// Snooze lengths offered while a snooze is running. The apps show the same set.
+export const snoozeExtensions=[600,900,1200,1800];
+// Long enough that losing the nursery iPhone must not stay silent until it ends.
+const longSnoozeMs=600000;
+type SnoozePair={parent_id:string;listener_id:string;created_at:number};
+// Move the end of the running snooze while `guard` holds. The saved intervals move
+// with it, so delayed uploads are judged by the actual muted time. The device row
+// comes last because the guard reads it.
+function moveSnoozeEnd(env:Env,pair:SnoozePair,now:number,until:number,guard:{sql:string;args:unknown[]},actorId:string|null=null) {
+ return [
   env.DB.prepare(`UPDATE timeline_events SET payload=json_set(payload,'$.endAt',?)
    WHERE parent_id=? AND listener_id=? AND pair_created_at=? AND kind='alert_acknowledged'
    AND id IN (SELECT 'ack:'||event_id FROM alert_snoozes WHERE parent_id=? AND until_at>?)
-   AND ${guardSQL}`).bind(new Date(now).toISOString(),device.id,pair.listener_id,pair.created_at,device.id,now,...scope),
+   AND ${guard.sql}`).bind(new Date(until).toISOString(),pair.parent_id,pair.listener_id,pair.created_at,pair.parent_id,now,...guard.args),
   env.DB.prepare(`UPDATE alert_snoozes SET until_at=? WHERE parent_id=? AND listener_id=? AND pair_created_at=? AND until_at>?
-   AND ${guardSQL}`).bind(now,device.id,pair.listener_id,pair.created_at,now,...scope),
+   AND ${guard.sql}`).bind(until,pair.parent_id,pair.listener_id,pair.created_at,now,...guard.args),
   // Keep a nonzero deadline: the reminder loop can resume a freshly confirmed ongoing cry.
-  env.DB.prepare(`UPDATE devices SET alerts_muted_until=? WHERE id=? AND alerts_muted_until>? AND ${guardSQL}`)
-   .bind(now,device.id,now,...scope)
- ]);
+  env.DB.prepare(`UPDATE devices SET alerts_muted_until=?,alerts_muted_by=COALESCE(?,alerts_muted_by) WHERE id=? AND alerts_muted_until>? AND ${guard.sql}`)
+   .bind(until,actorId,pair.parent_id,now,...guard.args)
+ ];
+}
+// Act only on the snooze the user saw. A delayed retry must not change a newer one.
+async function moveExpectedSnooze(env:Env,device:Device,value:Record<string,unknown>,now:number,until:number,actorId:string|null=null,extra='1'):Promise<boolean> {
+ const expected=value.expectedUntil;
+ if(typeof expected!=='number'||!Number.isSafeInteger(expected)||expected<=0)throw new APIError(400,'A valid snooze deadline is required.');
+ const pair=await pairFor(env,device);if(!pair)throw new APIError(409,'Pair a Listener first.');
+ const access=sharedAccess(device);
+ const results=await env.DB.batch(moveSnoozeEnd(env,pair,now,until,{sql:`EXISTS(SELECT 1 FROM devices d JOIN pairs p ON p.parent_id=d.id
+  WHERE d.id=? AND d.alerts_muted_until=? AND p.listener_id=? AND p.created_at=? AND ${extra}) AND ${access.sql}`,
+  args:[device.id,expected,pair.listener_id,pair.created_at,...access.args]},actorId));
  await scheduleReminders(env,device.id);
+ return results[results.length-1].meta.changes>0;
+}
+export async function resumeAlerts(env:Env,device:Device,value:Record<string,unknown>) {
+ requireRole(device,'parent');
+ const now=Date.now();
+ await moveExpectedSnooze(env,device,value,now,now);
  return {ok:true};
+}
+// A connection problem that began during the running snooze of parent `d`, so nobody
+// was told of it. Reminders are left out: they belong to an episode already alerted.
+const hiddenProblemSQL=`EXISTS(SELECT 1 FROM events JOIN pairs q ON q.parent_id=events.parent_id AND q.listener_id=events.listener_id
+ WHERE events.parent_id=d.id AND events.is_repeat=0 AND events.created_at>d.alerts_muted_at AND events.resolved_at IS NULL
+ AND COALESCE(events.last_error,'')!='expired_event' AND COALESCE(json_extract(events.payload,'$.isTest'),0)=0
+ AND (json_extract(events.payload,'$.type')='listener_disconnected' AND d.connection_alerts=1 AND EXISTS(SELECT 1 FROM heartbeats b
+   WHERE b.listener_id=events.listener_id AND b.received_at=json_extract(events.payload,'$.cryStartedAt'))
+  OR json_extract(events.payload,'$.type')='monitoring_failed' AND NOT (${monitoringResumedSQL})))`;
+// Replace what is left of the running snooze with `duration` seconds from now. Never
+// over a hidden connection problem: the short snooze runs out and its alert comes through.
+export async function extendSnooze(env:Env,device:Device,value:Record<string,unknown>,actorId=device.id) {
+ requireRole(device,'parent');onlyKeys(value,['expectedUntil','duration']);
+ if(!(snoozeExtensions as unknown[]).includes(value.duration))throw new APIError(400,'Choose 10, 15, 20 or 30 minutes.');
+ const now=Date.now();
+ if(!await moveExpectedSnooze(env,device,value,now,now+(value.duration as number)*1000,actorId,`NOT ${hiddenProblemSQL}`)) {
+  const hidden=await env.DB.prepare(`SELECT 1 FROM devices d WHERE d.id=? AND d.alerts_muted_until>? AND ${hiddenProblemSQL}`).bind(device.id,now).first();
+  throw new APIError(409,hidden?'The nursery iPhone lost its connection or stopped listening during this snooze. Check it now.':'This snooze has ended or changed.');
+ }
+ return {ok:true};
+}
+// The nursery iPhone disconnected or stopped listening. A long snooze was meant for
+// crying, so end it just before this moment instead of hiding the new problem. Runs
+// in the batch that stores the event. An event already snoozed, or a late upload of
+// a failure the Listener has since recovered from, changes nothing.
+export function endLongSnooze(env:Env,pair:SnoozePair,eventId:string,now:number) {
+ return moveSnoozeEnd(env,pair,now,now-1,{sql:`EXISTS(SELECT 1 FROM devices d JOIN pairs p ON p.parent_id=d.id
+  WHERE d.id=? AND p.listener_id=? AND p.created_at=? AND d.alerts_muted_until>?
+  AND d.alerts_muted_at>0 AND d.alerts_muted_until-d.alerts_muted_at>=?) AND EXISTS(SELECT 1 FROM events WHERE event_id=? AND acknowledged_at IS NULL AND resolved_at IS NULL
+   AND NOT (${monitoringResumedSQL}))`,
+  args:[pair.parent_id,pair.listener_id,pair.created_at,now,longSnoozeMs,eventId]});
 }
 export async function flushPending(env:Env,requestId=crypto.randomUUID(),latency=new Latency(),background?:Pick<ExecutionContext,'waitUntil'>) {
  // Expire diagnostic data before delivery work so a broken push path cannot defer expiry.
