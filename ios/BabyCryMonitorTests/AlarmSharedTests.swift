@@ -106,6 +106,76 @@ final class AlarmSharedTests: XCTestCase {
         XCTAssertEqual(try reason("sustained_cry", tapped: 180, length: 900), .locallyMuted)
     }
 
+    func testScheduledOutageEndsTheSavedSnoozeForTheNextCry() throws {
+        let stopped = now.addingTimeInterval(-20)
+        var snoozed = snapshot(muted: stopped.addingTimeInterval(900), stopped: stopped)
+        snoozed.acknowledgementsSyncedAt = stopped
+        let cry = try XCTUnwrap(SilentCryAlarmRequest(payload: payload(["alarmExtension": true, "type": "sustained_cry"]), now: now))
+        let oldCry = try XCTUnwrap(SilentCryAlarmRequest(payload: payload(["alarmExtension": true, "type": "sustained_cry"], age: 20), now: now))
+        for type in ["listener_disconnected", "monitoring_failed"] {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            try snoozed.save(to: directory)
+            let outage = try XCTUnwrap(SilentCryAlarmRequest(payload: payload(["alarmExtension": true, "type": type], age: 1), now: now))
+            let latest = try XCTUnwrap(AlarmSnapshot.load(from: directory))
+            XCTAssertNil(latest.ineligibilityReason(for: outage, now: now))
+            XCTAssertTrue(try AlarmSnapshot.clearEndedSnooze(for: outage, matching: latest, now: now, in: directory))
+            let saved = try XCTUnwrap(AlarmSnapshot.load(from: directory))
+            XCTAssertNil(saved.localMutedUntil)
+            XCTAssertNil(saved.ineligibilityReason(for: cry, now: now), type)
+            XCTAssertEqual(saved.ineligibilityReason(for: oldCry, now: now), .stopped, type)
+            var republished = snoozed
+            republished.publishedAt = now.addingTimeInterval(1)
+            republished.extensionEnabled = false
+            republished.localMutedUntil = nil
+            var staleAppState = republished
+            staleAppState.localMutedUntil = snoozed.localMutedUntil
+            XCTAssertEqual(try staleAppState.save(to: directory), republished)
+            XCTAssertEqual(AlarmSnapshot.load(from: directory), republished)
+        }
+    }
+
+    func testOutageDoesNotClearAShortRecentlySyncedOrPendingSnooze() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let stopped = now.addingTimeInterval(-20)
+        let outage = try XCTUnwrap(SilentCryAlarmRequest(payload: payload(["alarmExtension": true, "type": "listener_disconnected"]), now: now))
+        for (duration, synced, pending) in [(300.0, stopped, false), (900.0, now.addingTimeInterval(-5), false), (900.0, stopped, true)] {
+            var state = snapshot(pending: pending, muted: stopped.addingTimeInterval(duration), stopped: stopped)
+            state.acknowledgementsSyncedAt = synced
+            try state.save(to: directory)
+            XCTAssertFalse(try AlarmSnapshot.clearEndedSnooze(for: outage, matching: state, now: now, in: directory))
+            XCTAssertEqual(AlarmSnapshot.load(from: directory), state)
+        }
+    }
+
+    func testOutageClearsOnlyTheSnapshotItWasEligibleUnder() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let stopped = now.addingTimeInterval(-20)
+        var expected = snapshot(muted: stopped.addingTimeInterval(900), stopped: stopped)
+        expected.acknowledgementsSyncedAt = stopped
+        let outage = try XCTUnwrap(SilentCryAlarmRequest(payload: payload(["alarmExtension": true, "type": "monitoring_failed"]), now: now))
+        XCTAssertFalse(try AlarmSnapshot.clearEndedSnooze(for: outage, matching: expected, now: now, in: directory))
+        XCTAssertNil(AlarmSnapshot.load(from: directory))
+
+        try expected.save(to: directory)
+        var newer = expected
+        newer.publishedAt = now.addingTimeInterval(1)
+        try newer.save(to: directory)
+        XCTAssertFalse(try AlarmSnapshot.clearEndedSnooze(for: outage, matching: expected, now: now, in: directory))
+        XCTAssertEqual(AlarmSnapshot.load(from: directory), newer)
+
+        let lock = directory.appendingPathComponent("alarm-snapshot.json.lock")
+        try FileManager.default.removeItem(at: lock)
+        try FileManager.default.createDirectory(at: lock, withIntermediateDirectories: false)
+        XCTAssertThrowsError(try AlarmSnapshot.clearEndedSnooze(for: outage, matching: newer, now: now, in: directory))
+        XCTAssertEqual(AlarmSnapshot.load(from: directory), newer)
+    }
+
     func testSnapshotAndJournalRoundTripAndTheJournalIsBounded() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

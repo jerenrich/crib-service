@@ -338,7 +338,8 @@ import UIKit
             if let reason = fallbackRejection() {
                 return reject(reason)
             }
-            if let snapshot, !snapshot.isFresh() {
+            let usedFallback = snapshot?.isFresh() != true
+            if snapshot != nil, usedFallback {
                 record("fallback", reason: .staleStatus)
             }
             _ = try await AlarmManager.shared.schedule(id: request.episodeID, configuration: configuration)
@@ -353,6 +354,13 @@ import UIKit
                 } catch { record("failed", reason: .settingChanged, error: error) }
                 outcome = .rejected; outcomeReason = SilentCryAlarmRequest.Rejection.settingChanged.rawValue
                 return false
+            }
+            if usedFallback, fallbackRejection() == nil,
+               let until = defaults.object(forKey: "silentCryAlarmMutedUntil") as? Date, until > Date(),
+               request.endedSnooze(until: until, from: defaults.object(forKey: "silentCryAlarmStoppedBefore") as? Date,
+                   syncedAt: defaults.object(forKey: "silentCryAlarmAcknowledgementsSyncedAt") as? Date, evidence: serverEvidence) {
+                defaults.removeObject(forKey: "silentCryAlarmMutedUntil")
+                publishSnapshot()
             }
             status = request.isTest ? "Test alarm scheduled." : "Silent alert alarm scheduled. Existing notifications continue."
             trace("scheduled", request.eventID); record("scheduled"); outcome = .scheduled; alarmAt = fireAt
@@ -608,8 +616,7 @@ import UIKit
 
     private var lastSnapshot: AlarmSnapshot?
 
-    /// The only writer of the snapshot. The extension applies the same push-only
-    /// rules the app uses when it cannot reach the service.
+    /// Publish the app's push-only rules for the extension.
     func publishSnapshot() {
         var snapshot = AlarmSnapshot(enabled: enabled && defaults.string(forKey: "role") == "parent",
             extensionEnabled: extensionEnabled,
@@ -629,7 +636,6 @@ import UIKit
             }
             if sameEvidence && comparable == last { return }
         }
-        let unstamped = snapshot
         snapshot.publishedAt = Date()
         guard let directory = AlarmShared.directory else {
             (log ?? DiagnosticLog()).record("alarm_snapshot_unavailable"); return
@@ -639,7 +645,12 @@ import UIKit
         } catch { (log ?? DiagnosticLog()).record("alarm_lock_probe_failed", error: error) }
         // Remember only a saved state, so a failed write is retried on the next change or sync.
         do {
-            try snapshot.save(to: directory); lastSnapshot = unstamped
+            var saved = try snapshot.save(to: directory)
+            if snapshot.localMutedUntil != nil, saved.localMutedUntil == nil {
+                defaults.removeObject(forKey: "silentCryAlarmMutedUntil")
+            }
+            saved.publishedAt = .distantPast
+            lastSnapshot = saved
         } catch { (log ?? DiagnosticLog()).record("alarm_snapshot_failed", error: error) }
     }
 

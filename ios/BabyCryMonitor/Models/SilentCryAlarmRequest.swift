@@ -156,8 +156,8 @@ struct SilentCryAlarmRequest: Sendable {
     /// that snooze. The service's own deadline counts too: a snooze made longer there
     /// keeps its first, short deadline here. An alert from before the Snooze reached
     /// the service was snoozed; the few seconds allow for the two clocks.
-    private func endedSnooze(until: Date?, from start: Date?, syncedAt: Date?, evidence: ServerEvidence?) -> Bool {
-        guard isDisconnected || isMonitoringFailure, let until, let start, let syncedAt, syncedAt >= start else { return false }
+    func endedSnooze(until: Date?, from start: Date?, syncedAt: Date?, evidence: ServerEvidence?) -> Bool {
+        guard !isTest, isDisconnected || isMonitoringFailure, let until, let start, let syncedAt, syncedAt >= start else { return false }
         return MonitoringConfiguration.endsEarly(from: start, until: max(until, evidence?.mutedUntil ?? until))
             && createdAt > syncedAt.addingTimeInterval(5)
     }
