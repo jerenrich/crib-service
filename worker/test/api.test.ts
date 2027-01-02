@@ -2182,11 +2182,11 @@ describe('configurable reminders and acknowledgement mute',()=>{
   await Promise.all([runReminder(testEnv,parent.deviceId),runReminder(testEnv,parent.deviceId)]);
   expect(pushRequests).toHaveLength(2);
  });
- it('acknowledges all crying alerts and idempotent retries do not extend the one-minute default',async()=>{
+ it('acknowledges all crying alerts and idempotent retries do not extend the five-minute default',async()=>{
   const {parent,listener,event}=await ready();
   expect((await call('alert/acknowledge',parent,{eventId:event.eventId})).status).toBe(200);
   const mute=await env.DB.prepare('SELECT alerts_muted_until FROM devices WHERE id=?').bind(parent.deviceId).first<{alerts_muted_until:number}>();
-  expect(mute!.alerts_muted_until-Date.now()).toBeGreaterThan(59000);
+  expect(mute!.alerts_muted_until-Date.now()).toBeGreaterThan(299000);
   advance(15);await runReminder(testEnv,parent.deviceId);
   const later={...alert(listener),cryStartedAt:new Date(Date.now()-300000).toISOString(),createdAt:new Date(Date.now()).toISOString()};
   expect(await (await call('listener/event',listener,later)).json()).toEqual({status:'acknowledged'});
@@ -2307,13 +2307,13 @@ describe('configurable reminders and acknowledgement mute',()=>{
   const {parent,listener,event}=await ready();await call('alert/acknowledge',parent,{eventId:event.eventId});
   const created=Date.now()+30000;
   const queued={...alert(listener),createdAt:new Date(created).toISOString(),cryStartedAt:new Date(created-300000).toISOString()};
-  advance(61);
+  advance(301);
   expect(await (await call('listener/event',listener,queued)).json()).toEqual({status:'acknowledged'});
   expect(pushRequests).toHaveLength(1);
  });
- it('resumes an ongoing crying episode after the one-minute default and permits another acknowledgement',async()=>{
+ it('resumes an ongoing crying episode after the five-minute default and permits another acknowledgement',async()=>{
   const {parent,listener,event}=await ready();await call('alert/acknowledge',parent,{eventId:event.eventId});
-  advance(59);await heartbeat(listener,event);await runReminder(testEnv,parent.deviceId);expect(pushRequests).toHaveLength(1);
+  advance(299);await heartbeat(listener,event);await runReminder(testEnv,parent.deviceId);expect(pushRequests).toHaveLength(1);
   advance(2);await heartbeat(listener,event);mockPush();await runReminder(testEnv,parent.deviceId);
   expect(pushRequests).toHaveLength(2);
   const reminder=JSON.parse(String(pushRequests[1].init?.body));
@@ -2322,7 +2322,7 @@ describe('configurable reminders and acknowledgement mute',()=>{
  });
  it('stops after the mute if quiet, stale, or unpaired',async()=>{
   const {parent,listener,event}=await ready();await call('alert/acknowledge',parent,{eventId:event.eventId});
-  advance(61);expect(await runReminder(testEnv,parent.deviceId)).toBe(false);
+  advance(301);expect(await runReminder(testEnv,parent.deviceId)).toBe(false);
   await heartbeat(listener,event,'quiet');expect(await runReminder(testEnv,parent.deviceId)).toBe(false);
   await call('pairing/remove',parent);expect(await runReminder(testEnv,parent.deviceId)).toBe(false);
   expect(pushRequests).toHaveLength(1);
@@ -2347,7 +2347,7 @@ describe('configurable reminders and acknowledgement mute',()=>{
  });
  it('does not acknowledge new alerts when retrying an old acknowledgement',async()=>{
   const {parent,listener,event}=await ready();await call('alert/acknowledge',parent,{eventId:event.eventId});
-  advance(61);const createdAt=new Date(Date.now()).toISOString();
+  advance(301);const createdAt=new Date(Date.now()).toISOString();
   const later={...alert(listener),createdAt,cryStartedAt:createdAt,durationSeconds:0};mockPush();await call('listener/event',listener,later);
   await call('alert/acknowledge',parent,{eventId:event.eventId});
   const saved=await env.DB.prepare('SELECT acknowledged_at FROM events WHERE event_id=?').bind(later.eventId).first<{acknowledged_at:string|null}>();
@@ -2355,7 +2355,7 @@ describe('configurable reminders and acknowledgement mute',()=>{
  });
  it('re-arms on a fresh heartbeat after a stale mute-expiry check',async()=>{
   const {parent,listener,event}=await ready();await call('alert/acknowledge',parent,{eventId:event.eventId});
-  advance(61);expect(await runReminder(testEnv,parent.deviceId)).toBe(false);
+  advance(301);expect(await runReminder(testEnv,parent.deviceId)).toBe(false);
   await heartbeat(listener,event);mockPush();expect(await runReminder(testEnv,parent.deviceId)).toBe(true);
   expect(pushRequests).toHaveLength(2);
  });
@@ -2367,6 +2367,118 @@ describe('configurable reminders and acknowledgement mute',()=>{
   expect(JSON.parse(String(pushRequests[1].init?.body)).connectionState).toBe('stopped');
  });
 
+ async function mutedUntil(parent:TestDevice) {
+  return (await env.DB.prepare('SELECT alerts_muted_until FROM devices WHERE id=?').bind(parent.deviceId).first<{alerts_muted_until:number}>())!.alerts_muted_until;
+ }
+ /** Snooze the alert, then replace what is left with `duration` seconds from now. */
+ async function extended(duration:number) {
+  const pair=await ready();vi.spyOn(Date,'now').mockReturnValue(Date.now());
+  await call('alert/acknowledge',pair.parent,{eventId:pair.event.eventId});advance(10);
+  expect((await call('alert/extend',pair.parent,{expectedUntil:await mutedUntil(pair.parent),duration})).status).toBe(200);
+  return {...pair,at:Date.now()};
+ }
+ it.each([600,900,1200,1800])('extends a running snooze to %d seconds from the tap, then alerts again',async(duration)=>{
+  const {parent,listener,event,at}=await extended(duration),until=at+duration*1000;
+  expect(await mutedUntil(parent)).toBe(until);
+  expect(await env.DB.prepare('SELECT started_at,until_at FROM alert_snoozes').first()).toEqual({started_at:at-10000,until_at:until});
+  const entry=await env.DB.prepare('SELECT payload FROM timeline_events WHERE id=?').bind(`ack:${event.eventId}`).first<{payload:string}>();
+  expect(Date.parse(JSON.parse(entry!.payload).endAt)).toBe(until);
+  const status=await (await call('listener/status',parent,undefined,'GET')).json() as {alertsMutedAt:string;alertsMutedUntil:string};
+  expect(Date.parse(status.alertsMutedAt)).toBe(at-10000);expect(Date.parse(status.alertsMutedUntil)).toBe(until);
+  const stub=testEnv.ALERT_REMINDERS.getByName(parent.deviceId);
+  expect(await runInDurableObject(stub,async(_instance,state)=>state.storage.getAlarm())).toBe(until);
+  advance(duration-1);await heartbeat(listener,event);await runReminder(testEnv,parent.deviceId);
+  const fresh={...alert(listener),createdAt:new Date(Date.now()).toISOString(),cryStartedAt:new Date(Date.now()-300000).toISOString()};
+  expect(await (await call('listener/event',listener,fresh)).json()).toEqual({status:'acknowledged'});
+  expect(pushRequests).toHaveLength(1);
+  advance(2);await heartbeat(listener,event);mockPush();expect(await runReminder(testEnv,parent.deviceId)).toBe(true);
+  expect(pushRequests).toHaveLength(2);
+ });
+ it('replaces a longer extension with a shorter one when asked',async()=>{
+  const {parent}=await extended(1800);advance(60);
+  expect((await call('alert/extend',parent,{expectedUntil:await mutedUntil(parent),duration:600})).status).toBe(200);
+  expect(await mutedUntil(parent)).toBe(Date.now()+600000);
+  expect(await env.DB.prepare('SELECT until_at FROM alert_snoozes').first('until_at')).toBe(Date.now()+600000);
+ });
+ it('refuses to extend a snooze that changed, ended or never ran',async()=>{
+  const {parent,listener,at}=await extended(900),until=at+900000;
+  expect((await call('alert/extend',parent,{expectedUntil:until-1,duration:1800})).status).toBe(409);
+  for(const duration of [0,300,901,3600,'600',undefined])expect((await call('alert/extend',parent,{expectedUntil:until,duration})).status).toBe(400);
+  expect((await call('alert/extend',parent,{duration:600})).status).toBe(400);
+  expect((await call('alert/extend',listener,{expectedUntil:until,duration:600})).status).toBe(403);
+  expect(await mutedUntil(parent)).toBe(until);
+  advance(901);
+  expect((await call('alert/extend',parent,{expectedUntil:until,duration:600})).status).toBe(409);
+  expect(await mutedUntil(parent)).toBe(until);
+ });
+ it('ends a long snooze when the nursery iPhone disconnects, but not one for that outage',async()=>{
+  const {parent,listener,event}=await extended(1800);await heartbeat(listener,event);
+  await flushConnections(testEnv);
+  await env.DB.prepare('UPDATE devices SET connection_alert_delay=180 WHERE id=?').bind(parent.deviceId).run();
+  advance(300);mockPush();await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(2);
+  const outage=JSON.parse(String(pushRequests[1].init?.body)) as Alert;
+  expect(outage.type).toBe('listener_disconnected');expect(await mutedUntil(parent)).toBeLessThan(Date.now());
+  // Snoozing the outage itself for longer keeps it quiet.
+  await call('alert/acknowledge',parent,{eventId:outage.eventId});
+  expect((await call('alert/extend',parent,{expectedUntil:await mutedUntil(parent),duration:1800})).status).toBe(200);
+  const until=await mutedUntil(parent);
+  advance(600);await flushConnections(testEnv);await runReminder(testEnv,parent.deviceId);
+  expect(pushRequests).toHaveLength(2);expect(await mutedUntil(parent)).toBe(until);
+  advance(1201);mockPush();expect(await runReminder(testEnv,parent.deviceId)).toBe(true);expect(pushRequests).toHaveLength(3);
+ });
+ it('keeps a short snooze when the nursery iPhone disconnects',async()=>{
+  const {parent,listener,event}=await ready();await heartbeat(listener,event);await flushConnections(testEnv);
+  await env.DB.prepare('UPDATE devices SET connection_alert_delay=180 WHERE id=?').bind(parent.deviceId).run();
+  advance(100);await call('alert/acknowledge',parent,{eventId:event.eventId});const until=await mutedUntil(parent);
+  advance(200);await flushConnections(testEnv);
+  expect(pushRequests).toHaveLength(1);expect(await mutedUntil(parent)).toBe(until);
+ });
+ it('refuses to lengthen a snooze over an outage it hid, until the nursery iPhone reconnects',async()=>{
+  const {parent,listener,event}=await ready();await heartbeat(listener,event);await flushConnections(testEnv);
+  await env.DB.prepare('UPDATE devices SET connection_alert_delay=180 WHERE id=?').bind(parent.deviceId).run();
+  advance(100);await call('alert/acknowledge',parent,{eventId:event.eventId});const until=await mutedUntil(parent);
+  advance(200);await flushConnections(testEnv);
+  const refused=await call('alert/extend',parent,{expectedUntil:until,duration:1800});
+  expect(refused.status).toBe(409);expect(JSON.stringify(await refused.json())).toContain('lost its connection');
+  expect(await mutedUntil(parent)).toBe(until);
+  await heartbeat(listener,event,'quiet');
+  expect((await call('alert/extend',parent,{expectedUntil:until,duration:1800})).status).toBe(200);
+ });
+ it('refuses to lengthen a snooze over a listening failure it hid',async()=>{
+  const {parent,listener,event}=await ready();vi.spyOn(Date,'now').mockReturnValue(Date.now());
+  await call('alert/acknowledge',parent,{eventId:event.eventId});const until=await mutedUntil(parent);advance(60);
+  const at=new Date(Date.now()-2000).toISOString();
+  const failure={eventId:crypto.randomUUID(),episodeId:crypto.randomUUID(),listenerId:listener.deviceId,type:'monitoring_failed',cryStartedAt:at,durationSeconds:0,createdAt:at,isRepeat:false};
+  expect((await call('listener/event',listener,failure)).status).toBe(200);expect(await mutedUntil(parent)).toBe(until);
+  expect((await call('alert/extend',parent,{expectedUntil:until,duration:600})).status).toBe(409);
+  expect(await mutedUntil(parent)).toBe(until);
+  advance(241);mockPush();expect(await runReminder(testEnv,parent.deviceId)).toBe(true);
+  expect(JSON.parse(String(pushRequests.at(-1)?.init?.body))).toMatchObject({type:'monitoring_failed',episodeId:failure.episodeId});
+ });
+ it('ends a long snooze when the nursery iPhone stops listening unexpectedly',async()=>{
+  const {parent,listener}=await extended(1800);advance(120);
+  const at=new Date(Date.now()-2000).toISOString();
+  const failure={eventId:crypto.randomUUID(),episodeId:crypto.randomUUID(),listenerId:listener.deviceId,type:'monitoring_failed',cryStartedAt:at,durationSeconds:0,createdAt:at,isRepeat:false};
+  expect((await call('listener/event',listener,failure)).status).toBe(200);
+  expect(await mutedUntil(parent)).toBeLessThan(Date.now());
+  advance(5);mockPush();expect(await runReminder(testEnv,parent.deviceId)).toBe(true);
+  expect(JSON.parse(String(pushRequests.at(-1)?.init?.body))).toMatchObject({type:'monitoring_failed',episodeId:failure.episodeId});
+  // Snoozed in turn, the same failure stays quiet even if its upload is retried.
+  await call('alert/acknowledge',parent,{eventId:failure.eventId});
+  const reminder=JSON.parse(String(pushRequests.at(-1)?.init?.body)) as Alert;
+  await call('alert/acknowledge',parent,{eventId:reminder.eventId});
+  await call('alert/extend',parent,{expectedUntil:await mutedUntil(parent),duration:1200});
+  const until=await mutedUntil(parent);expect(until).toBe(Date.now()+1200000);
+  await call('listener/event',listener,failure);expect(await mutedUntil(parent)).toBe(until);
+ });
+ it('keeps a long snooze when a failure uploads after the nursery iPhone recovered',async()=>{
+  const {parent,listener,event}=await extended(1800),until=await mutedUntil(parent);advance(120);await heartbeat(listener,event,'quiet');
+  const at=new Date(Date.now()-60000).toISOString();
+  const failure={eventId:crypto.randomUUID(),episodeId:crypto.randomUUID(),listenerId:listener.deviceId,type:'monitoring_failed',cryStartedAt:at,durationSeconds:0,createdAt:at,isRepeat:false};
+  expect((await call('listener/event',listener,failure)).status).toBe(200);
+  expect(await mutedUntil(parent)).toBe(until);expect(pushRequests).toHaveLength(1);
+ });
  it('does not turn an expired initial offline event into a fresh reminder',async()=>{
   const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
   await env.DB.prepare('UPDATE pairs SET created_at=created_at-172800000 WHERE parent_id=?').bind(parent.deviceId).run();
@@ -2531,14 +2643,14 @@ describe('alert delivery regressions',()=>{
   await call('alert/acknowledge',parent,{eventId:first.eventId});
   const now=Date.now();
   const delayed={...alert(listener),createdAt:new Date(now+30000).toISOString(),cryStartedAt:new Date(now-270000).toISOString()};
-  vi.spyOn(Date,'now').mockReturnValue(now+65000);
-  const second={...alert(listener),createdAt:new Date(now+65000).toISOString(),cryStartedAt:new Date(now-235000).toISOString()};
+  vi.spyOn(Date,'now').mockReturnValue(now+305000);
+  const second={...alert(listener),createdAt:new Date(now+305000).toISOString(),cryStartedAt:new Date(now+5000).toISOString()};
   mockPush();await call('listener/event',listener,second);
   await call('alert/acknowledge',parent,{eventId:second.eventId});
-  vi.spyOn(Date,'now').mockReturnValue(now+130000);
+  vi.spyOn(Date,'now').mockReturnValue(now+610000);
   expect(await (await call('listener/event',listener,delayed)).json()).toEqual({status:'acknowledged'});
   expect(pushRequests).toHaveLength(2);
-  const between={...alert(listener),createdAt:new Date(now+62000).toISOString(),cryStartedAt:new Date(now-238000).toISOString()};
+  const between={...alert(listener),createdAt:new Date(now+302000).toISOString(),cryStartedAt:new Date(now+2000).toISOString()};
   mockPush();expect(await (await call('listener/event',listener,between)).json()).toEqual({status:'sent'});
  });
  it('does not let a concurrent duplicate acknowledgement acknowledge a later alert',async()=>{
@@ -2549,7 +2661,7 @@ describe('alert delivery regressions',()=>{
   let later:Alert;
   try {
    await call('alert/acknowledge',parent,{eventId:first.eventId});
-   const time=Date.now()+65000;vi.spyOn(Date,'now').mockReturnValue(time);
+   const time=Date.now()+305000;vi.spyOn(Date,'now').mockReturnValue(time);
    later={...alert(listener),createdAt:new Date(time).toISOString(),cryStartedAt:new Date(time-300000).toISOString()};
    mockPush();await call('listener/event',listener,later);
   }finally{await finish();}
@@ -3008,7 +3120,7 @@ describe('monitoring controls',()=>{
   const ready=new Promise<void>(r=>{entered=r;}),gate=new Promise<void>(r=>{release=r;});
   const db=interceptDB(async(sql,_args,method,execute)=>{
    const result=await execute();
-   if(sql.includes('SELECT n.*,d.connection_alert_delay,h.metadata FROM connection_notices n')&&method==='all'){entered();await gate;}
+   if(sql.includes('SELECT n.*,p.created_at AS pair_created_at,d.connection_alert_delay,h.metadata FROM connection_notices n')&&method==='all'){entered();await gate;}
    return result;
   });
   const cron=flushConnections({...testEnv,DB:db});await ready;
@@ -3704,7 +3816,7 @@ describe('optional overnight silent Watch alarms',()=>{
   expect((await call('alarm/scheduled',other,receipt)).status).toBe(409);
   expect((await call('alarm/scheduled',parent,receipt)).status).toBe(200);
   expect((await call('alert/acknowledge',parent,{eventId:initial.eventId})).status).toBe(200);
-  clock.mockReturnValue(base+61000);
+  clock.mockReturnValue(base+301000);
   // A fresh Listener heartbeat confirms that crying persisted through Snooze.
   await env.DB.prepare('INSERT INTO heartbeats(listener_id,received_at,metadata) VALUES(?,?,?)')
    .bind(listener.deviceId,new Date(Date.now()).toISOString(),JSON.stringify({monitoring:true,state:'crying',currentEpisode:{id:initial.episodeId,startedAt:initial.cryStartedAt},episodes:[]})).run();
@@ -4461,7 +4573,7 @@ describe('coordinated crying alerts and scoped separate-identity tests',()=>{
    mutedUntil=mute!.alerts_muted_until;
   }
   expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM timeline_events WHERE kind=?').bind(isTest?'test_acknowledged':'alert_acknowledged').first()).toEqual({n:1});
-  if(isTest)expect(mutedUntil).toBe(0);else expect(mutedUntil!-Date.now()).toBeGreaterThan(59000);
+  if(isTest)expect(mutedUntil).toBe(0);else expect(mutedUntil!-Date.now()).toBeGreaterThan(299000);
   expect((await env.DB.prepare('SELECT acknowledged_at FROM events WHERE event_id=?').bind(event.eventId).first<{acknowledged_at:string}>())!.acknowledged_at).toBeTruthy();
  });
 });
@@ -4881,7 +4993,7 @@ describe('late Snooze delivery',()=>{
   const saved=await env.DB.prepare('SELECT event_id,acknowledged_at FROM events').all<{event_id:string;acknowledged_at:string|null}>();
   expect(saved.results.find(e=>e.event_id===event.eventId)?.acknowledged_at).not.toBeNull();
   expect(saved.results.find(e=>e.event_id===newer.eventId)?.acknowledged_at).toBeNull();
-  expect(await env.DB.prepare('SELECT alerts_muted_until FROM devices WHERE id=?').bind(parent.deviceId).first()).toEqual({alerts_muted_until:now+61000});
+  expect(await env.DB.prepare('SELECT alerts_muted_until FROM devices WHERE id=?').bind(parent.deviceId).first()).toEqual({alerts_muted_until:now+301000});
   clock.mockReturnValue(now+20*60000+6000);mockPush();
   expect(await runReminder(testEnv,parent.deviceId)).toBe(true);expect(pushRequests).toHaveLength(3);
  });
@@ -4893,25 +5005,25 @@ describe('late Snooze delivery',()=>{
   // This alarm was confirmed, so no further request is due until the snooze cycle changes.
   await env.DB.prepare(`INSERT INTO silent_alarm_cycles(parent_id,episode_id,listener_id,pair_created_at,cycle_at,cycle_id,first_requested_at,last_requested_at,request_count,request_claim_id,request_event_ids,confirmed_at)
    VALUES(?,?,?,?,0,?,?,?,1,?,json_array(?),?)`).bind(parent.deviceId,event.episodeId,listener.deviceId,pair!.created_at,crypto.randomUUID(),now,now,crypto.randomUUID(),event.eventId,now).run();
-  clock.mockReturnValue(now+62000);
+  clock.mockReturnValue(now+302000);
   expect((await call('alert/acknowledge',parent,{eventId:event.eventId,actedAt:new Date(now+1000).toISOString()})).status).toBe(200);
   // Old crying evidence alone cannot restart it.
   expect(await runReminder(testEnv,parent.deviceId)).toBe(false);
-  clock.mockReturnValue(now+64000);
-  expect((await call('listener/heartbeat',listener,{listenerId:listener.deviceId,timestamp:new Date(now+64000).toISOString(),monitoring:true,powerConnected:true,
+  clock.mockReturnValue(now+304000);
+  expect((await call('listener/heartbeat',listener,{listenerId:listener.deviceId,timestamp:new Date(now+304000).toISOString(),monitoring:true,powerConnected:true,
    state:'crying',episodes:[],currentEpisode:{id:event.episodeId,startedAt:event.cryStartedAt}})).status).toBe(200);
-  await env.DB.prepare('UPDATE heartbeats SET received_at=? WHERE listener_id=?').bind(new Date(now+64000).toISOString(),listener.deviceId).run();
+  await env.DB.prepare('UPDATE heartbeats SET received_at=? WHERE listener_id=?').bind(new Date(now+304000).toISOString(),listener.deviceId).run();
   const sent=pushRequests.length;mockPush();
   expect(await runReminder(testEnv,parent.deviceId)).toBe(true);
   expect(pushRequests).toHaveLength(sent+1);
-  expect(await env.DB.prepare('SELECT cycle_at,confirmed_at FROM silent_alarm_cycles').first()).toEqual({cycle_at:now+61000,confirmed_at:null});
+  expect(await env.DB.prepare('SELECT cycle_at,confirmed_at FROM silent_alarm_cycles').first()).toEqual({cycle_at:now+301000,confirmed_at:null});
  });
  it('keeps a snooze that is still running from the tap, and never shortens a longer one',async()=>{
   const {parent,event}=await crying();
   const now=Date.now();
   expect((await call('alert/acknowledge',parent,{eventId:event.eventId,actedAt:new Date(now-30000).toISOString()})).status).toBe(200);
   const first=await env.DB.prepare('SELECT alerts_muted_until,alerts_muted_at FROM devices WHERE id=?').bind(parent.deviceId).first<{alerts_muted_until:number;alerts_muted_at:number}>();
-  expect(first!.alerts_muted_until).toBeGreaterThanOrEqual(now+29000);expect(first!.alerts_muted_until).toBeLessThanOrEqual(now+31000);
+  expect(first!.alerts_muted_until).toBeGreaterThanOrEqual(now+269000);expect(first!.alerts_muted_until).toBeLessThanOrEqual(now+271000);
   expect((await call('alert/acknowledge',parent,{eventId:event.eventId})).status).toBe(200);
   expect(await env.DB.prepare('SELECT alerts_muted_until FROM devices WHERE id=?').bind(parent.deviceId).first()).toEqual({alerts_muted_until:first!.alerts_muted_until});
   expect((await call('alert/acknowledge',parent,{eventId:event.eventId,actedAt:'not-a-date'})).status).toBe(200); // already acknowledged: no-op
@@ -4921,7 +5033,7 @@ describe('late Snooze delivery',()=>{
   const now=Date.now();
   expect((await call('alert/acknowledge',parent,{eventId:event.eventId,actedAt:new Date(now+3600000).toISOString()})).status).toBe(200);
   const saved=await env.DB.prepare('SELECT alerts_muted_until FROM devices WHERE id=?').bind(parent.deviceId).first<{alerts_muted_until:number}>();
-  expect(saved!.alerts_muted_until).toBeLessThanOrEqual(Date.now()+61000);
+  expect(saved!.alerts_muted_until).toBeLessThanOrEqual(Date.now()+301000);
  });
 });
 
@@ -5722,6 +5834,17 @@ describe('two caregiver families',()=>{
   expect(Date.parse((await status(parent)).alertsMutedUntil)).toBeLessThanOrEqual(Date.now());
   expect((await status(listener)).monitoring).toBe(true);
   expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM monitoring_commands').first('n')).toBe(0);
+ });
+ it('lets either caregiver extend the shared snooze and shows who did',async()=>{
+  const {parent,partner,listener}=await family(),event=alert(listener);await call('listener/event',listener,event);
+  await call('alert/acknowledge',parent,{eventId:event.eventId});
+  const before=await status(parent);expect(before.snoozedBy).toBe(parent.deviceId);
+  expect((await call('alert/extend',partner,{expectedUntil:Date.parse(before.alertsMutedUntil),duration:1200})).status).toBe(200);
+  const after=await status(parent);
+  expect(Date.parse(after.alertsMutedUntil)).toBeGreaterThan(Date.now()+1190000);expect(after.snoozedBy).toBe(partner.deviceId);
+  expect((await status(partner)).alertsMutedUntil).toBe(after.alertsMutedUntil);
+  const other=await paired();
+  expect((await call('alert/extend',other.parent,{expectedUntil:Date.parse(after.alertsMutedUntil),duration:600})).status).toBe(409);
  });
  it('rejects an unpaired or different nursery and does not let the Listener acknowledge caregiver tests',async()=>{
   const {parent,listener}=await family(),event=alert(listener);await call('listener/event',listener,event);

@@ -202,6 +202,15 @@ import UserNotifications
         notice = "Requesting resume. Waiting for iPhone confirmation."
         send(WatchCommand(kind: .resumeAlerts, snoozeDeadline: until))
     }
+    func extendSnooze(by duration: TimeInterval) {
+        guard let until = snapshot.alertsMutedUntil, until > Date() else { return }
+        guard WCSession.isSupported(), WCSession.default.activationState == .activated, WCSession.default.isReachable else {
+            notice = "Open the Parent app on your iPhone to snooze for longer."
+            return
+        }
+        notice = "Requesting a longer snooze. Waiting for iPhone confirmation."
+        send(WatchCommand(kind: .extendSnooze, snoozeDeadline: until, snoozeDuration: duration))
+    }
     func acknowledge() {
         if let alert {
             log.watchAlert(WatchAlertTrace(alert: alert, phase: .acknowledged))

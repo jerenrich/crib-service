@@ -36,6 +36,28 @@ final class WatchAlertStateTests: XCTestCase {
         XCTAssertFalse(wrongRole.notificationIsInactive(alert, deliveredAt: delivered))
     }
 
+    @MainActor func testNewConnectionProblemShowsDuringALongSnoozeButCryingDoesNot() throws {
+        let suite = "WatchAlertStateTests.\(UUID())", defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let now = Date()
+        let state = WatchAlertState(defaults: defaults, currentTime: { now })
+        state.acceptAlert(from: WatchSnapshot(statusAvailable: true, alertsMutedUntil: now.addingTimeInterval(1500), alertsMutedAt: now.addingTimeInterval(-300)))
+        func alert(_ type: String?, _ offset: TimeInterval) -> WatchCryAlert {
+            WatchCryAlert(eventId: UUID(), episodeId: UUID(), startedAt: now.addingTimeInterval(offset), createdAt: now.addingTimeInterval(offset),
+                          duration: 0, isTest: false, type: type)
+        }
+        state.receive(alert(nil, -1)); XCTAssertNil(state.alert)
+        // Sent before the snooze began, so it was snoozed too.
+        state.receive(alert("listener_disconnected", -400)); XCTAssertNil(state.alert)
+        for type in ["listener_disconnected", "monitoring_failed"] {
+            let problem = alert(type, -1)
+            state.receive(problem); XCTAssertEqual(state.alert?.eventId, problem.eventId)
+            state.acknowledgeCurrent()
+            state.receive(problem); XCTAssertNil(state.alert)
+            state.confirmAcknowledgement(problem.eventId)
+        }
+    }
+
     func testStatusFetchCannotRetireAPushThatArrivesDuringTheFetch() {
         let (alert, delivered, snapshot) = notificationFixture()
         var beforeArrival = snapshot
@@ -431,18 +453,18 @@ final class WatchAlertStateTests: XCTestCase {
         state.receive(initial); XCTAssertEqual(state.alert, after)
     }
 
-    @MainActor func testDefaultSnoozeIsOneMinuteAndNewSettingsDoNotChangeExistingSnooze() throws {
+    @MainActor func testDefaultSnoozeIsFiveMinutesAndNewSettingsDoNotChangeExistingSnooze() throws {
         let fixture = try Fixture()
         let now = Date(timeIntervalSince1970: 1000)
         let state = WatchAlertState(defaults: fixture.defaults, currentTime: { now })
         let initial = WatchCryAlert(eventId: UUID(), episodeId: UUID(), startedAt: now, createdAt: now, duration: 5, isTest: false)
         state.receive(initial); state.acknowledgeCurrent(); state.confirmAcknowledgement(initial.eventId)
-        state.acceptAlert(from: WatchSnapshot(snoozeDuration: 300))
+        state.acceptAlert(from: WatchSnapshot(snoozeDuration: 60))
         let before = WatchCryAlert(eventId: UUID(), episodeId: initial.episodeId, startedAt: now,
-                                   createdAt: now.addingTimeInterval(59), duration: 5, isTest: false)
+                                   createdAt: now.addingTimeInterval(299), duration: 5, isTest: false)
         state.receive(before); XCTAssertNil(state.alert)
         let after = WatchCryAlert(eventId: UUID(), episodeId: initial.episodeId, startedAt: now,
-                                  createdAt: now.addingTimeInterval(60), duration: 5, isTest: false)
+                                  createdAt: now.addingTimeInterval(300), duration: 5, isTest: false)
         state.receive(after); XCTAssertEqual(state.alert, after)
     }
 

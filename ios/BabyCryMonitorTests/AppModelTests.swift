@@ -1802,6 +1802,69 @@ final class AppModelTests: XCTestCase {
         XCTAssertFalse(fixture.model.resumingAlerts)
     }
 
+    @MainActor func testLongerSnoozeCarriesTheObservedDeadlineAndShowsTheConfirmedOne() async throws {
+        let fixture = try Fixture()
+        fixture.model.role = .parent; fixture.model.paired = true
+        let until = fixture.time.now.addingTimeInterval(240)
+        let status = ParentStatus(paired: true, alertsMutedUntil: until, lastHeartbeat: fixture.time.now, monitoring: true,
+                                  configuration: MonitoringConfiguration())
+        await fixture.backend.setStatus(status); fixture.model.parentStatus = status
+        let extended = await fixture.model.extendSnooze(by: 1200)
+        XCTAssertTrue(extended)
+        let sent = await fixture.backend.extensions
+        XCTAssertEqual(sent.map(\.until), [until]); XCTAssertEqual(sent.map(\.duration), [1200])
+        XCTAssertEqual(fixture.model.parentStatus?.alertsMutedUntil, until.addingTimeInterval(1200))
+        XCTAssertNil(fixture.model.extendingSnooze)
+        XCTAssertTrue(fixture.model.parentOnline)
+        // The saved Snooze setting is unchanged.
+        XCTAssertEqual(fixture.model.configuration.snoozeDuration, MonitoringConfiguration.defaultSnoozeDuration)
+    }
+
+    @MainActor func testFailedLongerSnoozeKeepsTheShorterOne() async throws {
+        let fixture = try Fixture()
+        fixture.model.role = .parent; fixture.model.paired = true
+        let until = fixture.time.now.addingTimeInterval(240)
+        let status = ParentStatus(paired: true, alertsMutedUntil: until, configuration: MonitoringConfiguration())
+        await fixture.backend.setStatus(status); fixture.model.parentStatus = status
+        await fixture.backend.setExtensionFailure(true)
+        let extended = await fixture.model.extendSnooze(by: 1800)
+        XCTAssertFalse(extended)
+        XCTAssertEqual(fixture.model.parentStatus?.alertsMutedUntil, until)
+        XCTAssertTrue(fixture.model.error?.contains("Could not confirm the longer snooze") == true)
+        XCTAssertNil(fixture.model.extendingSnooze)
+    }
+
+    @MainActor func testLongerSnoozeWhoseReplyWasLostIsConfirmedFromStatus() async throws {
+        let fixture = try Fixture()
+        fixture.model.role = .parent; fixture.model.paired = true
+        let until = fixture.time.now.addingTimeInterval(240), applied = fixture.time.now.addingTimeInterval(1795)
+        fixture.model.parentStatus = ParentStatus(paired: true, alertsMutedUntil: until, configuration: MonitoringConfiguration())
+        await fixture.backend.setStatus(ParentStatus(paired: true, alertsMutedUntil: applied, serverTime: fixture.time.now, configuration: MonitoringConfiguration()))
+        await fixture.backend.setExtensionFailure(true)
+        let extended = await fixture.model.extendSnooze(by: 1800)
+        XCTAssertTrue(extended)
+        XCTAssertEqual(fixture.model.parentStatus?.alertsMutedUntil, applied)
+        XCTAssertNil(fixture.model.error)
+        // Another snooze that changed meanwhile is shown, but is not this request.
+        fixture.model.parentStatus?.alertsMutedUntil = until
+        let other = await fixture.model.extendSnooze(by: 600)
+        XCTAssertFalse(other)
+        XCTAssertEqual(fixture.model.parentStatus?.alertsMutedUntil, applied)
+        XCTAssertTrue(fixture.model.error?.contains("Could not confirm the longer snooze") == true)
+    }
+
+    @MainActor func testLongerSnoozeNeedsARunningSnoozeAndAnOfferedLength() async throws {
+        let fixture = try Fixture()
+        fixture.model.role = .parent; fixture.model.paired = true
+        for (remaining, duration) in [(-1.0, 600.0), (240, 300), (240, 3600)] {
+            fixture.model.parentStatus = ParentStatus(paired: true, alertsMutedUntil: fixture.time.now.addingTimeInterval(remaining), configuration: MonitoringConfiguration())
+            let extended = await fixture.model.extendSnooze(by: duration)
+            XCTAssertFalse(extended)
+        }
+        let sent = await fixture.backend.extensions
+        XCTAssertTrue(sent.isEmpty)
+    }
+
     @MainActor func testFailedResumeDoesNotPretendSnoozeEnded() async throws {
         let fixture = try Fixture()
         fixture.model.role = .parent; fixture.model.paired = true
@@ -2429,6 +2492,14 @@ final class AppModelTests: XCTestCase {
             resumedDeadlines.append(until)
             if resumeFails { throw URLError(.notConnectedToInternet) }
             statusValue?.alertsMutedUntil = Date().addingTimeInterval(-1)
+        }
+        private(set) var extensions: [(until: Date, duration: TimeInterval)] = []
+        var extensionFails = false
+        func setExtensionFailure(_ value: Bool) { extensionFails = value }
+        func extendSnooze(until: Date, duration: TimeInterval) async throws {
+            extensions.append((until, duration))
+            if extensionFails { throw BackendError.response(409, "This snooze has ended or changed.") }
+            statusValue?.alertsMutedUntil = until.addingTimeInterval(duration)
         }
         private(set) var acknowledgements: [UUID] = []
         var snoozeFails = false

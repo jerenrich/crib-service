@@ -18,6 +18,12 @@ final class WatchIntegrationTests: XCTestCase {
             resumedDeadlines.append(until)
             if until == muteUntil { muteUntil = Date().addingTimeInterval(-1) }
         }
+        private(set) var extensions: [TimeInterval] = []
+        func extendSnooze(until: Date, duration: TimeInterval) async throws {
+            extensions.append(duration)
+            guard until == muteUntil else { throw BackendError.response(409, "This snooze has ended or changed.") }
+            muteUntil = Date().addingTimeInterval(duration)
+        }
         private var acknowledgementFailures: [UUID: Int] = [:]
         private(set) var acknowledgementAttempts: [UUID] = []
         init(_ credential: DeviceCredential) { self.credential = credential }
@@ -94,6 +100,22 @@ final class WatchIntegrationTests: XCTestCase {
         XCTAssertEqual(resumed.message, "Alerts resumed.")
         let sent = await fixture.backend.resumedDeadlines
         XCTAssertEqual(sent, [original, newer])
+    }
+
+    @MainActor func testWatchLongerSnoozeCarriesObservedDeadlineAndPreservesNewerSnooze() async throws {
+        let fixture = try Fixture()
+        let original = Date().addingTimeInterval(60), newer = Date().addingTimeInterval(120)
+        await fixture.backend.setMute(newer)
+        let unchanged = try await fixture.command(WatchCommand(kind: .extendSnooze, snoozeDeadline: original, snoozeDuration: 1800))
+        XCTAssertEqual(unchanged.alertsMutedUntil, newer)
+        XCTAssertTrue(unchanged.message?.contains("not confirmed") == true)
+        let extended = try await fixture.command(WatchCommand(kind: .extendSnooze, snoozeDeadline: newer, snoozeDuration: 1800))
+        XCTAssertGreaterThan(try XCTUnwrap(extended.alertsMutedUntil), Date().addingTimeInterval(1790))
+        XCTAssertEqual(extended.message, "Snoozed for longer.")
+        let incomplete = try await fixture.command(WatchCommand(kind: .extendSnooze, snoozeDeadline: newer))
+        XCTAssertEqual(incomplete.alertsMutedUntil, extended.alertsMutedUntil)
+        let sent = await fixture.backend.extensions
+        XCTAssertEqual(sent, [1800, 1800])
     }
 
     @MainActor func testEarlyResumeClearsSilentAlarmSnoozeAndKeepsOldPushCutoff() async throws {

@@ -35,6 +35,8 @@ import UIKit
     private var lastAlertRejection: String?
     var stoppingAlerts = false
     var resumingAlerts = false
+    /// The longer snooze being requested, so its button can show progress.
+    private(set) var extendingSnooze: TimeInterval?
     var acknowledgingAlert = false
     var retryingConnection = false
     var connectionRetryMessage: String?
@@ -535,7 +537,7 @@ import UIKit
                     durationSeconds: 60, createdAt: now, status: "sent", acknowledgedAt: nil,
                     isTest: ProcessInfo.processInfo.arguments.contains("--uitesting-test-alert"))]
             }
-            if ProcessInfo.processInfo.arguments.contains("--uitesting-snoozed") { status.alertsMutedUntil = now.addingTimeInterval(60) }
+            if ProcessInfo.processInfo.arguments.contains("--uitesting-snoozed") { status.alertsMutedAt = now.addingTimeInterval(-4); status.alertsMutedUntil = now.addingTimeInterval(296) }
             if ProcessInfo.processInfo.arguments.contains("--uitesting-restart-soon") { status.listenerRestartAt = now.addingTimeInterval(15 * 3600) }
             if ProcessInfo.processInfo.arguments.contains("--uitesting-low-battery") {
                 // 10% is short of 20% at the end of any sleep, night or nap.
@@ -657,7 +659,7 @@ import UIKit
 
     @discardableResult func stopAlerts() async -> Bool {
         let ids = stoppableAlertIDs
-        guard role != nil, paired, !ids.isEmpty, !stoppingAlerts, !acknowledgingAlert, !resumingAlerts, !managingDevice else { return false }
+        guard role != nil, paired, !ids.isEmpty, !stoppingAlerts, !acknowledgingAlert, !resumingAlerts, extendingSnooze == nil, !managingDevice else { return false }
         stoppingAlerts = true; defer { stoppingAlerts = false }
         let revision = environmentRevision
         let episodes = Set((alertStatus?.alerts ?? []).filter { ids.contains($0.eventId) }.map(\.episodeId))
@@ -682,7 +684,7 @@ import UIKit
     }
 
     @discardableResult func resumeAlerts(until expected: Date? = nil) async -> Bool {
-        guard role != nil, paired, !resumingAlerts, !acknowledgingAlert, !stoppingAlerts, !managingDevice,
+        guard role != nil, paired, !resumingAlerts, extendingSnooze == nil, !acknowledgingAlert, !stoppingAlerts, !managingDevice,
               let until = expected ?? alertStatus?.alertsMutedUntil, until > currentTime() else { return false }
         resumingAlerts = true; defer { resumingAlerts = false }
         let revision = environmentRevision
@@ -698,6 +700,37 @@ import UIKit
             guard revision == environmentRevision else { return false }
             self.error = "Could not confirm alerts resumed. Retry when connected. \(error.localizedDescription)"
             log.record("resume_alerts_failed", error: error)
+            return false
+        }
+    }
+
+    /// Snooze for `duration` from now instead of what is left of the running snooze.
+    /// If it fails, the shorter snooze stands, so alerts come back sooner, not later.
+    @discardableResult func extendSnooze(by duration: TimeInterval, until expected: Date? = nil) async -> Bool {
+        guard role == .parent, paired, extendingSnooze == nil, !resumingAlerts, !acknowledgingAlert, !stoppingAlerts, !managingDevice,
+              MonitoringConfiguration.snoozeExtensions.contains(duration),
+              let until = expected ?? alertStatus?.alertsMutedUntil, until > currentTime() else { return false }
+        extendingSnooze = duration; defer { extendingSnooze = nil }
+        let revision = environmentRevision
+        var requested: (any BackendServing)?
+        do {
+            let client = try await registeredClient()
+            guard revision == environmentRevision else { return false }
+            requested = client
+            try await client.extendSnooze(until: until, duration: duration)
+            guard revision == environmentRevision else { return false }
+            try await refreshAlertStatus(using: client)
+            guard revision == environmentRevision else { return false }
+            return true
+        } catch {
+            // The service may have applied it although the reply was lost. Show what it
+            // holds now: a retry that names the old deadline would only be refused.
+            if let requested, revision == environmentRevision { try? await refreshAlertStatus(using: requested) }
+            guard revision == environmentRevision else { return false }
+            if let status = alertStatus, let now = status.alertsMutedUntil, now != until,
+               abs(now.timeIntervalSince(status.serverTime ?? currentTime()) - duration) <= 60 { return true }
+            self.error = "Could not confirm the longer snooze. Check the countdown and try again. \(error.localizedDescription)"
+            log.record("extend_snooze_failed", error: error)
             return false
         }
     }
@@ -2441,7 +2474,7 @@ import UIKit
     }
     #endif
     @discardableResult func acknowledge(_ id: UUID) async -> Bool {
-        guard role != nil, paired, !acknowledgingAlert, !resumingAlerts, !stoppingAlerts, !managingDevice else { return false }
+        guard role != nil, paired, !acknowledgingAlert, !resumingAlerts, extendingSnooze == nil, !stoppingAlerts, !managingDevice else { return false }
         acknowledgingAlert = true; defer { acknowledgingAlert = false }
         if let alert = parentStatus?.alerts?.first(where: { $0.eventId == id }) {
             if #available(iOS 26.0, *), defaults === UserDefaults.standard {
@@ -2795,6 +2828,7 @@ import UIKit
         value.watchPushRegistered = value.parentMode && parentStatus?.watchPushRegistered == true
         value.watchPushTokenHash = value.parentMode ? parentStatus?.watchPushTokenHash : nil
         value.alertsMutedUntil = value.parentMode ? parentStatus?.alertsMutedUntil : nil
+        value.alertsMutedAt = value.parentMode ? parentStatus?.alertsMutedAt : nil
         value.notificationRelevance = value.parentMode ? parentStatus?.notificationRelevance : nil
         value.notificationsCheckedAt = value.parentMode ? notificationsCheckedAt : nil
         value.acknowledgedEventId = defaults.string(forKey: watchConfirmedKey).flatMap(UUID.init(uuidString:))
@@ -2818,6 +2852,11 @@ import UIKit
             await refreshParent()
             let resumed = await resumeAlerts(until: deadline)
             return watchSnapshot(message: resumed ? "Alerts resumed." : "Resume not confirmed. Check the Parent iPhone; a newer snooze may be active.")
+        case .extendSnooze:
+            guard let deadline = command.snoozeDeadline, let duration = command.snoozeDuration else { return watchSnapshot(message: "Open your iPhone to snooze for longer.") }
+            await refreshParent()
+            let extended = await extendSnooze(by: duration, until: deadline)
+            return watchSnapshot(message: extended ? "Snoozed for longer." : "Longer snooze not confirmed. Check the countdown.")
         case .registerToken:
             let latest = defaults.object(forKey: watchRegistrationDateKey) as? Date ?? .distantPast
             if command.issuedAt >= latest {

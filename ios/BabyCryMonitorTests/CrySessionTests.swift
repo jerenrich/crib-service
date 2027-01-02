@@ -390,13 +390,13 @@ final class CrySessionTests: XCTestCase {
         let fresh = MonitoringConfiguration()
         XCTAssertEqual(fresh.alertDuration, 5)
         XCTAssertEqual(fresh.repeatInterval, 5)
-        XCTAssertEqual(fresh.snoozeDuration, 60)
+        XCTAssertEqual(fresh.snoozeDuration, 300)
         for legacy in ["null", "15", "120", "300"] {
             let data = Data("{\"alertDuration\":300,\"quietResetDuration\":20,\"repeatInterval\":\(legacy),\"absoluteThreshold\":-35}".utf8)
             let restored = try JSONDecoder().decode(MonitoringConfiguration.self, from: data)
             XCTAssertEqual(restored.alertDuration, 300)
             XCTAssertEqual(restored.repeatInterval, 5)
-            XCTAssertEqual(restored.snoozeDuration, 60)
+            XCTAssertEqual(restored.snoozeDuration, 300)
             XCTAssertTrue(restored.isValid)
         }
     }

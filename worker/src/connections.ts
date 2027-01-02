@@ -1,5 +1,5 @@
 import {sharedAccess} from './devices';
-import {dispatchEvent} from './alerts';
+import {dispatchEvent,endLongSnooze} from './alerts';
 import {scheduleReminders} from './reminders';
 import {stoppedMonitoringForSQL,coveringHeartbeatSQL,coveringHeartbeat} from './monitoring';
 import {outageAlertCutoffSQL,offlineAfterMs,connectionAlertDelays,stoppedNoticeGraceMs} from './connection-timing';
@@ -71,7 +71,7 @@ export async function flushConnections(env:Env,requestId=crypto.randomUUID()) {
  // Include sent legacy notices so an existing outage gains persistent reminders.
  // An outage that the predicted iOS inactivity restart explains alerts as soon as
  // it is detected, without the Parent's delay: nobody will fix it but a person.
- const outages=await env.DB.prepare(`SELECT n.*,d.connection_alert_delay,h.metadata FROM connection_notices n
+ const outages=await env.DB.prepare(`SELECT n.*,p.created_at AS pair_created_at,d.connection_alert_delay,h.metadata FROM connection_notices n
   JOIN pairs p ON p.parent_id=n.parent_id AND p.listener_id=n.listener_id
   JOIN devices d ON d.id=p.parent_id JOIN heartbeats h ON h.listener_id=p.listener_id
   WHERE n.state='offline' AND n.status<>'cancelled' AND n.created_at>=p.created_at
@@ -79,7 +79,7 @@ export async function flushConnections(env:Env,requestId=crypto.randomUUID()) {
    AND d.connection_alerts=1 AND ${coveringHeartbeatSQL()}
    AND h.received_at=n.observed_at AND (h.received_at<${outageAlertCutoffSQL()} OR ${restartExplainsSilenceSQL()})
   ORDER BY n.created_at LIMIT 25`).bind(now)
-  .all<{id:string;parent_id:string;listener_id:string;observed_at:string;created_at:number;connection_alert_delay:number;metadata:string}>();
+  .all<{id:string;parent_id:string;listener_id:string;observed_at:string;created_at:number;pair_created_at:number;connection_alert_delay:number;metadata:string}>();
  for(const outage of outages.results){
   // Retain the shared wire shape for older clients: for this type, the start
   // is the last heartbeat and duration is the Parent's alert delay, not crying.
@@ -95,6 +95,7 @@ export async function flushConnections(env:Env,requestId=crypto.randomUUID()) {
      AND EXISTS(SELECT 1 FROM connection_notices n WHERE n.id=? AND n.status<>'cancelled'))
     ON CONFLICT DO NOTHING`).bind(event.eventId,event.episodeId,event.listenerId,outage.parent_id,JSON.stringify(event),now,
     outage.parent_id,outage.listener_id,outage.created_at,outage.observed_at,outage.id),
+   ...endLongSnooze(env,{parent_id:outage.parent_id,listener_id:outage.listener_id,created_at:outage.pair_created_at},event.eventId,now),
    env.DB.prepare("UPDATE connection_notices SET status='escalated',lease_until=NULL WHERE id=? AND status<>'cancelled'").bind(outage.id)
   ]);
   // Always repair the timer, including after a failed first send or a snooze.
