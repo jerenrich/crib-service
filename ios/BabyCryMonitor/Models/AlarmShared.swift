@@ -45,6 +45,8 @@ struct AlarmSnapshot: Codable, Equatable, Sendable {
     var publishedAt: Date
     /// Consumed journal Stops are governed by the app snapshot, including early Resume.
     var handledExtensionStopKeys: [String]? = nil
+    /// When the last local Snooze reached the service. Missing from older snapshots.
+    var acknowledgementsSyncedAt: Date? = nil
 
     /// Why the extension had no snapshot, recorded with its `no_snapshot` rejection.
     enum Issue: String, Error { case appGroupUnavailable = "app_group_unavailable", missing, unreadable, undecodable }
@@ -87,7 +89,8 @@ struct AlarmSnapshot: Codable, Equatable, Sendable {
     func ineligibilityReason(for request: SilentCryAlarmRequest, now: Date) -> SilentCryAlarmRequest.Rejection? {
         guard extensionEnabled else { return .methodDisabled }
         return request.fallbackIneligibilityReason(enabled: enabled, acknowledgementPending: acknowledgementPending,
-            localMutedUntil: localMutedUntil, stoppedBefore: stoppedBefore, evidence: evidence, now: now)
+            localMutedUntil: localMutedUntil, stoppedBefore: stoppedBefore,
+            syncedAt: acknowledgementsSyncedAt, evidence: evidence, now: now)
     }
 }
 

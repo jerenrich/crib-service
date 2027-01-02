@@ -58,6 +58,63 @@ final class WatchAlertStateTests: XCTestCase {
         }
     }
 
+    @MainActor func testCryingAlertsReturnOnTheWatchOnceAConnectionProblemEndsALongSnooze() throws {
+        for (length, returns) in [(1800.0, true), (300, false)] {
+            let suite = "WatchAlertStateTests.\(UUID())", defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let start = Date()
+            var now = start
+            let state = WatchAlertState(defaults: defaults, currentTime: { now })
+            func alert(_ type: String?, _ offset: TimeInterval, episode: UUID = UUID()) -> WatchCryAlert {
+                WatchCryAlert(eventId: UUID(), episodeId: episode, startedAt: start, createdAt: start.addingTimeInterval(offset), duration: 0, isTest: false, type: type)
+            }
+            let cry = alert(nil, -1)
+            state.receive(cry); state.acknowledgeCurrent(); state.confirmAcknowledgement(cry.eventId)
+            let stale = WatchSnapshot(statusAvailable: true, alertsMutedUntil: start.addingTimeInterval(length), alertsMutedAt: start)
+            state.acceptAlert(from: stale)
+            now = start.addingTimeInterval(100)
+            state.receive(alert("listener_disconnected", 100)); XCTAssertEqual(state.alert?.type, "listener_disconnected")
+            // The phone has not reached the service, and the Watch app has restarted.
+            state.acceptAlert(from: stale)
+            let restarted = WatchAlertState(defaults: defaults, currentTime: { now })
+            restarted.acceptAlert(from: stale)
+            now = start.addingTimeInterval(200)
+            restarted.receive(alert(nil, 90)); XCTAssertNil(restarted.alert, "Created before the snooze ended")
+            let again = alert(nil, 200, episode: cry.episodeId)
+            restarted.receive(again); XCTAssertEqual(restarted.alert?.eventId, returns ? again.eventId : nil)
+            guard returns else { continue }
+            // Snoozing that alert works, and keeps working while the phone is behind.
+            restarted.acknowledgeCurrent(); XCTAssertNil(restarted.alert); XCTAssertTrue(restarted.acknowledgementPending)
+            restarted.acceptAlert(from: stale)
+            restarted.receive(alert(nil, 210, episode: cry.episodeId)); XCTAssertNil(restarted.alert)
+        }
+    }
+
+    /// The connection alert came while the Watch app was closed, so it never saw the end.
+    @MainActor func testWatchSnoozeWorksOnAnAlertSentAfterAnUnseenEndOfTheSnooze() throws {
+        let suite = "WatchAlertStateTests.\(UUID())", defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let start = Date(), episode = UUID()
+        var now = start
+        let state = WatchAlertState(defaults: defaults, currentTime: { now })
+        func cry(_ offset: TimeInterval) -> WatchCryAlert {
+            WatchCryAlert(eventId: UUID(), episodeId: episode, startedAt: start, createdAt: start.addingTimeInterval(offset), duration: 0, isTest: false)
+        }
+        let first = cry(-5)
+        state.receive(first); state.acknowledgeCurrent(); state.confirmAcknowledgement(first.eventId)
+        state.acceptAlert(from: WatchSnapshot(statusAvailable: true, alertsMutedUntil: start.addingTimeInterval(1800), alertsMutedAt: start))
+        now = start.addingTimeInterval(600)
+        state.handleNotification(cry(-1), acknowledging: true)
+        XCTAssertFalse(state.acknowledgementPending, "An old notification must not start another snooze")
+        var sent: [UUID?] = []
+        state.sendAcknowledgement = { sent.append($0.eventId) }
+        let again = cry(600)
+        state.handleNotification(again, acknowledging: true)
+        XCTAssertTrue(state.acknowledgementPending); XCTAssertEqual(sent, [again.eventId])
+        state.handleNotification(cry(601), acknowledging: true)
+        XCTAssertEqual(sent.count, 1, "Snoozed again from that tap")
+    }
+
     func testStatusFetchCannotRetireAPushThatArrivesDuringTheFetch() {
         let (alert, delivered, snapshot) = notificationFixture()
         var beforeArrival = snapshot

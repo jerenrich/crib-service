@@ -256,6 +256,7 @@ import UIKit
                 acknowledgementPending: !(defaults.stringArray(forKey: pendingKey) ?? []).isEmpty,
                 localMutedUntil: defaults.object(forKey: "silentCryAlarmMutedUntil") as? Date,
                 stoppedBefore: defaults.object(forKey: "silentCryAlarmStoppedBefore") as? Date,
+                syncedAt: defaults.object(forKey: "silentCryAlarmAcknowledgementsSyncedAt") as? Date,
                 evidence: serverEvidence, now: Date())
         }
         do {
@@ -616,7 +617,8 @@ import UIKit
             localMutedUntil: defaults.object(forKey: "silentCryAlarmMutedUntil") as? Date,
             stoppedBefore: defaults.object(forKey: "silentCryAlarmStoppedBefore") as? Date,
             evidence: serverEvidence, snoozeDuration: snoozeDuration, publishedAt: .distantPast,
-            handledExtensionStopKeys: defaults.stringArray(forKey: "alarmExtensionConsumedStopKeys") ?? [])
+            handledExtensionStopKeys: defaults.stringArray(forKey: "alarmExtensionConsumedStopKeys") ?? [],
+            acknowledgementsSyncedAt: defaults.object(forKey: "silentCryAlarmAcknowledgementsSyncedAt") as? Date)
         // Polling refreshes only the evidence timestamp; rewrite when anything else changes.
         if let last = lastSnapshot {
             var comparable = snapshot; comparable.evidence = last.evidence

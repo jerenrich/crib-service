@@ -13,6 +13,9 @@ public struct MonitoringConfiguration: Codable, Equatable, Sendable {
     /// Offered only while a snooze is running, counted from the tap. Not a saved
     /// setting. The Worker accepts the same set.
     public static let snoozeExtensions: [TimeInterval] = [600, 900, 1200, 1800]
+    /// The service ends a snooze this long early for a new nursery connection problem.
+    /// The second of slack absorbs date rounding.
+    static func endsEarly(from start: Date, until end: Date) -> Bool { end.timeIntervalSince(start) >= 600 - 1 }
     public var quietResetDuration: TimeInterval = 20
     public static let repeatIntervals: [TimeInterval] = [5, 2]
     public var repeatInterval: TimeInterval? = 5
