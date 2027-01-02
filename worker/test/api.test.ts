@@ -2761,7 +2761,7 @@ describe('monitoring controls',()=>{
   try{await flushConnections(testEnv);await flushConnections(testEnv);expect(pushRequests).toHaveLength(0);}
   finally{clock.mockRestore();}
  });
- it('does not backfill a dismissal that a later Start replaced',async()=>{
+ it.each([true,false])('does not backfill a dismissal that a later Start replaced (alerts enabled: %s)',async(enabled)=>{
   const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
   await call('listener/heartbeat',listener,{listenerId:listener.deviceId,timestamp:new Date().toISOString(),monitoring:true,powerConnected:true,state:'quiet',episodes:[]});
   await flushConnections(testEnv);
@@ -2769,12 +2769,22 @@ describe('monitoring controls',()=>{
   // The previous Worker kept the dismissal when Start followed.
   const dismissed=await env.DB.prepare("SELECT * FROM connection_notices WHERE state='offline' AND status='cancelled'").first<{id:string;observed_at:string;created_at:number}>();
   await command(parent,true);
+  expect((await call('connection-alerts',parent,{enabled})).status).toBe(200);
   await env.DB.prepare('ALTER TABLE connection_notices DROP COLUMN dismissed_by_pause').run();
   await env.DB.prepare("INSERT INTO connection_notices(id,listener_id,parent_id,state,observed_at,created_at,status) VALUES(?,?,?,'offline',?,?,'cancelled')")
    .bind(dismissed!.id,listener.deviceId,parent.deviceId,dismissed!.observed_at,dismissed!.created_at).run();
   const migration=env.TEST_MIGRATIONS.find(m=>m.name.includes('0024_pause_dismissed_outages'))!;
   await env.DB.batch(migration.queries.map(query=>env.DB.prepare(query)));
-  expect(await env.DB.prepare('SELECT dismissed_by_pause FROM connection_notices WHERE id=?').bind(dismissed!.id).first('dismissed_by_pause')).toBe(0);
+  expect(await env.DB.prepare('SELECT dismissed_by_pause FROM connection_notices WHERE id=?').bind(dismissed!.id).first('dismissed_by_pause')).toBe(enabled?null:0);
+  const clock=vi.spyOn(Date,'now').mockReturnValue(Date.now()+240000);
+  try{
+   if(!enabled){
+    await flushConnections(testEnv);expect(pushRequests).toHaveLength(0);
+    expect((await call('connection-alerts',parent,{enabled:true})).status).toBe(200);
+   }
+   mockPush();await flushConnections(testEnv);await flushConnections(testEnv);
+   expect(pushRequests).toHaveLength(1);
+  }finally{clock.mockRestore();}
  });
  it('suppresses the last heartbeat even if Pause precedes the connection-loss threshold',async()=>{
   const {parent,listener}=await paired();await call('device/push-token',parent,{token:'ab'.repeat(32)});
