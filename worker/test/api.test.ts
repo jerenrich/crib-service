@@ -4920,6 +4920,26 @@ describe('unexpected Listener monitoring stops',()=>{
   // A state that lasted no time is not history: the later heartbeat's state wins.
   expect(timeline.events.filter(e=>e.occurredAt===stamp&&e.kind.endsWith('_observed')).map(e=>e.kind)).toEqual(['detection_paused_observed']);
  });
+ it('keeps detection pauses stopped across an hourly coverage boundary',async()=>{
+  const hour=3_600_000,boundary=Math.ceil(Date.now()/hour)*hour;
+  vi.useFakeTimers({toFake:['Date']});
+  try{
+   vi.setSystemTime(boundary-30_000);
+   const {parent,listener}=await paired();
+   expect((await call('listener/heartbeat',listener,beat(listener,true))).status).toBe(200);
+   const pause=()=>({...beat(listener,false),microphoneActive:true,detectionPaused:'other_audio'});
+   vi.setSystemTime(boundary-15_000);
+   expect((await call('listener/heartbeat',listener,pause())).status).toBe(200);
+   vi.setSystemTime(boundary);
+   expect((await call('listener/heartbeat',listener,pause())).status).toBe(200);
+   const response=await call('timeline',parent,undefined,'GET');
+   expect(response.status).toBe(200);
+   const {events}=await response.json() as {events:{kind:string;occurredAt:string}[]};
+   const kindsAt=(time:number)=>events.filter(e=>e.occurredAt===new Date(time).toISOString()).map(e=>e.kind);
+   expect(kindsAt(boundary-15_000)).toEqual(['detection_paused_observed']);
+   expect(kindsAt(boundary)).toEqual(['coverage_stopped']);
+  }finally{vi.useRealTimers();}
+ });
  it('explains a pause for other audio on the Listener in the push, its repeats and status',async()=>{
   const {parent,listener}=await ready();
   const advertised=await call('listener/heartbeat',listener,beat(listener,true));
