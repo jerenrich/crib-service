@@ -1764,6 +1764,33 @@ final class AppModelTests: XCTestCase {
         XCTAssertTrue(controls.isEmpty)
     }
 
+    @MainActor func testWatchRefreshPreservesPushDeliveredDuringSlowEmptyParentPoll() async throws {
+        let fixture = try Fixture(), gate = RequestGate()
+        fixture.model.role = .parent
+        let handler = try XCTUnwrap(fixture.model.watch.onCommand)
+        let startedAt = fixture.time.now
+        await fixture.backend.holdNextStatus(gate)
+        let poll = Task { await handler(WatchCommand(kind: .refresh)) }
+        let started = await eventually { await fixture.backend.statusCalls == 1 }
+        XCTAssertTrue(started)
+
+        let deliveredAt = startedAt.addingTimeInterval(2)
+        let alert = WatchCryAlert(eventId: UUID(), episodeId: UUID(), startedAt: deliveredAt,
+                                  createdAt: deliveredAt, duration: 5, isTest: false)
+        let watch = WatchAlertState(defaults: fixture.defaults, currentTime: { fixture.time.now })
+        fixture.time.now = deliveredAt
+        watch.receive(alert, deliveredAt: deliveredAt)
+        fixture.time.now = deliveredAt.addingTimeInterval(3)
+        await gate.open()
+        let snapshot = await poll.value
+        XCTAssertTrue(snapshot.statusAvailable)
+        XCTAssertNil(snapshot.alert)
+        XCTAssertEqual(snapshot.notificationsCheckedAt, startedAt)
+        XCTAssertEqual(snapshot.updatedAt, fixture.time.now)
+        watch.acceptAlert(from: snapshot)
+        XCTAssertEqual(watch.alert?.eventId, alert.eventId, "An empty poll begun before the Watch push must not clear it")
+    }
+
     @MainActor func testOldParentPollCannotRestoreAlertsAfterStop() async throws {
         let fixture = try Fixture(), now = Date(), gate = RequestGate()
         fixture.model.role = .parent; fixture.model.paired = true

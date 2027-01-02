@@ -19,6 +19,7 @@ struct WatchSnapshot: Codable, Equatable, Sendable {
     var state: CryState?
     var alertDuration: Double = 5
     var watchPushRegistered = false
+    var watchPushTokenHash: String? = nil
     var snoozeDuration: Double?
     var alertsMutedUntil: Date?
     var acknowledgedEventId: UUID?

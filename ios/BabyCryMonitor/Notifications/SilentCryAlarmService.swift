@@ -14,6 +14,8 @@ import UIKit
     private(set) var status = "Off. Existing notifications remain enabled."
     weak var log: DiagnosticLog?
     private let defaults: UserDefaults
+    private let activeAlarmIDs: () throws -> [UUID]
+    private let cancelAlarm: (UUID) throws -> Void
     private static let alertSession: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.waitsForConnectivity = false
@@ -48,8 +50,12 @@ import UIKit
         get { (defaults.data(forKey: recordsKey)).flatMap { try? JSONDecoder().decode([Record].self, from: $0) } ?? [] }
         set { defaults.set(try? JSONEncoder().encode(newValue), forKey: recordsKey) }
     }
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard,
+         activeAlarmIDs: @escaping () throws -> [UUID] = { try AlarmManager.shared.alarms.map(\.id) },
+         cancelAlarm: @escaping (UUID) throws -> Void = { try AlarmManager.shared.cancel(id: $0) }) {
         self.defaults = defaults
+        self.activeAlarmIDs = activeAlarmIDs
+        self.cancelAlarm = cancelAlarm
         enabled = defaults.bool(forKey: "silentWatchAlarmsEnabled")
         appWakeEnabled = defaults.object(forKey: "alarmMethodAppWake") as? Bool ?? true
         extensionEnabled = defaults.bool(forKey: "alarmMethodExtension")
@@ -395,7 +401,9 @@ import UIKit
         guard SilentCryAlarmSnooze(defaults: defaults).apply(eventID: eventID, duration: duration, now: tappedAt) else { return }
         if until > now {
             revision += 1
-            cancelAll(reason: "snoozed")
+            pendingReceipts = []
+            let ids = Set(records.filter { $0.isTest != true }.map(\.episodeID))
+            if !ids.isEmpty { cancel(ids, reason: "snoozed", operation: "cancel_real_alarms") }
             status = "Alerts snoozed. Acknowledgement syncs when connected."
         }
         // A Snooze that arrives after its window ended leaves alarms alone: the episode
@@ -490,10 +498,10 @@ import UIKit
 
     private func cancel(_ ids: Set<UUID>, reason: String, operation: String) {
         do {
-            for alarm in try AlarmManager.shared.alarms where ids.contains(alarm.id) {
-                try AlarmManager.shared.cancel(id: alarm.id)
-                (log ?? DiagnosticLog()).silentCryAlarmCancelled(episodeID: alarm.id,
-                    eventID: records.first(where: { $0.episodeID == alarm.id })?.eventID, reason: reason)
+            for id in try activeAlarmIDs() where ids.contains(id) {
+                try cancelAlarm(id)
+                (log ?? DiagnosticLog()).silentCryAlarmCancelled(episodeID: id,
+                    eventID: records.first(where: { $0.episodeID == id })?.eventID, reason: reason)
             }
         } catch { trace("failed", operation: operation, error: error) }
     }
