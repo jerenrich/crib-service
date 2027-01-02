@@ -505,10 +505,10 @@ import UIKit
         cancel(ids, reason: "irrelevant", operation: "stop_alerts")
     }
 
-    /// Stopping or acknowledging a test ends its alarm without touching real ones.
-    func cancelTestAlarms() {
+    /// Repeating test rounds share an episode even though each has a different event ID.
+    func cancelTestAlarms(episodeID: UUID? = nil) {
         mergeExtensionAttempts()
-        let ids = Set(records.filter { $0.isTest == true }.map(\.episodeID))
+        let ids = Set(records.filter { $0.isTest == true && (episodeID == nil || $0.episodeID == episodeID) }.map(\.episodeID))
         guard !ids.isEmpty else { return }
         cancel(ids, reason: "test_stopped", operation: "cancel_tests")
     }
