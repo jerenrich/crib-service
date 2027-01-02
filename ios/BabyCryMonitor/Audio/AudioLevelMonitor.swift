@@ -38,9 +38,24 @@ struct IdleCaptureModePlan: Equatable, Sendable {
     /// Every rebuild aims for this, so one locked recovery in .measurement
     /// does not keep capture there for the rest of the night.
     var target: Bool { testOverride ?? desired }
-    mutating func beginBuild() { built = target }
+    /// `measurementOnly` skips voice processing for one build without
+    /// forgetting that the Start asked for it.
+    mutating func beginBuild(measurementOnly: Bool = false) { built = target && !measurementOnly }
     /// iOS refused voice processing; measurement is known to activate locked.
     mutating func fellBack() { built = false }
+    /// A failed idle voice-processing build is followed by a measurement build.
+    func fallsBack(after error: any Error, capturing: Bool, soundPlaying: Bool) -> Bool {
+        capturing && !soundPlaying && built && !(error is CancellationError)
+    }
+    /// Whether a failed build leaves the audio session active. Deactivating it
+    /// gives up the background audio assertion, and iOS may then refuse to
+    /// reactivate a locked Listener. So keep it at every stage when a
+    /// measurement build follows, and when iOS refused the switch for a sound,
+    /// since capture is restored next. Nothing follows a failed measurement build.
+    func keepsSession(after error: any Error, at stage: NurseryAudioFailure.Stage, capturing: Bool, soundPlaying: Bool) -> Bool {
+        fallsBack(after: error, capturing: capturing, soundPlaying: soundPlaying)
+            || (capturing && soundPlaying && stage == .session && NurseryAudioFailure.isBackgroundRefusal(error))
+    }
     /// True when idle capture runs in measurement although a Start asked for
     /// voice processing, so opening the app should rebuild it. Restoring ends
     /// any A/B segment the test could not restore itself.
@@ -55,7 +70,9 @@ protocol AudioCaptureDriving: Sendable {
     var isRunning: Bool { get async }
     var engineID: ObjectIdentifier { get async }
     /// Returns whether capture runs with voice processing (`.voiceChat`).
-    func activate(generation: Int, clearSound: Bool, idleVoiceProcessing: Bool) async throws -> Bool
+    /// `measurementOnly` builds in .measurement now, but keeps the requested
+    /// mode for later rebuilds and for opening the app.
+    func activate(generation: Int, clearSound: Bool, idleVoiceProcessing: Bool, measurementOnly: Bool) async throws -> Bool
     func recoverConfiguration(generation: Int) async throws
     func stopSoundKeepingCapture(generation: Int) async throws -> Bool
     func setSound(_ state: NurserySoundState, capture: Bool, generation: Int) async throws
@@ -68,6 +85,9 @@ protocol AudioCaptureDriving: Sendable {
     func restoreIdleVoiceProcessing(generation: Int) async throws -> Bool?
 }
 extension AudioCaptureDriving {
+    func activate(generation: Int, clearSound: Bool, idleVoiceProcessing: Bool) async throws -> Bool {
+        try await activate(generation: generation, clearSound: clearSound, idleVoiceProcessing: idleVoiceProcessing, measurementOnly: false)
+    }
     var needsIdleVoiceProcessingRestore: Bool { get async { false } }
     func restoreIdleVoiceProcessing(generation: Int) async throws -> Bool? { nil }
     func setCaptureTestMode(_ mode: AudioCaptureTestMode?, generation: Int) async throws -> AudioCaptureTestResult {
@@ -464,6 +484,9 @@ extension AudioLevelProviding {
     /// When an interruption ends, the other session may not have released
     /// audio yet. Retry briefly instead of giving up, since a locked Listener
     /// otherwise stays deaf until someone opens it. The caller holds background time.
+    /// Once a retry has failed, only .measurement is tried: it is known to
+    /// activate while locked, and getting the microphone back matters more than
+    /// remote Play, which opening the app restores.
     private func retryReactivation(generation expected: Int) async -> Bool {
         guard !reactivationRetryDelays.isEmpty else { return false }
         for (index, delay) in reactivationRetryDelays.enumerated() {
@@ -471,7 +494,8 @@ extension AudioLevelProviding {
             guard generation == expected, wantsMonitoring else { return false }
             do {
                 let voiceProcessing = try await driver.activate(generation: expected, clearSound: true,
-                                                                idleVoiceProcessing: wantsIdleVoiceProcessing)
+                                                                idleVoiceProcessing: wantsIdleVoiceProcessing,
+                                                                measurementOnly: index > 0)
                 guard generation == expected, wantsMonitoring else { return false }
                 logCaptureMode(voiceProcessing, requested: wantsIdleVoiceProcessing)
                 log?.record("audio_reactivation_recovered", code: index + 1)
@@ -736,12 +760,13 @@ private actor AudioCaptureDriver: AudioCaptureDriving {
         player?.play()
     }
 
-    func activate(generation requested: Int, clearSound: Bool, idleVoiceProcessing requestedVoiceProcessing: Bool) throws -> Bool {
+    func activate(generation requested: Int, clearSound: Bool, idleVoiceProcessing requestedVoiceProcessing: Bool,
+                  measurementOnly: Bool) throws -> Bool {
         try Task.checkCancellation()
         guard requested >= generation else { throw CancellationError() }; generation = requested
         if clearSound { sound = nil }
         captureEnabled = true; mode.desired = requestedVoiceProcessing
-        try rebuild()
+        try rebuild(measurementOnly: measurementOnly)
         return voiceProcessing
     }
     var needsIdleVoiceProcessingRestore: Bool {
@@ -757,10 +782,10 @@ private actor AudioCaptureDriver: AudioCaptureDriving {
         return voiceProcessing
     }
     /// Returns the voice-processing error when it fell back to measurement.
-    @discardableResult private func rebuild(cancellable: Bool = true) throws -> (any Error)? {
-        mode.beginBuild()
+    @discardableResult private func rebuild(cancellable: Bool = true, measurementOnly: Bool = false) throws -> (any Error)? {
+        mode.beginBuild(measurementOnly: measurementOnly)
         do { try build(cancellable: cancellable); return nil }
-        catch where sound == nil && captureEnabled && mode.built && !(error is CancellationError) {
+        catch where mode.fallsBack(after: error, capturing: captureEnabled, soundPlaying: sound != nil) {
             // Measurement capture is the configuration known to activate while
             // locked. Monitoring matters more than remote sound start.
             mode.fellBack()
@@ -798,10 +823,7 @@ private actor AudioCaptureDriver: AudioCaptureDriving {
             engine.prepare(); try engine.start(); player?.play()
         } catch {
             tearDown()
-            // A session-stage refusal ('!int') left the active session as it was.
-            // Keeping it active keeps the background audio assertion, so the
-            // measurement fallback can rebuild while locked.
-            if !(stage == .session && NurseryAudioFailure.isBackgroundRefusal(error)) { deactivateSession() }
+            if !mode.keepsSession(after: error, at: stage, capturing: captureEnabled, soundPlaying: sound != nil) { deactivateSession() }
             if error is CancellationError || error is NurseryAudioFailure { throw error }
             throw NurseryAudioFailure(stage: stage, underlying: error)
         }

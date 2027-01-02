@@ -582,8 +582,10 @@ final class AppModelTests: XCTestCase {
             return true
         }
         var idleVoiceProcessingRequests: [Bool] = []
-        func activate(generation requested: Int, clearSound: Bool, idleVoiceProcessing: Bool) throws -> Bool {
+        var measurementOnlyRequests: [Bool] = []
+        func activate(generation requested: Int, clearSound: Bool, idleVoiceProcessing: Bool, measurementOnly: Bool) throws -> Bool {
             activationAttempts += 1; idleVoiceProcessingRequests.append(idleVoiceProcessing)
+            measurementOnlyRequests.append(measurementOnly)
             guard requested >= generation else { throw CancellationError() }; generation = requested
             if activationFailures > 0 {
                 // The real driver tears down and deactivates when activation fails.
@@ -593,7 +595,7 @@ final class AppModelTests: XCTestCase {
             current.capture = true
             if clearSound { current.state.playing = false; current.state.remainingSeconds = 0 }
             operations.append(current); running = true
-            return idleVoiceProcessing || current.state.playing
+            return (idleVoiceProcessing && !measurementOnly) || current.state.playing
         }
         func setSound(_ state: NurserySoundState, capture: Bool, generation requested: Int) async throws {
             setAttempts += 1
@@ -1272,6 +1274,54 @@ final class AppModelTests: XCTestCase {
             XCTAssertEqual(running, recovers)
             audio.stop()
         }
+    }
+    @MainActor func testLaterRetriesUseMeasurementAndKeepTheStartMode() async throws {
+        let driver = AudioDriver()
+        let audio = AudioLevelMonitor(driver: driver, reactivationRetryDelays: [.milliseconds(1), .milliseconds(1), .milliseconds(1)])
+        var active = 0
+        audio.onStatus = { if case .active = $0 { active += 1 } }
+        try await audio.start(idleVoiceProcessing: true)
+        // The immediate attempt and two retries fail; the third succeeds.
+        await driver.failNextActivations(3)
+        func routeLost() {
+            NotificationCenter.default.post(name: AVAudioSession.routeChangeNotification, object: nil,
+                userInfo: [AVAudioSessionRouteChangeReasonKey: AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue])
+        }
+        routeLost()
+        let recovered = await eventually { active == 2 }; XCTAssertTrue(recovered)
+        var measurementOnly = await driver.measurementOnlyRequests
+        XCTAssertEqual(measurementOnly, [false, false, false, true, true])
+        // The next recovery tries voice processing again.
+        routeLost()
+        let again = await eventually { active == 3 }; XCTAssertTrue(again)
+        measurementOnly = await driver.measurementOnlyRequests
+        XCTAssertEqual(measurementOnly, [false, false, false, true, true, false])
+        let requests = await driver.idleVoiceProcessingRequests
+        XCTAssertEqual(requests, Array(repeating: true, count: 6), "opening the app must still restore voice processing")
+        audio.stop()
+    }
+    func testSessionStaysActiveWheneverMeasurementFallbackFollows() {
+        let stages: [NurseryAudioFailure.Stage] = [.session, .voiceProcessing, .input, .synthesis, .player, .engine]
+        let refusal = NSError(domain: NSOSStatusErrorDomain, code: 560557684), other = URLError(.cannotOpenFile)
+        var plan = IdleCaptureModePlan(); plan.desired = true; plan.beginBuild()
+        for stage in stages {
+            for error in [refusal, other] as [any Error] {
+                XCTAssertTrue(plan.keepsSession(after: error, at: stage, capturing: true, soundPlaying: false), "\(stage)")
+            }
+            XCTAssertFalse(plan.keepsSession(after: CancellationError(), at: stage, capturing: true, soundPlaying: false))
+        }
+        // A refused sound restores capture next; other sound failures release the session.
+        XCTAssertTrue(plan.keepsSession(after: refusal, at: .session, capturing: true, soundPlaying: true))
+        XCTAssertFalse(plan.keepsSession(after: other, at: .engine, capturing: true, soundPlaying: true))
+        XCTAssertFalse(plan.keepsSession(after: refusal, at: .session, capturing: false, soundPlaying: true))
+        // Nothing follows a failed measurement build, after a fallback or on its own.
+        plan.fellBack()
+        XCTAssertFalse(plan.fallsBack(after: other, capturing: true, soundPlaying: false))
+        XCTAssertFalse(plan.keepsSession(after: refusal, at: .session, capturing: true, soundPlaying: false))
+        plan.beginBuild(measurementOnly: true)
+        XCTAssertFalse(plan.built)
+        XCTAssertFalse(plan.keepsSession(after: other, at: .engine, capturing: true, soundPlaying: false))
+        XCTAssertTrue(plan.needsRestore(capturing: true, soundPlaying: false, voiceProcessingRunning: false))
     }
     @MainActor func testStopSupersedesConfigurationRecoveryInFlight() async throws {
         let driver = AudioDriver(), gate = RequestGate(), audio = AudioLevelMonitor(driver: driver)
