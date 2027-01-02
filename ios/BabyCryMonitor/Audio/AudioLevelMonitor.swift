@@ -37,9 +37,11 @@ protocol AudioCaptureDriving: Sendable {
     var onStatus: ((AudioCaptureStatus) -> Void)? { get set }
     var onNurserySoundChange: ((NurserySoundState) -> Void)? { get set }
     var onClassification: ((SoundClassificationEvent) -> Void)? { get set }
-    /// During an `.otherAudio` pause: whether that sound is still playing, rather
-    /// than having stopped while detection waits out the quiet period to resume.
-    var otherAudioPlayingNow: Bool { get }
+    /// During an `.otherAudio` pause: whether that sound was heard since the last
+    /// call, rather than having stopped while detection waits out the quiet period
+    /// to resume. Each call consumes what it reports, so a caller sampling on a
+    /// timer still sees a pulsing sound whatever the phase of its pulses.
+    func otherAudioHeardSinceLastCheck() -> Bool
     func setClassificationEnabled(_ enabled: Bool)
     func setClassificationAppActive(_ active: Bool)
     func requestPermission() async -> Bool
@@ -50,7 +52,8 @@ protocol AudioCaptureDriving: Sendable {
 extension AudioLevelProviding {
     var calibrationAudio: CalibrationAudioRecording? { nil }
     var onClassification: ((SoundClassificationEvent) -> Void)? { get { nil } set {} }
-    var otherAudioPlayingNow: Bool { false }
+    /// Without a signal, assume the sound is still playing so the alert is kept.
+    func otherAudioHeardSinceLastCheck() -> Bool { true }
     func setClassificationEnabled(_ enabled: Bool) {}
     func setClassificationAppActive(_ active: Bool) {}
     func setNurserySound(_ request: NurserySoundRequest) async throws { try await setNurserySound(request, commandID: nil) }
@@ -87,9 +90,15 @@ extension AudioLevelProviding {
     /// When other audio was last seen while paused. Resume needs a quiet stretch,
     /// since sounds such as Find My pulse and would otherwise flap detection.
     private var otherAudioLastSeen: ContinuousClock.Instant?
-    var otherAudioPlayingNow: Bool {
-        guard reported == .otherAudio, let seen = otherAudioLastSeen else { return false }
-        return seen.duration(to: currentTime()) < .seconds(1)
+    /// Set whenever polling sees the sound; cleared by `otherAudioHeardSinceLastCheck`.
+    private var otherAudioHeard = false
+    func otherAudioHeardSinceLastCheck() -> Bool {
+        defer { otherAudioHeard = false }
+        guard reported == .otherAudio else { return false }
+        // Polling is suspended while interrupted or reconfiguring, so nothing can
+        // be said about the sound; keep treating it as playing.
+        if interrupted || configuringGeneration != nil { return true }
+        return otherAudioHeard
     }
     nonisolated static let otherAudioMessage = "Another sound is playing on this iPhone. Detection paused."
     var onStatus: ((AudioCaptureStatus) -> Void)?
@@ -289,7 +298,7 @@ extension AudioLevelProviding {
     /// and that playback reaches the microphone. Detection must not score it.
     private func reportActive() {
         let paused = otherAudioPlaying()
-        if paused { log?.record("audio_other_playing"); otherAudioLastSeen = currentTime() }
+        if paused { log?.record("audio_other_playing"); otherAudioLastSeen = currentTime(); otherAudioHeard = true }
         onStatus?(paused ? .otherAudio : .active)
         reported = paused ? .otherAudio : .live
         watchOtherAudio()
@@ -312,10 +321,10 @@ extension AudioLevelProviding {
         let playing = otherAudioPlaying(), now = currentTime()
         switch reported {
         case .live where playing:
-            log?.record("audio_other_playing"); otherAudioLastSeen = now
+            log?.record("audio_other_playing"); otherAudioLastSeen = now; otherAudioHeard = true
             onStatus?(.otherAudio); reported = .otherAudio
         case .otherAudio where playing:
-            otherAudioLastSeen = now
+            otherAudioLastSeen = now; otherAudioHeard = true
         case .otherAudio:
             guard let seen = otherAudioLastSeen, seen.duration(to: now) >= otherAudioResumeDelay else { return }
             log?.record("audio_other_stopped"); otherAudioLastSeen = nil
