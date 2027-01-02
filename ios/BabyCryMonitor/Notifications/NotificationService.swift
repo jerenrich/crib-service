@@ -15,8 +15,13 @@ import Observation
     func failed()
     func simulate(_ alert: CryAlert) async throws
     func setParentConnectionDeadline(_ deadline: Date?) async throws
+    /// Settings that keep a crying alert from waking someone on this iPhone.
+    var wakeProblems: [String] { get }
+    func refreshWakeReadiness() async
 }
 extension NotificationProviding {
+    var wakeProblems: [String] { [] }
+    func refreshWakeReadiness() async {}
     func cleanUpAlerts(using relevance: NotificationRelevance, deliveredBefore: Date) async {}
     func dismissCryingAlerts(testEventID: UUID?) async {}
     var authorizationAllowed: Bool { false }
@@ -25,11 +30,20 @@ extension NotificationProviding {
 @MainActor @Observable final class NotificationService: NSObject, UNUserNotificationCenterDelegate, NotificationProviding {
     private(set) var status = "Notifications not enabled"
     private(set) var authorizationAllowed = false
+    private(set) var wakeProblems: [String] = []
     var onToken: ((String) -> Void)?
     var onAlert: (() -> Void)?
     var onAcknowledge: ((UUID) async -> Void)?
+    /// A silent check-in push: one status request lets the server see which
+    /// network this iPhone is on, for at-home restart reminders. Static, like
+    /// the alarm service, because a background launch may not have connected
+    /// the app delegate to the model yet; AppModel sets it during app init.
+    static var onCheckIn: (@MainActor () async -> Void)?
     weak var log: DiagnosticLog?
-    override init() {
+    typealias DismissAlerts = @MainActor (UUID?, (([UNNotification]) -> Void)?, DiagnosticLog?) async -> Void
+    private let dismissAlerts: DismissAlerts
+    init(dismissAlerts: @escaping DismissAlerts = NotificationCleanup.dismissCryingAlerts) {
+        self.dismissAlerts = dismissAlerts
         super.init()
         UNUserNotificationCenter.current().delegate = self
         let action = UNNotificationAction(identifier: "OPEN_CRY", title: "Open nursery", options: [.foreground])
@@ -42,8 +56,7 @@ extension NotificationProviding {
             beforeRemoving: { [weak self] in self?.recordDelivered($0) }, log: log)
     }
     func dismissCryingAlerts(testEventID: UUID?) async {
-        await NotificationCleanup.dismissCryingAlerts(testEventID: testEventID,
-            beforeRemoving: { [weak self] in self?.recordDelivered($0) }, log: log)
+        await dismissAlerts(testEventID, { [weak self] in self?.recordDelivered($0) }, log)
     }
     func register() async {
         #if DEBUG
@@ -64,10 +77,37 @@ extension NotificationProviding {
             log?.record("notification_sound_permission", code: settings.soundSetting.rawValue)
             log?.record("notification_time_sensitive_permission", code: settings.timeSensitiveSetting.rawValue)
             authorizationAllowed = allowed && settings.alertSetting == .enabled
+            observeWakeReadiness(settings)
             status = allowed ? "Registering for push notifications…" : "Notifications disabled. Enable them in iPhone Settings."
             log?.record(allowed ? "notification_permission_allowed" : "notification_permission_denied")
             if allowed { UIApplication.shared.registerForRemoteNotifications() }
         } catch { status = "Could not request notification permission."; log?.record("notification_permission_failed", error: error) }
+    }
+    /// Re-read settings the parent may have changed in iPhone Settings while away.
+    func refreshWakeReadiness() async {
+        #if DEBUG
+        // A test simulator never allowed notifications, and its answer can arrive
+        // mid-test. UI tests ask for the warning instead.
+        let arguments = ProcessInfo.processInfo.arguments
+        if arguments.contains("--uitesting-offline") {
+            if arguments.contains("--uitesting-notifications-off") {
+                wakeProblems = WakeReadiness.problems(authorization: .denied, alerts: false, sounds: false, timeSensitive: false)
+            }
+            return
+        }
+        #endif
+        observeWakeReadiness(await UNUserNotificationCenter.current().notificationSettings())
+    }
+    private func observeWakeReadiness(_ settings: UNNotificationSettings) {
+        let authorization: WakeReadiness.Authorization = switch settings.authorizationStatus {
+        case .authorized: .authorized
+        case .provisional, .ephemeral: .quiet
+        default: .denied
+        }
+        let problems = WakeReadiness.problems(authorization: authorization, alerts: settings.alertSetting == .enabled,
+            sounds: settings.soundSetting == .enabled, timeSensitive: settings.timeSensitiveSetting == .enabled)
+        if problems != wakeProblems { log?.record("notification_wake_problems", code: problems.count) }
+        wakeProblems = problems
     }
     func registered(_ token: Data) {
         status = "Push token registered"
@@ -130,7 +170,7 @@ extension NotificationProviding {
             completionHandler()
         }
     }
-    private func handleResponse(action: String, crying: Bool, receipt: (UUID, UUID, Date, Int)?,
+    func handleResponse(action: String, crying: Bool, receipt: (UUID, UUID, Date, Int)?,
                                 eventID: UUID?, isTest: Bool, cutoff: Date) async {
         if action == UNNotificationDismissActionIdentifier {
             if crying { await clearReceivedCryingAlerts(deliveredBefore: cutoff) }
@@ -138,7 +178,7 @@ extension NotificationProviding {
         }
         recordReceipt(receipt, phase: "opened")
         if action == WatchNotification.acknowledge, let eventID {
-            await dismissCryingAlerts(testEventID: isTest ? eventID : nil)
+            if isTest { await dismissCryingAlerts(testEventID: eventID) }
             await acknowledge(eventID)
         }
         refresh()
@@ -170,7 +210,13 @@ extension NotificationProviding {
 }
 @MainActor final class AppDelegate: NSObject, UIApplicationDelegate {
     var notifications: (any NotificationProviding)?
+    /// Set at launch, so lifecycle lines don't depend on a window having appeared.
+    static weak var log: DiagnosticLog?
     func application(_ application: UIApplication, didReceiveRemoteNotification userInfo: [AnyHashable: Any]) async -> UIBackgroundFetchResult {
+        if userInfo["networkCheckIn"] as? Bool == true {
+            await NotificationService.onCheckIn?()
+            return .newData
+        }
         // Real and configured-test alarms share this one marker and path.
         guard userInfo["silentCryAlarm"] as? Bool == true else { return .noData }
         if #available(iOS 26.0, *) {
@@ -179,6 +225,10 @@ extension NotificationProviding {
         return .noData
     }
     func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) { notifications?.registered(deviceToken) }
+    /// Closing Crib in the app switcher ends it through here; a crash, a memory kill
+    /// or an iPhone restart does not. The line is written before this returns.
+    func applicationWillTerminate(_ application: UIApplication) { Self.log?.record("app_terminating") }
+    func applicationDidReceiveMemoryWarning(_ application: UIApplication) { Self.log?.record("memory_warning") }
     func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
         (notifications as? NotificationService)?.log?.record("push_registration_failed", error: error)
         notifications?.failed()

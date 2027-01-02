@@ -1,13 +1,15 @@
 import XCTest
 final class OnboardingUITests: XCTestCase {
+    // Waits for something to appear allow 20 seconds, because a busy Mac is slow.
+    // They end as soon as it appears, so passing tests take no longer.
     @MainActor func testNurserySoundSheetHasBothSoundsAndAllTimersOnParent() {
         let app = XCUIApplication()
         app.launchArguments = ["--uitesting-reset", "--uitesting-offline", "--uitesting-live-sound"]
         app.launch()
         let controls = app.buttons["nurserySoundControls"]
-        XCTAssertTrue(controls.waitForExistence(timeout: 5)); XCTAssertTrue(controls.isHittable)
+        XCTAssertTrue(controls.waitForExistence(timeout: 20)); XCTAssertTrue(controls.isHittable)
         controls.tap()
-        XCTAssertTrue(app.buttons["nurserySound_whiteNoise"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["nurserySound_whiteNoise"].waitForExistence(timeout: 20))
         XCTAssertTrue(app.buttons["nurserySound_twinkleTwinkle"].exists)
         for minutes in [5, 10, 20, 30, 60] { XCTAssertTrue(app.buttons["nurserySoundTimer_\(minutes)"].exists) }
         XCTAssertFalse(app.sliders["nurserySoundVolume"].exists)
@@ -21,9 +23,9 @@ final class OnboardingUITests: XCTestCase {
         app.launchArguments = ["--uitesting-reset", "--uitesting-offline", "--uitesting-live-sound"]
         app.launch()
         let test = app.buttons["nightstandTestAlert"]
-        XCTAssertTrue(test.waitForExistence(timeout: 5))
+        XCTAssertTrue(test.waitForExistence(timeout: 20))
         test.tap()
-        XCTAssertTrue(app.navigationBars["Configure test alert"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars["Configure test alert"].waitForExistence(timeout: 20))
         // Delivery choices are checkbox-styled toggles, so match them by identifier only.
         let phone = app.descendants(matching: .any)["testSendToPhone"].firstMatch
         let watch = app.descendants(matching: .any)["testSendToWatch"].firstMatch
@@ -55,14 +57,14 @@ final class OnboardingUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["--uitesting-reset", "--uitesting-offline", "--uitesting-live-sound", "--uitesting-test-alert"]
         app.launch()
-        XCTAssertTrue(app.buttons["nightstandTestAlert"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["nightstandTestAlert"].waitForExistence(timeout: 20))
         XCTAssertTrue(app.buttons["nightstandTestAlert"].isHittable)
         XCTAssertTrue(app.buttons["nightstandMonitoringControl"].isHittable)
         XCTAssertEqual(app.staticTexts["nightstandState"].label, "Quiet")
         XCTAssertFalse(app.buttons["I received this test"].exists)
         XCTAssertFalse(app.buttons["nightstandSnooze"].exists)
         app.buttons["nightstandDetails"].tap()
-        XCTAssertTrue(app.navigationBars["Monitoring details"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars["Monitoring details"].waitForExistence(timeout: 20))
         XCTAssertFalse(app.buttons["activeAlertAction"].exists)
         XCTAssertFalse(app.staticTexts["Test notification"].exists)
     }
@@ -72,9 +74,9 @@ final class OnboardingUITests: XCTestCase {
         app.launchArguments = ["--uitesting-reset", "--uitesting-offline", "--uitesting-live-sound", "--uitesting-listener", "--uitesting-active-alert"]
         app.launch()
         let snooze = app.buttons["nightstandSnooze"]
-        XCTAssertTrue(snooze.waitForExistence(timeout: 5))
+        XCTAssertTrue(snooze.waitForExistence(timeout: 20))
         XCTAssertTrue(snooze.isHittable)
-        XCTAssertEqual(snooze.label, "Snooze alerts for 1 min")
+        XCTAssertEqual(snooze.label, "Snooze alerts for 5 min")
         XCTAssertTrue(app.buttons["nightstandMonitoringControl"].isHittable)
         XCTAssertFalse(app.buttons["nightstandTestAlert"].exists)
         XCTAssertTrue(app.windows.firstMatch.frame.contains(snooze.frame))
@@ -86,7 +88,7 @@ final class OnboardingUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["--uitesting-reset", "--uitesting-offline", "--uitesting-live-sound", "--uitesting-listener", "--uitesting-active-alert", "--uitesting-microphone-off"]
         app.launch()
-        XCTAssertTrue(app.buttons["nightstandSnooze"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["nightstandSnooze"].waitForExistence(timeout: 20))
         XCTAssertTrue(app.buttons["nightstandSnooze"].isHittable)
         XCTAssertTrue(app.buttons["nightstandMonitoringControl"].isHittable)
         XCTAssertTrue(app.staticTexts["Microphone inactive"].firstMatch.exists)
@@ -103,7 +105,7 @@ final class OnboardingUITests: XCTestCase {
                 app.launch()
                 let actionID = scenario.contains("--uitesting-snoozed") ? "nightstandResumeAlerts" : "nightstandSnooze"
                 let action = app.buttons[actionID]
-                XCTAssertTrue(action.waitForExistence(timeout: 5))
+                XCTAssertTrue(action.waitForExistence(timeout: 20))
                 XCTAssertTrue(action.isHittable)
                 XCTAssertTrue(app.windows.firstMatch.frame.contains(action.frame))
                 XCTAssertFalse(app.buttons["nightstandStopAlerts"].exists)
@@ -117,13 +119,13 @@ final class OnboardingUITests: XCTestCase {
         app.launchArguments = ["--uitesting-reset", "--uitesting-offline", "--uitesting-live-sound", "--uitesting-listener", "--uitesting-snoozed"]
         app.launch()
         let resume = app.buttons["nightstandResumeAlerts"]
-        XCTAssertTrue(resume.waitForExistence(timeout: 5))
+        XCTAssertTrue(resume.waitForExistence(timeout: 20))
         XCTAssertTrue(resume.isHittable)
         XCTAssertTrue(app.windows.firstMatch.frame.contains(resume.frame))
         XCTAssertFalse(app.buttons["nightstandSnooze"].exists)
         XCTAssertTrue(app.buttons["nightstandMonitoringControl"].isHittable)
         app.buttons["nightstandDetails"].tap()
-        XCTAssertTrue(app.buttons["resumeAlerts"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["resumeAlerts"].waitForExistence(timeout: 20))
         let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = "Nursery snooze countdown"; shot.lifetime = .keepAlways; add(shot)
     }
 
@@ -132,15 +134,47 @@ final class OnboardingUITests: XCTestCase {
         app.launchArguments = ["--uitesting-reset", "--uitesting-offline", "--uitesting-live-sound", "--uitesting-active-alert", "--uitesting-caregivers"]
         app.launch()
         let swap = app.buttons["swapCaregiverRoles"]
-        XCTAssertTrue(swap.waitForExistence(timeout: 5))
+        XCTAssertTrue(swap.waitForExistence(timeout: 20))
         let window = app.windows.firstMatch.frame
-        for element in [swap, app.buttons["nightstandSnooze"], app.buttons["editAlertTiming"],
-                        app.buttons["nightstandMonitoringControl"], app.switches["secondaryCaregiverEnabled"]] {
+        let summary = app.buttons["caregiverDutySummary"]
+        for element in [swap, summary, app.buttons["nightstandSnooze"], app.buttons["editAlertTiming"],
+                        app.buttons["nightstandMonitoringControl"]] {
             XCTAssertTrue(element.isHittable, "Caregiver control is not visible: \(element)")
             XCTAssertTrue(window.contains(element.frame), "Caregiver control is outside the screen: \(element.frame)")
         }
+        XCTAssertEqual(app.buttons["nightstandMonitoringControl"].label, "Pause Monitoring")
+        XCTAssertGreaterThan(app.buttons["nightstandMonitoringControl"].frame.minY, app.buttons["nurserySoundControls"].frame.maxY,
+                             "Pause stays in the bottom action row with two caregivers")
         let shot = XCTAttachment(screenshot: app.screenshot())
         shot.name = "Compact caregiver alert screen"; shot.lifetime = .keepAlways; add(shot)
+        summary.tap()
+        let secondary = app.switches["secondaryCaregiverEnabled"]
+        XCTAssertTrue(secondary.waitForExistence(timeout: 20))
+        XCTAssertTrue(secondary.isHittable)
+    }
+
+    @MainActor func testCaregiverStandbyOffersLabeledStartInTheActionRow() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--uitesting-reset", "--uitesting-offline", "--uitesting-live-sound", "--uitesting-standby", "--uitesting-caregivers"]
+        app.launch()
+        let state = app.staticTexts["nightstandState"]
+        XCTAssertTrue(state.waitForExistence(timeout: 20))
+        XCTAssertEqual(state.label, "Standby")
+        XCTAssertEqual(app.scrollViews.count, 0, "Two caregivers in Standby should fit without scrolling")
+        let controls = app.buttons.matching(identifier: "nightstandMonitoringControl")
+        XCTAssertEqual(controls.count, 1, "One monitoring control, not a header icon as well")
+        let start = controls.firstMatch
+        XCTAssertEqual(start.label, "Start Monitoring")
+        XCTAssertTrue(start.isHittable)
+        XCTAssertTrue(app.windows.firstMatch.frame.contains(start.frame))
+        XCTAssertGreaterThan(start.frame.width, 200, "Start is the full-width action, not an icon")
+        XCTAssertGreaterThan(start.frame.minY, app.buttons["nurserySoundControls"].frame.maxY)
+        // The fixture's timeline paused 40 minutes ago; the ring's time is also spoken with the detail.
+        let since = app.staticTexts.containing(NSPredicate(format: "label BEGINSWITH %@", "Microphone on · Cry alerts off, Paused since ")).firstMatch
+        XCTAssertTrue(since.waitForExistence(timeout: 20), "The Standby start time should be shown")
+        XCTAssertGreaterThanOrEqual(app.buttons["swapCaregiverRoles"].frame.height, 44)
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = "Caregiver Standby"; shot.lifetime = .keepAlways; add(shot)
     }
 
     @MainActor func testCompactParentControlsFitWithoutScrolling() {
@@ -148,7 +182,7 @@ final class OnboardingUITests: XCTestCase {
         app.launchArguments = ["--uitesting-reset", "--uitesting-offline", "--uitesting-live-sound", "--uitesting-active-alert"]
         app.launch()
         let snooze = app.buttons["nightstandSnooze"]
-        XCTAssertTrue(snooze.waitForExistence(timeout: 5))
+        XCTAssertTrue(snooze.waitForExistence(timeout: 20))
         XCTAssertEqual(app.buttons.matching(identifier: "nightstandSnooze").count, 1)
         XCTAssertFalse(app.buttons["I’m on it"].exists)
         let window = app.windows.firstMatch.frame
@@ -171,9 +205,9 @@ final class OnboardingUITests: XCTestCase {
         app.launch()
         let chart = app.descendants(matching: .any)["soundLevelChart"].firstMatch
         let snooze = app.buttons["nightstandSnooze"]
-        XCTAssertTrue(snooze.waitForExistence(timeout: 5))
+        XCTAssertTrue(snooze.waitForExistence(timeout: 20))
         XCTAssertTrue(snooze.isHittable)
-        XCTAssertEqual(snooze.label, "Snooze alerts for 1 min")
+        XCTAssertEqual(snooze.label, "Snooze alerts for 5 min")
         XCTAssertEqual(app.staticTexts["nightstandState"].label, "Check on baby")
         XCTAssertTrue(app.buttons["Pause Monitoring"].isHittable, "Pausing must remain available during an alert")
         let chartFrame = chart.frame
@@ -181,11 +215,38 @@ final class OnboardingUITests: XCTestCase {
         let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = "Alert with one-tap snooze"; shot.lifetime = .keepAlways; add(shot)
         app.buttons["nightstandDetails"].tap()
         let action = app.buttons["activeAlertAction"]
-        XCTAssertTrue(action.waitForExistence(timeout: 5))
-        XCTAssertEqual(action.label, "Snooze alerts for 1 min")
+        XCTAssertTrue(action.waitForExistence(timeout: 20))
+        XCTAssertEqual(action.label, "Snooze alerts for 5 min")
         app.buttons["Done"].tap()
         XCTAssertEqual(chart.frame, chartFrame)
         XCTAssertEqual(snooze.frame, snoozeFrame)
+    }
+
+    @MainActor func testSnoozedParentOffersLongerSnoozesWithoutHidingPause() {
+        let app = XCUIApplication()
+        let base = ["--uitesting-reset", "--uitesting-offline", "--uitesting-live-sound"]
+        for scenario in [["--uitesting-snoozed"], ["--uitesting-snoozed", "--uitesting-caregivers"]] {
+            app.launchArguments = base + scenario
+            app.launch()
+            XCTAssertTrue(app.buttons["nightstandResumeAlerts"].waitForExistence(timeout: 20))
+            let window = app.windows.firstMatch.frame
+            for minutes in [10, 15, 20, 30] {
+                let button = app.buttons["longerSnooze\(minutes)"]
+                XCTAssertTrue(button.exists); XCTAssertTrue(button.isHittable)
+                XCTAssertEqual(button.label, "Snooze for \(minutes) min from now")
+                XCTAssertGreaterThanOrEqual(button.frame.height, 44)
+                XCTAssertTrue(window.contains(button.frame))
+            }
+            XCTAssertTrue(app.buttons["nightstandMonitoringControl"].isHittable)
+            XCTAssertEqual(app.scrollViews.count, 0, "The chart should make room for the longer snoozes")
+            let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = "Longer snoozes \(scenario.count)"; shot.lifetime = .keepAlways; add(shot)
+            app.terminate()
+        }
+        // Before a snooze, one tap is the only choice.
+        app.launchArguments = base + ["--uitesting-active-alert"]
+        app.launch()
+        XCTAssertTrue(app.buttons["nightstandSnooze"].waitForExistence(timeout: 20))
+        XCTAssertFalse(app.buttons["longerSnooze10"].exists)
     }
 
     @MainActor func testSnoozeAndChartRecoveryAreProminent() {
@@ -193,14 +254,14 @@ final class OnboardingUITests: XCTestCase {
         app.launchArguments = ["--uitesting-reset", "--uitesting-offline", "--uitesting-live-sound", "--uitesting-snoozed", "--uitesting-chart-paused"]
         app.launch()
         let details = app.buttons["nightstandDetails"]
-        XCTAssertTrue(details.waitForExistence(timeout: 5))
+        XCTAssertTrue(details.waitForExistence(timeout: 20))
         XCTAssertTrue(details.isHittable)
         XCTAssertEqual(app.staticTexts["nightstandState"].label, "Alerts snoozed")
         XCTAssertTrue(app.buttons["nightstandResumeAlerts"].isHittable)
         XCTAssertTrue(app.staticTexts["Live chart paused · Last readings"].exists)
         XCTAssertEqual(app.scrollViews.count, 0)
         details.tap()
-        XCTAssertTrue(app.buttons["resumeAlerts"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["resumeAlerts"].waitForExistence(timeout: 20))
         XCTAssertTrue(app.buttons["resumeAlerts"].isHittable)
         let retry = app.buttons["retryConnection"]
         for _ in 0..<6 {
@@ -211,25 +272,45 @@ final class OnboardingUITests: XCTestCase {
         let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = "Snooze and connection recovery"; shot.lifetime = .keepAlways; add(shot)
     }
 
+    @MainActor func testNotificationWarningKeepsMonitoringControlOnScreen() {
+        let app = XCUIApplication()
+        for scenario in [[], ["--uitesting-active-alert"], ["--uitesting-snoozed"], ["--uitesting-standby"]] {
+            app.launchArguments = ["--uitesting-reset", "--uitesting-offline", "--uitesting-live-sound", "--uitesting-notifications-off"] + scenario
+            app.launch()
+            let warning = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@", "Alerts may not wake you")).firstMatch
+            XCTAssertTrue(warning.waitForExistence(timeout: 20))
+            let control = app.buttons.matching(identifier: "nightstandMonitoringControl").firstMatch
+            XCTAssertTrue(control.waitForExistence(timeout: 20))
+            XCTAssertEqual(app.scrollViews.count, 0, "The chart should make room for the warning")
+            XCTAssertTrue(control.isHittable)
+            XCTAssertLessThanOrEqual(control.frame.maxY, app.tabBars.firstMatch.frame.minY)
+            XCTAssertGreaterThan(app.descendants(matching: .any)["soundLevelChart"].firstMatch.frame.height, 30)
+            let shot = XCTAttachment(screenshot: app.screenshot())
+            shot.name = "Notification warning \(scenario.first ?? "quiet")"; shot.lifetime = .keepAlways; add(shot)
+            app.terminate()
+        }
+    }
+
     @MainActor func testTimingEditsPersistAndDevicesTabOpens() {
         let app = XCUIApplication()
         app.launchArguments = ["--uitesting-reset", "--uitesting-offline", "--uitesting-live-sound"]
         app.launch()
         let timing = app.buttons["editAlertTiming"]
-        XCTAssertTrue(timing.waitForExistence(timeout: 5))
+        XCTAssertTrue(timing.waitForExistence(timeout: 20))
         for _ in 0..<4 { if timing.isHittable { break }; app.swipeUp() }
         timing.tap()
-        XCTAssertTrue(app.navigationBars["Alert timing"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["The timer counts from the start of sustained loud sound, including the initial sound check. Brief noises are filtered out."].exists)
+        XCTAssertTrue(app.navigationBars["Alert timing"].waitForExistence(timeout: 20))
+        // The observation-window footer explains both detectors; match its stable opening so threshold wording can change.
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label BEGINSWITH %@", "After a full observation window, either detector can alert")).firstMatch.exists)
         let window = app.sliders["quickAlertDuration"]
-        XCTAssertTrue(window.waitForExistence(timeout: 5))
+        XCTAssertTrue(window.waitForExistence(timeout: 20))
         setSlider(window, stop: 2, in: ["5 sec", "10 sec", "30 sec", "1 min", "2 min", "3 min", "5 min", "10 min"])
         app.buttons["Done"].tap()
         XCTAssertTrue(timing.label.contains("30 sec"), timing.debugDescription)
         XCTAssertFalse(app.descendants(matching: .any)["pairedDevice_listener"].exists)
         XCTAssertFalse(app.buttons["deviceSummary"].exists)
         app.tabBars.buttons["Devices"].tap()
-        XCTAssertTrue(app.navigationBars["Devices"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars["Devices"].waitForExistence(timeout: 20))
     }
 
     @MainActor func testCompactMonitorControlsStayReachableAcrossStates() {
@@ -241,7 +322,7 @@ final class OnboardingUITests: XCTestCase {
             app.launchArguments = ["--uitesting-reset", "--uitesting-offline", "--uitesting-live-sound"] + scenario
             app.launch()
             let state = app.staticTexts["nightstandState"]
-            XCTAssertTrue(state.waitForExistence(timeout: 5))
+            XCTAssertTrue(state.waitForExistence(timeout: 20))
             XCTAssertEqual(app.scrollViews.count, 0)
             let chart = app.descendants(matching: .any)["soundLevelChart"].firstMatch
             let details = app.buttons["nightstandDetails"]
@@ -263,9 +344,11 @@ final class OnboardingUITests: XCTestCase {
             XCTAssertLessThanOrEqual(actions.frame.maxY, app.tabBars.firstMatch.frame.minY)
             let frames = [details.frame, timing.frame, chart.frame, actions.frame, app.tabBars.firstMatch.frame]
             if let baseline {
-                for (actual, expected) in zip(frames, baseline) {
+                for (index, (actual, expected)) in zip(frames, baseline).enumerated() {
                     XCTAssertEqual(actual.minX, expected.minX, accuracy: 1)
                     XCTAssertEqual(actual.width, expected.width, accuracy: 1)
+                    // While snoozed, the chart (index 2) makes room for the longer snoozes.
+                    if index == 2, scenario.contains("--uitesting-snoozed") { XCTAssertLessThan(actual.height, expected.height); continue }
                     XCTAssertEqual(actual.height, expected.height, accuracy: 1)
                 }
             } else { baseline = frames }
@@ -283,7 +366,7 @@ final class OnboardingUITests: XCTestCase {
         let guided = app.buttons["Guided overnight setup & watch test"]
         for _ in 0..<4 { if guided.isHittable { break }; app.swipeUp() }
         guided.tap()
-        XCTAssertTrue(app.navigationBars["Overnight setup"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars["Overnight setup"].waitForExistence(timeout: 20))
         app.buttons["Continue to Watch setup"].tap()
         let focus = app.switches["overnightFocusChecked"]
         for _ in 0..<6 { if focus.exists && focus.isHittable && focus.frame.maxY < app.frame.maxY - 140 { break }; app.swipeUp() }
@@ -296,7 +379,7 @@ final class OnboardingUITests: XCTestCase {
         let next = app.buttons["Continue to test"]
         for _ in 0..<4 { if next.isHittable { break }; app.swipeUp() }
         XCTAssertTrue(next.isEnabled); next.tap()
-        XCTAssertTrue(app.buttons["testWatchAlert"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["testWatchAlert"].waitForExistence(timeout: 20))
         XCTAssertTrue(app.buttons["testWatchAlert"].isEnabled)
         XCTAssertFalse(app.buttons["Continue to monitoring"].isEnabled)
         XCTAssertFalse(app.buttons["confirmWatchAlert"].exists)
@@ -309,19 +392,125 @@ final class OnboardingUITests: XCTestCase {
             "--uitesting-listener-started", "--uitesting-standby", "--uitesting-live-once"]
         app.launch()
         let control = app.buttons["nightstandMonitoringControl"]
-        XCTAssertTrue(control.waitForExistence(timeout: 5))
+        XCTAssertTrue(control.waitForExistence(timeout: 20))
         XCTAssertEqual(control.label, "Pause Monitoring")
         app.tabBars.buttons["Devices"].tap()
         let nursery = app.descendants(matching: .any)["pairedDevice_listener"].firstMatch
-        XCTAssertTrue(nursery.waitForExistence(timeout: 5))
+        XCTAssertTrue(nursery.waitForExistence(timeout: 20))
         XCTAssertTrue(nursery.label.contains("Monitoring"))
         XCTAssertFalse(nursery.label.contains("Standby"))
         app.tabBars.buttons["Activity"].tap()
-        XCTAssertTrue(app.staticTexts["Monitoring"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Monitoring"].waitForExistence(timeout: 20))
         app.tabBars.buttons["Monitor"].tap()
         XCTAssertEqual(control.label, "Pause Monitoring", "An expired chart frame must not restore the old Standby control")
         XCTAssertFalse(app.buttons["Start Monitoring"].exists)
         XCTAssertFalse(app.descendants(matching: .any)["nurseryMonitoringInstruction"].exists)
+    }
+
+    @MainActor func testStandbyNearListenerRestartAsksForUnlockAndOffersOnlyTheHold() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--uitesting-reset", "--uitesting-offline", "--uitesting-live-sound", "--uitesting-standby", "--uitesting-restart-soon"]
+        app.launch()
+        let notice = app.descendants(matching: .any)["restartGateNotice"].firstMatch
+        XCTAssertTrue(notice.waitForExistence(timeout: 20))
+        XCTAssertTrue(notice.label.contains("The nursery iPhone needs unlocking. iOS restarts it around "))
+        XCTAssertTrue(notice.label.contains("Unlock it first, then start monitoring here."))
+        let controls = app.buttons.matching(identifier: "nightstandMonitoringControl")
+        XCTAssertEqual(controls.count, 1, "The hold replaces Start; there is no second Start")
+        let hold = controls.firstMatch
+        XCTAssertTrue(hold.label.hasPrefix("Hold to start now, until "))
+        XCTAssertTrue(hold.isHittable)
+        XCTAssertTrue(app.windows.firstMatch.frame.contains(hold.frame))
+        XCTAssertGreaterThan(hold.frame.minY, notice.frame.maxY)
+        XCTAssertEqual(app.sheets.count, 0)
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = "Standby near Listener restart"; shot.lifetime = .keepAlways; add(shot)
+    }
+
+    @MainActor func testParentStartOnALowListenerBatteryOffersOnlyTheHold() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--uitesting-reset", "--uitesting-offline", "--uitesting-live-sound", "--uitesting-standby", "--uitesting-low-battery"]
+        app.launch()
+        let notice = app.descendants(matching: .any)["powerGateNotice"].firstMatch
+        XCTAssertTrue(notice.waitForExistence(timeout: 20))
+        XCTAssertTrue(notice.label.contains("Plug in the nursery iPhone first."))
+        XCTAssertTrue(notice.label.contains("On battery at 10%."))
+        let controls = app.buttons.matching(identifier: "nightstandMonitoringControl")
+        XCTAssertEqual(controls.count, 1, "The hold replaces Start; there is no second Start")
+        let hold = controls.firstMatch
+        XCTAssertEqual(hold.label, "Hold to start on battery")
+        XCTAssertTrue(hold.isHittable)
+        XCTAssertTrue(app.windows.firstMatch.frame.contains(hold.frame))
+        XCTAssertGreaterThan(hold.frame.minY, notice.frame.maxY)
+        XCTAssertFalse(app.descendants(matching: .any)["restartGateNotice"].exists)
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = "Parent Standby with low Listener battery"; shot.lifetime = .keepAlways; add(shot)
+    }
+
+    @MainActor func testBatteryNoticeKeepsTheChartHeightWhetherMonitoringOrNot() {
+        let app = XCUIApplication()
+        var heights: [String: CGFloat] = [:]
+        for (name, extra) in [("standby", ["--uitesting-standby"]), ("monitoring", [])] {
+            app.launchArguments = ["--uitesting-reset", "--uitesting-offline", "--uitesting-live-sound", "--uitesting-low-battery"] + extra
+            app.launch()
+            let notice = app.descendants(matching: .any)["powerGateNotice"].firstMatch
+            XCTAssertTrue(notice.waitForExistence(timeout: 20), "\(name): the battery notice shows")
+            XCTAssertTrue(notice.label.contains(name == "monitoring" ? "Plug in the nursery iPhone." : "Plug in the nursery iPhone first."), "\(name): \(notice.label)")
+            let panel = app.descendants(matching: .any)["nightstandSoundPanel"].firstMatch
+            XCTAssertTrue(panel.waitForExistence(timeout: 20))
+            heights[name] = panel.frame.height
+            let control = app.buttons.matching(identifier: "nightstandMonitoringControl").firstMatch
+            XCTAssertTrue(name == "monitoring" ? control.label.hasPrefix("Pause") : control.label == "Hold to start on battery", "\(name): \(control.label)")
+            let shot = XCTAttachment(screenshot: app.screenshot())
+            shot.name = "Battery notice, \(name)"; shot.lifetime = .keepAlways; add(shot)
+            app.terminate()
+        }
+        XCTAssertEqual(heights["standby"], heights["monitoring"], "Starting or pausing on a low battery must not resize the chart")
+    }
+
+    @MainActor func testListenerStartOnALowBatteryOffersTheHoldBesideStopMicrophone() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--uitesting-reset", "--uitesting-offline", "--uitesting-live-sound", "--uitesting-listener",
+            "--uitesting-standby", "--uitesting-low-battery"]
+        app.launch()
+        let notice = app.descendants(matching: .any)["powerGateNotice"].firstMatch
+        XCTAssertTrue(notice.waitForExistence(timeout: 20))
+        XCTAssertTrue(notice.label.contains("Plug in this iPhone first."))
+        let hold = app.buttons["nightstandMonitoringControl"]
+        XCTAssertEqual(hold.label, "Hold to start on battery")
+        XCTAssertTrue(hold.isHittable)
+        XCTAssertTrue(app.windows.firstMatch.frame.contains(hold.frame), "The notice must not push the hold off screen")
+        XCTAssertTrue(app.buttons["nightstandStopMicrophone"].exists)
+        // A tap is not a hold.
+        hold.tap()
+        XCTAssertTrue(notice.exists)
+        XCTAssertEqual(hold.label, "Hold to start on battery")
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = "Listener Standby with low battery"; shot.lifetime = .keepAlways; add(shot)
+        hold.press(forDuration: 2.5)
+        XCTAssertTrue(app.buttons["Pause Monitoring"].waitForExistence(timeout: 20) || app.buttons["nightstandMonitoringControl"].label.contains("Pause"))
+        XCTAssertFalse(app.descendants(matching: .any)["powerGateNotice"].exists)
+    }
+
+    @MainActor func testRestartNoticeKeepsTheChartHeightWhetherMonitoringOrNot() {
+        let app = XCUIApplication()
+        var heights: [String: CGFloat] = [:]
+        for (name, extra) in [("standby", ["--uitesting-standby"]), ("monitoring", [])] {
+            app.launchArguments = ["--uitesting-reset", "--uitesting-offline", "--uitesting-live-sound", "--uitesting-restart-soon"] + extra
+            app.launch()
+            let notice = app.descendants(matching: .any)["restartGateNotice"].firstMatch
+            XCTAssertTrue(notice.waitForExistence(timeout: 20), "\(name): the restart notice shows")
+            XCTAssertTrue(notice.label.contains(name == "monitoring" ? "Unlock it so monitoring doesn't stop then." : "Unlock it first, then start monitoring here."), name)
+            let panel = app.descendants(matching: .any)["nightstandSoundPanel"].firstMatch
+            XCTAssertTrue(panel.waitForExistence(timeout: 20))
+            heights[name] = panel.frame.height
+            let control = app.buttons.matching(identifier: "nightstandMonitoringControl").firstMatch
+            XCTAssertTrue(name == "monitoring" ? control.label.hasPrefix("Pause") : control.label.hasPrefix("Hold to start now, until "), "\(name): \(control.label)")
+            let shot = XCTAttachment(screenshot: app.screenshot())
+            shot.name = "Restart notice, \(name)"; shot.lifetime = .keepAlways; add(shot)
+            app.terminate()
+        }
+        XCTAssertEqual(heights["standby"], heights["monitoring"], "Starting or pausing near the restart must not resize the chart")
     }
 
     @MainActor func testLiveReadingsOfferPauseBeforeListenerStatusRefreshes() {
@@ -331,7 +520,7 @@ final class OnboardingUITests: XCTestCase {
                 "--uitesting-listener-started", status]
             app.launch()
             let control = app.buttons["nightstandMonitoringControl"]
-            XCTAssertTrue(control.waitForExistence(timeout: 5))
+            XCTAssertTrue(control.waitForExistence(timeout: 20))
             XCTAssertEqual(control.label, "Pause Monitoring")
             XCTAssertTrue(control.isEnabled)
             XCTAssertEqual(app.staticTexts["nightstandState"].label, "Quiet")
@@ -346,23 +535,23 @@ final class OnboardingUITests: XCTestCase {
             app.launch()
             let control = app.buttons["nightstandMonitoringControl"]
             if state == "--uitesting-standby" {
-                XCTAssertTrue(control.waitForExistence(timeout: 5))
+                XCTAssertTrue(control.waitForExistence(timeout: 20))
                 XCTAssertEqual(control.label, "Start Monitoring")
                 XCTAssertTrue(control.isEnabled)
             } else if state == "--uitesting-listener-stale" {
-                XCTAssertTrue(app.buttons["nightstandRetryConnection"].waitForExistence(timeout: 5))
+                XCTAssertTrue(app.buttons["nightstandRetryConnection"].waitForExistence(timeout: 20))
                 XCTAssertEqual(app.staticTexts["nightstandState"].label, "Can't reach nursery")
                 XCTAssertFalse(control.exists)
             } else {
                 let instruction = app.descendants(matching: .any)["nurseryMonitoringInstruction"].firstMatch
-                XCTAssertTrue(instruction.waitForExistence(timeout: 5))
+                XCTAssertTrue(instruction.waitForExistence(timeout: 20))
                 XCTAssertTrue(instruction.label.contains("Use the nursery iPhone"))
                 XCTAssertTrue(instruction.label.contains("Open Crib Service and tap Start Monitoring."))
                 XCTAssertFalse(control.exists)
                 XCTAssertFalse(app.buttons["nurseryMonitoringInstruction"].exists)
             }
             if state == "--uitesting-listener-stale" {
-                XCTAssertTrue(app.buttons["Pause Monitoring"].isEnabled, "Cancelling alerts must remain available")
+                XCTAssertTrue(app.buttons["nightstandPauseUnconfirmed"].isEnabled, "Cancelling alerts must remain available")
             }
             app.terminate()
         }
@@ -375,13 +564,13 @@ final class OnboardingUITests: XCTestCase {
             if listener { app.launchArguments.append("--uitesting-listener") }
             app.launch()
             let control = app.buttons["nightstandMonitoringControl"]
-            XCTAssertTrue(control.waitForExistence(timeout: 5))
+            XCTAssertTrue(control.waitForExistence(timeout: 20))
             XCTAssertEqual(control.label, "Pause Monitoring")
             if listener {
                 control.tap()
                 XCTAssertEqual(app.staticTexts["nightstandState"].label, "Standby")
                 XCTAssertEqual(control.label, "Start Monitoring")
-                XCTAssertTrue(app.staticTexts["Microphone active · Detection paused"].exists)
+                XCTAssertTrue(app.staticTexts["Microphone on · Cry alerts off"].exists)
                 XCTAssertTrue(app.buttons["nightstandStopMicrophone"].exists)
             }
             app.terminate()
@@ -395,9 +584,10 @@ final class OnboardingUITests: XCTestCase {
             if listener { app.launchArguments.append("--uitesting-listener") }
             app.launch()
             let state = app.staticTexts["nightstandState"]
-            XCTAssertTrue(state.waitForExistence(timeout: 5))
+            XCTAssertTrue(state.waitForExistence(timeout: 20))
             XCTAssertEqual(state.label, "Standby")
-            XCTAssertTrue(app.staticTexts["Microphone active · Detection paused"].exists)
+            XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label BEGINSWITH %@", "Microphone on · Cry alerts off")).firstMatch.exists,
+                          "Both roles describe Standby the same way")
             let chart = app.descendants(matching: .any)["soundLevelChart"].firstMatch
             XCTAssertTrue((chart.value as? String)?.contains("Inactive") == true)
             let resume = app.buttons["Start Monitoring"]
@@ -408,7 +598,7 @@ final class OnboardingUITests: XCTestCase {
                 XCTAssertTrue(stop.exists)
                 for _ in 0..<3 { if stop.isHittable { break }; app.swipeUp() }
                 stop.tap()
-                XCTAssertTrue(app.buttons["Cancel"].waitForExistence(timeout: 3))
+                XCTAssertTrue(app.buttons["Cancel"].waitForExistence(timeout: 20))
                 app.buttons["Cancel"].tap()
                 XCTAssertEqual(state.label, "Standby")
                 stop.tap()
@@ -427,29 +617,29 @@ final class OnboardingUITests: XCTestCase {
         let overlay = app.descendants(matching: .any)["nightDimOverlay"].firstMatch
         app.launchArguments = base + ["--uitesting-keep-awake"]
         app.launch()
-        XCTAssertTrue(overlay.waitForExistence(timeout: 10))
+        XCTAssertTrue(overlay.waitForExistence(timeout: 20))
         let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = "Dimmed Parent"; shot.lifetime = .keepAlways; add(shot)
         overlay.tap()
-        XCTAssertTrue(app.buttons["nightstandMonitoringControl"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["nightstandMonitoringControl"].waitForExistence(timeout: 20))
         XCTAssertFalse(overlay.exists)
         app.terminate()
         // An active alert keeps the screen bright and the Snooze action reachable.
         app.launchArguments = base + ["--uitesting-keep-awake", "--uitesting-active-alert"]
         app.launch()
-        XCTAssertTrue(app.buttons["nightstandSnooze"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["nightstandSnooze"].waitForExistence(timeout: 20))
         XCTAssertFalse(overlay.waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["nightstandSnooze"].isHittable)
         app.terminate()
         // Without Keep screen awake the phone locks normally, so it never dims itself.
         app.launchArguments = base
         app.launch()
-        XCTAssertTrue(app.staticTexts["nightstandState"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["nightstandState"].waitForExistence(timeout: 20))
         XCTAssertFalse(overlay.waitForExistence(timeout: 5))
         app.terminate()
         // The nursery Listener runs locked and never dims itself.
         app.launchArguments = base + ["--uitesting-keep-awake", "--uitesting-listener"]
         app.launch()
-        XCTAssertTrue(app.staticTexts["nightstandState"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["nightstandState"].waitForExistence(timeout: 20))
         XCTAssertFalse(overlay.waitForExistence(timeout: 5))
     }
 
@@ -458,10 +648,10 @@ final class OnboardingUITests: XCTestCase {
         app.launchArguments = ["--uitesting-reset", "--uitesting-offline", "--uitesting-timeline", "--uitesting-listener", "--uitesting-live-sound"]
         app.launch()
         let summary = app.buttons["nightstandSummary"]
-        XCTAssertTrue(summary.waitForExistence(timeout: 5))
+        XCTAssertTrue(summary.waitForExistence(timeout: 20))
         XCTAssertEqual(summary.label, "Last 12 h · 1 sound episode · 1 alert · 1 connection gap")
         summary.tap()
-        XCTAssertTrue(app.navigationBars["Timeline"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars["Timeline"].waitForExistence(timeout: 20))
     }
 
     @MainActor func testBothModesUseSameLiveSoundChart() {
@@ -473,7 +663,7 @@ final class OnboardingUITests: XCTestCase {
             if listener { app.launchArguments.append("--uitesting-listener") }
             app.launch()
             let chart = app.descendants(matching: .any)["soundLevelChart"].firstMatch
-            XCTAssertTrue(chart.waitForExistence(timeout: 5))
+            XCTAssertTrue(chart.waitForExistence(timeout: 20))
             XCTAssertTrue(app.staticTexts["nightstandState"].exists)
             XCTAssertGreaterThan(chart.frame.height, 30)
             XCTAssertTrue(app.tabBars.buttons["Monitor"].exists)
@@ -485,10 +675,9 @@ final class OnboardingUITests: XCTestCase {
             if listener {
                 XCTAssertEqual(value, parentValue)
                 if let parentSize {
+                    // Each phone sizes the chart to its own free space; both
+                    // retain identical readings, scale, width, and accessible content.
                     XCTAssertEqual(chart.frame.width, parentSize.width, accuracy: 0.5)
-                    // Parent intentionally uses a compact chart; both retain
-                    // identical readings, scale, width, and accessible content.
-                    XCTAssertGreaterThanOrEqual(chart.frame.height, parentSize.height)
                 } else { XCTFail("Parent chart was not measured") }
             } else { parentValue = value; parentSize = chart.frame.size }
             let image = XCTAttachment(screenshot: app.screenshot())
@@ -496,14 +685,14 @@ final class OnboardingUITests: XCTestCase {
             image.lifetime = .keepAlways; add(image)
             if !listener {
                 app.tabBars.buttons["Activity"].tap()
-                XCTAssertTrue(app.navigationBars["Timeline"].waitForExistence(timeout: 5))
+                XCTAssertTrue(app.navigationBars["Timeline"].waitForExistence(timeout: 20))
                 app.tabBars.buttons["Monitor"].tap()
                 XCTAssertEqual(chart.value as? String, parentValue)
                 XCTAssertTrue(app.staticTexts["Live · From Listener"].exists)
                 XCTAssertFalse(app.staticTexts["Waiting for live readings"].exists)
             }
             app.tabBars.buttons["Devices"].tap()
-            XCTAssertTrue(app.navigationBars["Devices"].waitForExistence(timeout: 5))
+            XCTAssertTrue(app.navigationBars["Devices"].waitForExistence(timeout: 20))
             XCTAssertTrue(app.descendants(matching: .any)["pairedDevice_listener"].exists)
             XCTAssertTrue(app.descendants(matching: .any)["pairedDevice_parent"].exists)
             app.terminate()
@@ -515,11 +704,11 @@ final class OnboardingUITests: XCTestCase {
         app.launchArguments = ["--uitesting-reset", "--uitesting-offline"]
         app.launch()
         let proceed = app.buttons["I understand · Continue"]
-        XCTAssertTrue(proceed.waitForExistence(timeout: 5))
+        XCTAssertTrue(proceed.waitForExistence(timeout: 20))
         if !proceed.isHittable { app.swipeUp() }; proceed.tap()
         let parent = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Parent Mode")).firstMatch
-        XCTAssertTrue(parent.waitForExistence(timeout: 5)); parent.tap()
-        XCTAssertTrue(app.buttons["Settings"].waitForExistence(timeout: 5))
+        XCTAssertTrue(parent.waitForExistence(timeout: 20)); parent.tap()
+        XCTAssertTrue(app.buttons["Settings"].waitForExistence(timeout: 20))
         app.buttons["Settings"].tap()
         let form = app.descendants(matching: .any)["settingsForm"]
         let local = app.switches["localConnectionWarning"]
@@ -540,7 +729,7 @@ final class OnboardingUITests: XCTestCase {
         awake.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
         XCTAssertTrue(NSPredicate(format: "value == '1'").evaluate(with: awake))
         app.terminate(); app.launchArguments = ["--uitesting-offline"]; app.launch()
-        XCTAssertTrue(app.buttons["Settings"].waitForExistence(timeout: 5)); app.buttons["Settings"].tap()
+        XCTAssertTrue(app.buttons["Settings"].waitForExistence(timeout: 20)); app.buttons["Settings"].tap()
         reveal(local)
         XCTAssertEqual(local.value as? String, "1")
         local.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
@@ -555,20 +744,21 @@ final class OnboardingUITests: XCTestCase {
         app.launchArguments = ["--uitesting-reset", "--uitesting-offline", "--uitesting-timeline", "--uitesting-monitoring-rejected"]
         app.launch()
         let start = app.buttons["nightstandMonitoringControl"]
-        XCTAssertTrue(start.waitForExistence(timeout: 5))
+        XCTAssertTrue(start.waitForExistence(timeout: 20))
         let chart = app.descendants(matching: .any)["soundLevelChart"].firstMatch
         let initialChartFrame = chart.frame
         let initialControlFrame = start.frame
         let initialTabFrame = app.tabBars.firstMatch.frame
         start.tap()
         let warning = app.alerts["Monitoring not confirmed"]
-        XCTAssertTrue(warning.waitForExistence(timeout: 5))
+        XCTAssertTrue(warning.waitForExistence(timeout: 20))
         XCTAssertTrue(warning.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "could not be started or verified")).firstMatch.exists)
         let screenshot = XCTAttachment(screenshot: app.screenshot())
         screenshot.name = "Parent monitoring failure"; screenshot.lifetime = .keepAlways; add(screenshot)
         warning.buttons["OK"].tap()
         XCTAssertTrue(app.staticTexts["Monitoring not confirmed"].exists)
-        XCTAssertTrue(app.buttons["Pause Monitoring"].isEnabled)
+        // Unconfirmed status offers "Pause (unconfirmed)" so alerts can still be cancelled.
+        XCTAssertTrue(app.buttons["nightstandPauseUnconfirmed"].isEnabled, "Cancelling alerts must remain available")
         XCTAssertEqual(chart.frame.minY, initialChartFrame.minY, accuracy: 1)
         XCTAssertEqual(chart.frame.height, initialChartFrame.height, accuracy: 1)
         let instruction = app.descendants(matching: .any)["nurseryMonitoringInstruction"].firstMatch
@@ -583,10 +773,10 @@ final class OnboardingUITests: XCTestCase {
         XCTAssertTrue(details.isHittable)
         XCTAssertLessThan(details.frame.maxY, instruction.frame.minY)
         details.tap()
-        XCTAssertTrue(app.navigationBars["Monitoring details"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars["Monitoring details"].waitForExistence(timeout: 20))
         XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "could not be started or verified")).firstMatch.exists)
         app.buttons["Done"].tap()
-        XCTAssertTrue(app.buttons["Pause Monitoring"].isEnabled)
+        XCTAssertTrue(app.buttons["nightstandPauseUnconfirmed"].isEnabled, "Cancelling alerts must remain available")
         let stableScreen = XCTAttachment(screenshot: app.screenshot())
         stableScreen.name = "Compact monitoring warning"; stableScreen.lifetime = .keepAlways; add(stableScreen)
     }
@@ -595,13 +785,13 @@ final class OnboardingUITests: XCTestCase {
         app.launchArguments = ["--uitesting-reset", "--uitesting-offline", "--uitesting-live-sound",
             "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
         app.launch()
-        XCTAssertTrue(app.staticTexts["nightstandState"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["nightstandState"].waitForExistence(timeout: 20))
         let control = app.buttons["nightstandMonitoringControl"]
         let details = app.buttons["nightstandDetails"]
         for _ in 0..<12 { if details.isHittable { break }; app.scrollViews.firstMatch.swipeUp() }
         XCTAssertTrue(details.isHittable)
         details.tap()
-        XCTAssertTrue(app.navigationBars["Monitoring details"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars["Monitoring details"].waitForExistence(timeout: 20))
         XCTAssertTrue(app.buttons["Done"].isHittable)
         app.buttons["Done"].tap()
         for _ in 0..<12 { if control.isHittable { break }; app.scrollViews.firstMatch.swipeUp() }
@@ -615,8 +805,8 @@ final class OnboardingUITests: XCTestCase {
         app.launchArguments = ["--uitesting-reset", "--uitesting-offline", "--uitesting-timeline"]
         app.launch()
         let timeline = app.tabBars.buttons["Activity"]
-        XCTAssertTrue(timeline.waitForExistence(timeout: 5)); timeline.tap()
-        XCTAssertTrue(app.navigationBars["Timeline"].waitForExistence(timeout: 5))
+        XCTAssertTrue(timeline.waitForExistence(timeout: 20)); timeline.tap()
+        XCTAssertTrue(app.navigationBars["Timeline"].waitForExistence(timeout: 20))
         XCTAssertTrue(app.staticTexts["Last 12 hours"].exists)
         XCTAssertTrue(app.buttons["timelineLegend_noHistory"].exists)
         XCTAssertTrue(app.buttons["timelineLegend_updatesMissing"].exists)
@@ -625,7 +815,7 @@ final class OnboardingUITests: XCTestCase {
         overview.name = "Timeline coverage distinctions"; overview.lifetime = .keepAlways; add(overview)
         let gap = app.buttons.matching(identifier: "timelineCoverage_updatesMissing").firstMatch
         XCTAssertTrue(gap.exists); gap.tap()
-        XCTAssertTrue(app.navigationBars["Timeline status"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.navigationBars["Timeline status"].waitForExistence(timeout: 20))
         XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label BEGINSWITH %@", "Last Listener update:")).firstMatch.exists)
         XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label BEGINSWITH %@", "Updates resumed:")).firstMatch.exists)
         let gapDetail = XCTAttachment(screenshot: app.screenshot())
@@ -638,22 +828,22 @@ final class OnboardingUITests: XCTestCase {
         let missing = app.descendants(matching: .any)["timelineEvent_heartbeat_missing"]
         for _ in 0..<4 { if missing.isHittable { break }; app.swipeUp() }
         XCTAssertTrue(missing.exists); missing.tap()
-        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label BEGINSWITH %@", "No heartbeat arrived")).firstMatch.waitForExistence(timeout: 3))
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label BEGINSWITH %@", "No heartbeat arrived")).firstMatch.waitForExistence(timeout: 20))
         let screenshot = XCTAttachment(screenshot: app.screenshot())
         screenshot.name = "Timeline connection event detail"; screenshot.lifetime = .keepAlways; add(screenshot)
     }
     @MainActor func testUnpairedParentPairsFromMonitorAndConfirmsDeletion() {
         let app = XCUIApplication(); app.launchArguments = ["--uitesting-reset", "--uitesting-offline"]; app.launch()
         let proceed = app.buttons["I understand · Continue"]
-        XCTAssertTrue(proceed.waitForExistence(timeout: 5)); if !proceed.isHittable { app.swipeUp() }; proceed.tap()
+        XCTAssertTrue(proceed.waitForExistence(timeout: 20)); if !proceed.isHittable { app.swipeUp() }; proceed.tap()
         let parent = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Parent Mode")).firstMatch
-        XCTAssertTrue(parent.waitForExistence(timeout: 5)); parent.tap()
+        XCTAssertTrue(parent.waitForExistence(timeout: 20)); parent.tap()
         let pair = app.buttons["Pair iPhones"]
-        XCTAssertTrue(pair.waitForExistence(timeout: 5))
+        XCTAssertTrue(pair.waitForExistence(timeout: 20))
         XCTAssertEqual(app.staticTexts["nightstandState"].label, "Not paired")
         XCTAssertFalse(app.buttons["Ready for tonight?"].exists)
         pair.tap()
-        XCTAssertTrue(app.navigationBars["Pair iPhones"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars["Pair iPhones"].waitForExistence(timeout: 20))
         app.navigationBars["Pair iPhones"].buttons["Done"].tap()
         app.buttons["Settings"].tap()
         let delete = app.buttons["Delete device & shared history"]
@@ -661,37 +851,37 @@ final class OnboardingUITests: XCTestCase {
         let form = app.descendants(matching: .any)["settingsForm"]
         for _ in 0..<20 { if delete.exists && delete.isHittable { break }; form.swipeUp() }
         XCTAssertTrue(delete.isHittable); delete.tap()
-        XCTAssertTrue(app.staticTexts["Delete device and shared history?"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Delete device and shared history?"].waitForExistence(timeout: 20))
         app.buttons["Cancel"].tap()
         XCTAssertTrue(app.navigationBars["Settings"].exists)
     }
     @MainActor func testOnboardingSettingsPersistenceAndUnpairedStartGuard() {
         let app = XCUIApplication(); app.launchArguments = ["--uitesting-reset", "--uitesting-offline"]; app.launch()
         let continueButton = app.buttons["I understand · Continue"]
-        XCTAssertTrue(continueButton.waitForExistence(timeout: 5))
+        XCTAssertTrue(continueButton.waitForExistence(timeout: 20))
         if !continueButton.isHittable { app.swipeUp() }
         continueButton.tap()
         let listener = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Listen to Baby")).firstMatch
-        XCTAssertTrue(listener.waitForExistence(timeout: 5)); listener.tap()
-        XCTAssertTrue(app.buttons["Pair with Parent"].waitForExistence(timeout: 5))
-        XCTAssertFalse(app.alerts["Attention needed"].exists)
+        XCTAssertTrue(listener.waitForExistence(timeout: 20)); listener.tap()
+        XCTAssertTrue(app.buttons["Pair with Parent"].waitForExistence(timeout: 20))
+        assertNoAttentionAlert(app)
         XCTAssertFalse(app.buttons["Start Monitoring"].exists)
         XCTAssertFalse(app.buttons["Send test push"].exists)
         app.launchArguments = ["--uitesting-offline"]; app.terminate(); app.launch()
-        XCTAssertTrue(app.staticTexts["nightstandState"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["nightstandState"].waitForExistence(timeout: 20))
         XCTAssertEqual(app.staticTexts["nightstandState"].label, "Not paired")
         XCTAssertTrue(app.buttons["Pair with Parent"].exists)
-        XCTAssertFalse(app.alerts["Attention needed"].exists)
+        assertNoAttentionAlert(app)
         XCTAssertFalse(app.buttons["Check room sound"].exists)
         app.buttons["Settings"].tap()
-        XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 20))
         XCTAssertFalse(app.buttons["Save alert settings"].exists)
         XCTAssertFalse(app.buttons["Custom alert duration"].exists)
         let durationLabels = ["5 seconds", "10 seconds", "30 seconds", "1 minute", "2 minutes", "3 minutes", "5 minutes", "10 minutes"]
         let thresholdLabels = stride(from: -60, through: -10, by: 5).map { "\($0) dBFS" }
         let snoozeLabels = (1...15).map { $0 == 1 ? "1 minute" : "\($0) minutes" }
         let duration = app.sliders["alertDurationSlider"]
-        XCTAssertTrue(duration.waitForExistence(timeout: 5))
+        XCTAssertTrue(duration.waitForExistence(timeout: 20))
         XCTAssertEqual(duration.value as? String, "5 seconds")
         XCTAssertFalse(app.buttons["Check room sound"].exists)
         setSlider(duration, stop: 2, in: durationLabels)
@@ -709,31 +899,31 @@ final class OnboardingUITests: XCTestCase {
         }
         let threshold = app.sliders["soundThresholdSlider"]
         reveal(threshold)
-        XCTAssertTrue(threshold.waitForExistence(timeout: 5))
+        XCTAssertTrue(threshold.waitForExistence(timeout: 20))
         setSlider(threshold, stop: 3, in: thresholdLabels)
         let snooze = app.sliders["snoozeDurationSlider"]
         reveal(snooze)
-        XCTAssertTrue(snooze.waitForExistence(timeout: 5))
-        XCTAssertEqual(snooze.value as? String, "1 minute")
+        XCTAssertTrue(snooze.waitForExistence(timeout: 20))
+        XCTAssertEqual(snooze.value as? String, "5 minutes")
         // 7 minutes was not offered by the old picker.
         setSlider(snooze, stop: 6, in: snoozeLabels)
         // Terminate with Settings still open: saving must happen on selection.
         app.terminate(); app.launch()
-        XCTAssertTrue(app.buttons["Settings"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Settings"].waitForExistence(timeout: 20))
         app.buttons["Settings"].tap()
-        XCTAssertTrue(duration.waitForExistence(timeout: 5))
+        XCTAssertTrue(duration.waitForExistence(timeout: 20))
         XCTAssertEqual(duration.value as? String, "10 seconds")
         reveal(threshold)
         XCTAssertEqual(threshold.value as? String, "-45 dBFS")
         reveal(snooze)
         XCTAssertEqual(snooze.value as? String, "7 minutes")
-        app.swipeUp()
         let diagnostics = app.buttons["Diagnostics & simulation"]
-        for _ in 0..<6 where !(diagnostics.exists && diagnostics.isHittable) { app.swipeUp() }
+        // A swipe from mid-screen can land on the snooze slider and not scroll.
+        for _ in 0..<15 where !(diagnostics.exists && diagnostics.isHittable) { scrollDown(in: settingsForm) }
         XCTAssertTrue(diagnostics.exists); diagnostics.tap()
-        XCTAssertTrue(app.navigationBars["Diagnostics"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars["Diagnostics"].waitForExistence(timeout: 20))
         let form = app.descendants(matching: .any)["diagnosticsForm"]
-        XCTAssertTrue(form.waitForExistence(timeout: 5))
+        XCTAssertTrue(form.waitForExistence(timeout: 20))
         let remoteTest = app.buttons["diagnosticsSendTestPush"]
         // Disabled controls need not be hittable. Scope scrolling to the active
         // form and use identifiers so the underlying Listener cannot match.
@@ -751,7 +941,7 @@ final class OnboardingUITests: XCTestCase {
             form.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.3))
                 .press(forDuration: 0.05, thenDragTo: form.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.65)))
         }
-        XCTAssertTrue(app.staticTexts["Generated events: 1"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Generated events: 1"].waitForExistence(timeout: 20))
     }
     /// Drags a stepped slider's thumb from its current stop to `stop`. `labels`
     /// are the spoken values of every stop; UISlider insets its track by half
@@ -769,6 +959,14 @@ final class OnboardingUITests: XCTestCase {
                        withVelocity: 150, thenHoldForDuration: 0.3)
         }
         XCTAssertEqual(slider.value as? String, labels[stop], slider.debugDescription)
+    }
+    /// Names the app error. An unsigned build (CODE_SIGNING_ALLOWED=NO) cannot use the
+    /// Keychain, so the app reports missing device credentials here.
+    @MainActor private func assertNoAttentionAlert(_ app: XCUIApplication, file: StaticString = #filePath, line: UInt = #line) {
+        let alert = app.alerts["Attention needed"]
+        guard alert.exists else { return }
+        let message = alert.staticTexts.allElementsBoundByIndex.map(\.label).joined(separator: " | ")
+        XCTFail("Unexpected \"Attention needed\" alert: \(message). If it reports a missing Keychain entitlement, run UI tests with simulator signing on (no CODE_SIGNING_ALLOWED=NO).", file: file, line: line)
     }
     @MainActor private func scrollDown(in element: XCUIElement) {
         element.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8))

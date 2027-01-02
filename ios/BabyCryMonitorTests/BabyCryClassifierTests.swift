@@ -459,9 +459,10 @@ final class BabyCryClassifierTests: XCTestCase {
         control.setEnabled(true)
         for index in 0..<60 {
             classifier.consume(buffer, at: .init(sampleTime: AVAudioFramePosition(index * 1600), atRate: 16_000), voiceProcessing: false)
-            try await Task.sleep(for: .milliseconds(50))
+            await classifier.waitUntilIdle()
         }
-        for _ in 0..<100 where events.scores.isEmpty && !events.unavailable { try await Task.sleep(for: .milliseconds(50)) }
+        // The model reports results in its own time, so allow for a busy Mac.
+        for _ in 0..<600 where events.scores.count < 2 && !events.unavailable { try await Task.sleep(for: .milliseconds(50)) }
         XCTAssertFalse(events.unavailable, "The built-in model must accept live microphone-format buffers")
         let scores = events.scores
         XCTAssertGreaterThanOrEqual(scores.count, 2, "Four-second windows must still produce one result per second")
@@ -485,9 +486,9 @@ final class BabyCryClassifierTests: XCTestCase {
         control.setEnabled(true)
         for index in 100..<160 {
             classifier.consume(buffer, at: .init(sampleTime: AVAudioFramePosition(index * 1600), atRate: 16_000), voiceProcessing: true)
-            try await Task.sleep(for: .milliseconds(50))
+            await classifier.waitUntilIdle()
         }
-        for _ in 0..<100 where events.scores.count == count && !events.unavailable {
+        for _ in 0..<600 where events.scores.count == count && !events.unavailable {
             try await Task.sleep(for: .milliseconds(50))
         }
         XCTAssertGreaterThan(events.scores.count, count)

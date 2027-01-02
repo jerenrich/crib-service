@@ -4,6 +4,47 @@ import XCTest
 @testable import BabyCryMonitor
 
 extension DiagnosticsTests {
+    @MainActor func testLaunchContextAndMonitoringProvenanceUseFixedVocabulary() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let log = DiagnosticLog(directory: directory), id = UUID(), interrupted = Date(timeIntervalSince1970: 1_800_000_000)
+        log.launchContext(appState: "background", protectedDataAvailable: false, role: "listener", paired: true,
+                          monitoringInterruptedAt: interrupted, lowPowerMode: false, thermalState: 1)
+        let launch = try XCTUnwrap(log.lines.last)
+        XCTAssertTrue(launch.contains("launch_context app_state=background protected_data=false role=listener paired=true monitoring_interrupted=true monitoring_last_observed_at=2027-01-15T08:00:00.000Z low_power=false thermal=1 version="))
+        XCTAssertNotNil(launch.range(of: " build=[0-9.]+ build_ref=(unknown|[0-9a-f]{7,40}(-dirty)?) os=[0-9]+\\.[0-9]+\\.[0-9]+$", options: .regularExpression),
+                        "A commit when the build passed one, otherwise unknown")
+        log.launchContext(appState: "private state", protectedDataAvailable: nil, role: "private role", paired: false,
+                          monitoringInterruptedAt: nil, lowPowerMode: true, thermalState: 99)
+        XCTAssertTrue(log.lines.last!.contains("launch_context app_state=unknown protected_data=unknown role=unset paired=false monitoring_interrupted=false low_power=true thermal=unknown"))
+        log.monitoring("started", source: "remote", commandID: id)
+        XCTAssertTrue(log.lines.last!.hasSuffix("monitoring_started source=remote command_id=\(id.uuidString.lowercased())"))
+        log.monitoring("stopped", source: "automatic", reason: "audio_stalled")
+        XCTAssertTrue(log.lines.last!.hasSuffix("monitoring_stopped source=automatic reason=audio_stalled"))
+        log.monitoring("stopped", source: "local", reason: "private reason")
+        XCTAssertTrue(log.lines.last!.hasSuffix("monitoring_stopped source=local"))
+        let count = log.lines.count
+        log.monitoring("exploded", source: "local"); log.monitoring("started", source: "someone")
+        log.monitoringCommand(phase: "private", role: "parent"); log.monitoringCommand(phase: "requested", role: "stranger")
+        XCTAssertEqual(log.lines.count, count, "Unknown values are dropped, never written")
+        log.monitoringCommand(phase: "failed", role: "parent", enabled: true, commandID: id,
+                              error: URLError(.timedOut, userInfo: [NSLocalizedDescriptionKey: "private-description"]))
+        XCTAssertTrue(log.lines.last!.contains("monitoring_command phase=failed role=parent enabled=true command_id=\(id.uuidString.lowercased()) domain=NSURLErrorDomain code=-1001"))
+        XCTAssertFalse(log.export.contains("private"))
+        XCTAssertTrue(DiagnosticLog(directory: directory).lines.contains { $0.contains("monitoring_command phase=failed") }, "The lines are saved")
+    }
+    @MainActor func testLifecycleAndDeviceConditionLinesKeepChangesAndSampleRepeats() {
+        let log = DiagnosticLog(directory: URL(fileURLWithPath: "/dev/null"))
+        for code in [0, 0, 2, 2, 0] { log.record("thermal_state", code: code) }
+        XCTAssertEqual(log.lines.filter { $0.contains("thermal_state") }.map { String($0.split(separator: " ").last!) }, ["code=0", "code=2", "code=0"])
+        for code in [1, 1, 0] { log.record("low_power_mode", code: code) }
+        XCTAssertEqual(log.lines.filter { $0.contains("low_power_mode") }.count, 2)
+        for _ in 0..<5 { log.record("memory_warning") }
+        XCTAssertEqual(log.lines.filter { $0.contains("memory_warning") }.count, 1, "A burst of warnings is one line a minute")
+        log.record("app_terminating")
+        XCTAssertTrue(log.lines.last!.hasSuffix("app_terminating"))
+    }
+
     @MainActor func testLockProbeFailureKeepsErrorCodeWithoutPrivatePaths() {
         let log = DiagnosticLog(directory: URL(fileURLWithPath: "/dev/null"))
         let secret = "/private/lock-probe-path"
@@ -124,6 +165,8 @@ extension DiagnosticsTests {
         }
         XCTAssertEqual(log.lines.filter { $0.contains("live_sound phase=failed") }.count, 1)
         XCTAssertEqual(log.lines.filter { $0.contains("live_sound phase=retrying") }.count, 1)
+        for _ in 0..<10 { log.liveSound(phase: "send_failed", role: "listener", connectionID: id, reason: "frame_too_large") }
+        XCTAssertEqual(log.lines.filter { $0.contains("phase=send_failed") && $0.contains("reason=frame_too_large") }.count, 1)
         log.liveSound(phase: "disconnected", role: "listener", reason: "connection_closed", elapsedMS: 5_800_000)
         XCTAssertTrue(log.lines.last!.contains("elapsed_ms=5800000"), "Long-lived connections must not be reported as one hour")
         log.liveSound(phase: "recovered", role: "listener", connectionID: UUID(), elapsedMS: 100)
@@ -178,7 +221,57 @@ private final class DiagnosticsURLProtocol: URLProtocol, @unchecked Sendable {
     override func stopLoading() {}
 }
 
+private final class RejectionURLProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        // "/worker" answers like the Worker's validator; "/legacy" like a Worker
+        // without rejection codes (before 25 Nov 2026, or rolled back); "/edge"
+        // like a proxy or portal.
+        let path = request.url!.path, worker = !path.hasPrefix("/edge")
+        let headers = worker ? ["x-request-id": "6705ae24-2863-49df-8dc5-5fa15b2d0418", "content-type": "application/json"] : ["content-type": "text/html"]
+        let response = HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: headers)!
+        let body = path.hasPrefix("/worker") ? "{\"error\":\"Invalid alert.\",\"code\":\"alert_invalid\"}"
+            : worker ? "{\"error\":\"Inconsistent alert duration.\"}" : "<html>Bad Request</html>"
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
 final class DiagnosticsTests: XCTestCase {
+    @MainActor func testOnlyTheWorkersOwnAlertRejectionIsTerminal() async throws {
+        let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [RejectionURLProtocol.self]
+        let session = URLSession(configuration: config); defer { session.invalidateAndCancel() }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let log = DiagnosticLog(directory: directory)
+        let credential = DeviceCredential(deviceId: UUID(), secret: "private-credential", role: .listener, registered: true)
+        let alert = CryAlert(episodeId: UUID(), listenerId: credential.deviceId, cryStartedAt: Date(),
+                             durationSeconds: 0, createdAt: Date(), isRepeat: false)
+        do {
+            _ = try await BackendClient(baseURL: URL(string: "https://private-host/worker")!, credential: credential, log: log, session: session).send(alert)
+            XCTFail("Expected a rejection")
+        } catch let rejection as AlertRejection { XCTAssertEqual(rejection.message, "Invalid alert.") }
+        do {
+            _ = try await BackendClient(baseURL: URL(string: "https://private-host/edge")!, credential: credential, log: log, session: session).send(alert)
+            XCTFail("Expected a failure")
+        } catch BackendError.response(400, _) {
+            // Retryable: nothing proves the Worker saw this upload.
+        }
+        // A Worker 400 without the explicit code stays retryable: a deploy or the
+        // next attempt's feature flags may make the same alert acceptable.
+        do {
+            _ = try await BackendClient(baseURL: URL(string: "https://private-host/legacy")!, credential: credential, log: log, session: session).send(alert)
+            XCTFail("Expected a failure")
+        } catch BackendError.response(400, let message) { XCTAssertEqual(message, "Inconsistent alert duration.") }
+        // Other endpoints keep their existing 400 handling.
+        do {
+            try await BackendClient(baseURL: URL(string: "https://private-host/worker")!, credential: credential, log: log, session: session).register()
+            XCTFail("Expected a failure")
+        } catch BackendError.response(400, let message) { XCTAssertEqual(message, "Invalid alert.") }
+    }
     @MainActor func testAlarmCallbackCanDrainOnePendingSnoozeWithoutDrainingTheQueue() async throws {
         guard #available(iOS 26.0, *) else { return }
         let suite = "AlarmAcknowledgementBudgetTests.\(UUID())"

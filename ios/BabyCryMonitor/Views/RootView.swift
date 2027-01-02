@@ -5,6 +5,7 @@ struct RootView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.scenePhase) private var phase
     @State private var tab = HomeTab.monitor
+    @State private var returnedFromBackground = false
     private enum HomeTab { case monitor, activity, devices }
 
     var body: some View {
@@ -37,8 +38,13 @@ struct RootView: View {
         .task { model.setAppActive(phase == .active); await model.foreground() }
         .onChange(of: phase) { _, value in
             model.setAppActive(value == .active)
-            if value == .active { Task { await model.foreground() } }
-            else if value == .background { model.log.record("background") }
+            if value == .active {
+                // Only the Monitor tab says monitoring stopped; no alert asks for the restart.
+                // Control Center, banners and the app switcher only make the app inactive: stay put.
+                if returnedFromBackground, model.role == .listener, model.needsRestart, !model.monitoring { tab = .monitor }
+                returnedFromBackground = false
+                Task { await model.foreground() }
+            } else if value == .background { returnedFromBackground = true; model.log.record("background") }
         }
     }
 
@@ -62,7 +68,7 @@ struct OnboardingView: View {
             Text("Get an alert when loud sound continues beyond the time you choose. Give settling a moment, and stay informed.").foregroundStyle(Palette.muted)
             Panel {
                 Label("Private by design", systemImage: "lock.shield").font(.headline)
-                Text("Audio never leaves the Listener iPhone. Sound-level readings are shared for the live chart, alongside episode timestamps and monitoring status.").font(.subheadline).foregroundStyle(Palette.muted)
+                Text("Audio never leaves the Listener iPhone. Sound-level readings and baby-cry scores are shared for the live chart, alongside episode timestamps and monitoring status.").font(.subheadline).foregroundStyle(Palette.muted)
             }
             Text("Crib Service detects sound only.").font(.headline)
             Text("It cannot detect breathing problems, movement problems, silent distress, medical emergencies, or unsafe sleep conditions.\n\nDo not rely on this app as a substitute for appropriate adult supervision or a medical monitoring device.").font(.subheadline).foregroundStyle(Palette.muted)

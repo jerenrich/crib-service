@@ -24,6 +24,116 @@ final class WatchAlertSetupTests: XCTestCase {
         XCTAssertFalse(setup.inProgress)
     }
 
+    @MainActor func testRetryWithoutSnapshotKeepsConfirmedRegistration() async throws {
+        let setup = WatchAlertSetup()
+        var commands: [WatchCommand] = []
+        setup.sendRegistration = { commands.append($0); return true }
+        _ = try await setup.requestPermission { true }
+        setup.receivedToken("abc")
+        setup.accept(WatchSnapshot(parentMode: true, watchPushRegistered: true))
+        XCTAssertEqual(setup.phase, .registered)
+
+        setup.retryRegistration()
+
+        XCTAssertEqual(commands.map(\.token), ["abc", "abc"])
+        XCTAssertEqual(setup.phase, .registered)
+        XCTAssertFalse(setup.inProgress)
+    }
+
+    @MainActor func testRepeatedTokenCallbackKeepsConfirmedRegistration() async throws {
+        let setup = WatchAlertSetup()
+        var commands: [WatchCommand] = []
+        setup.sendRegistration = { commands.append($0); return true }
+        _ = try await setup.requestPermission { true }
+        setup.receivedToken("abc")
+        setup.accept(WatchSnapshot(parentMode: true, watchPushRegistered: true))
+        XCTAssertEqual(setup.phase, .registered)
+
+        setup.receivedToken("abc")
+
+        XCTAssertEqual(commands.map(\.token), ["abc", "abc"])
+        XCTAssertEqual(setup.phase, .registered)
+        XCTAssertFalse(setup.inProgress)
+    }
+
+    @MainActor func testDifferentTokenNeedsRegistrationConfirmation() async throws {
+        let setup = WatchAlertSetup()
+        var commands: [WatchCommand] = []
+        setup.sendRegistration = { commands.append($0); return true }
+        _ = try await setup.requestPermission { true }
+        setup.receivedToken("abc")
+        setup.accept(WatchSnapshot(parentMode: true, watchPushRegistered: true))
+        XCTAssertEqual(setup.phase, .registered)
+
+        setup.receivedToken("new")
+
+        XCTAssertEqual(commands.map(\.token), ["abc", "new"])
+        XCTAssertEqual(setup.phase, .syncing)
+        XCTAssertTrue(setup.inProgress)
+    }
+
+    @MainActor func testLegacySnapshotCannotConfirmReplacementToken() {
+        let setup = WatchAlertSetup()
+        setup.sendRegistration = { _ in true }
+        setup.updateAuthorization(true)
+        setup.receivedToken("abc")
+        setup.accept(WatchSnapshot(parentMode: true, watchPushRegistered: true))
+        XCTAssertEqual(setup.phase, .registered)
+
+        setup.receivedToken("new")
+        setup.accept(WatchSnapshot(parentMode: true, watchPushRegistered: true))
+        XCTAssertEqual(setup.phase, .syncing)
+    }
+
+    @MainActor func testMessageWithoutHashKeepsConfirmedTokenRegistered() {
+        let setup = WatchAlertSetup()
+        setup.sendRegistration = { _ in true }
+        setup.updateAuthorization(true)
+        setup.receivedToken("abc")
+        var snapshot = WatchSnapshot(parentMode: true, watchPushRegistered: true)
+        setup.accept(snapshot)
+        XCTAssertEqual(setup.phase, .registered)
+
+        snapshot.message = "Alerts resumed."
+        setup.accept(snapshot)
+        XCTAssertEqual(setup.phase, .registered, "A message about something else must not undo a confirmed registration")
+
+        setup.receivedToken("new")
+        snapshot.message = "Watch sync pending."
+        setup.accept(snapshot)
+        XCTAssertEqual(setup.phase, .blocked)
+        XCTAssertEqual(setup.detail, snapshot.message)
+    }
+
+    @MainActor func testOnlyMatchingPreviousOrReplacementHashConfirmsCurrentToken() {
+        let setup = WatchAlertSetup()
+        setup.sendRegistration = { _ in true }
+        setup.updateAuthorization(true)
+        let firstHash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        let replacementHash = "11507a0e2f5e69d5dfa40a62a1bd7b6ee57e6bcd85c67c9b8431b36fff21c437"
+        var snapshot = WatchSnapshot(parentMode: true, watchPushRegistered: true, watchPushTokenHash: firstHash)
+        setup.receivedToken("abc")
+        setup.accept(snapshot)
+        XCTAssertEqual(setup.phase, .registered)
+
+        setup.receivedToken("new")
+        setup.accept(snapshot)
+        XCTAssertEqual(setup.phase, .syncing)
+        snapshot.message = "Watch sync pending."
+        setup.accept(snapshot)
+        XCTAssertEqual(setup.phase, .blocked)
+        XCTAssertEqual(setup.detail, snapshot.message)
+
+        snapshot.message = nil
+        snapshot.watchPushTokenHash = replacementHash
+        snapshot.watchPushRegistered = false
+        setup.accept(snapshot)
+        XCTAssertEqual(setup.phase, .blocked)
+        snapshot.watchPushRegistered = true
+        setup.accept(snapshot)
+        XCTAssertEqual(setup.phase, .registered)
+    }
+
     @MainActor func testTokenBeforeSessionActivationIsRetriedWithOriginalCommand() async throws {
         let setup = WatchAlertSetup()
         var activated = false

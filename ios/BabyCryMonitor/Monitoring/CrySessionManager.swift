@@ -6,7 +6,7 @@ public struct CrySessionManager: Sendable {
     public private(set) var snapshot: SessionSnapshot
     public private(set) var detector = CryDetector()
     private(set) var confidenceDetector = CryConfidenceDetector()
-    enum AlertTrigger { case volume, classifier }
+    enum AlertTrigger { case volume, classifier, classifierTotal }
     private(set) var lastAlertTrigger: AlertTrigger?
     var latestClassifierInputAt: Date? { confidenceDetector.latestInputAt }
     public var state: CryState {
@@ -24,6 +24,9 @@ public struct CrySessionManager: Sendable {
         guard !sources.isEmpty, sources.allSatisfy({ $0.1 != nil }) else { return nil }
         return sources.compactMap { $0.1 }.max()
     }
+    /// After the Worker rejects an episode's alert, a still-crying episode may queue
+    /// a fresh one (new event ID and timing) at most this often.
+    static let rejectedAlertRetryInterval: TimeInterval = 60
     private let clock: any ClockProviding
     private var lastVolumeInputAt: Date?
     public init(snapshot: SessionSnapshot = SessionSnapshot(), clock: any ClockProviding = SystemClock()) {
@@ -60,6 +63,7 @@ public struct CrySessionManager: Sendable {
     @discardableResult public mutating func consume(_ sample: AudioLevelSample, listenerId: UUID) -> [CryAlert] {
         if let last = snapshot.lastObservedAt, sample.timestamp <= last { return [] }
         guard detector.accepts(sample) else { return [] }
+        confidenceDetector.episodeAlerted = snapshot.current?.alertQueuedAt != nil
         confidenceDetector.advance(to: sample.timestamp, configuration: snapshot.configuration)
         // A gap in delivered RMS levels invalidates volume confirmation, not
         // independently observed classifier audio or its shared alert episode.
@@ -83,6 +87,7 @@ public struct CrySessionManager: Sendable {
 
     @discardableResult mutating func consumeClassification(_ event: SoundClassificationEvent, at now: Date,
                                                           listenerId: UUID) -> [CryAlert] {
+        confidenceDetector.episodeAlerted = snapshot.current?.alertQueuedAt != nil
         confidenceDetector.consume(event, at: now, configuration: snapshot.configuration)
         if let inputAt = confidenceDetector.latestInputAt { recordDetection(at: min(inputAt, now)) }
         expireVolume(at: now)
@@ -129,19 +134,27 @@ public struct CrySessionManager: Sendable {
             }
         }
         let volumeReady = volumeIsLoud && detector.canAlert(at: now, configuration: snapshot.configuration)
-        let classifierReady = confidenceDetector.canAlert(at: now, configuration: snapshot.configuration)
+        let classifierRule = confidenceDetector.alertRule(at: now, configuration: snapshot.configuration)
         // Once sustained quiet reaches reset, the episode above has already ended.
         // Defer a due alert during a quiet gap until sound resumes. If the gap
         // becomes a full reset, a baby that settled before the threshold sends none.
         // The server repeats until acknowledgement or a confirmed quiet reset.
         var alerts: [CryAlert] = []
-        if episode.alertQueuedAt == nil && (volumeReady || classifierReady) {
-            let alert = CryAlert(episodeId: episode.id, listenerId: listenerId, cryStartedAt: episode.startedAt,
-                                 durationSeconds: max(snapshot.configuration.alertDuration, episode.duration(at: now)),
+        let rejectionSettled = episode.alertRejectedAt.map { now.timeIntervalSince($0) >= Self.rejectedAlertRetryInterval } ?? true
+        if episode.alertQueuedAt == nil && rejectionSettled && (volumeReady || classifierRule != nil) {
+            // Report the window the gate verified: at least the configured threshold
+            // ending now. The detector's onset (the latest sustained run) can be later
+            // than that window's start, which would understate crying in the
+            // notification. durationSeconds must equal createdAt - cryStartedAt: the
+            // server checks that relation.
+            let cryStartedAt = min(episode.startedAt, now.addingTimeInterval(-snapshot.configuration.alertDuration))
+            let alert = CryAlert(episodeId: episode.id, listenerId: listenerId, cryStartedAt: cryStartedAt,
+                                 durationSeconds: now.timeIntervalSince(cryStartedAt),
                                  createdAt: now, isRepeat: false)
             episode.alertQueuedAt = now
             episode.lastAlertQueuedAt = now
-            lastAlertTrigger = volumeReady ? .volume : .classifier
+            confidenceDetector.episodeDidAlert()
+            lastAlertTrigger = volumeReady ? .volume : classifierRule == .runningTotal ? .classifierTotal : .classifier
             snapshot.pending.append(PendingAlert(alert: alert)); alerts.append(alert)
         }
         snapshot.current = episode
@@ -176,6 +189,7 @@ public struct CrySessionManager: Sendable {
             snapshot.history.insert(episode, at: 0)
             snapshot.history = Array(snapshot.history.prefix(100))
             snapshot.current = nil
+            if episode.alertQueuedAt != nil { confidenceDetector.alertedEpisodeEnded() }
         }
     }
     public mutating func suspend() {
@@ -189,6 +203,7 @@ public struct CrySessionManager: Sendable {
             if snapshot.current?.id == item.alert.episodeId { snapshot.current?.alertSentAt = date }
             if let index = snapshot.history.firstIndex(where: { $0.id == item.alert.episodeId }) { snapshot.history[index].alertSentAt = date }
         }
+        snapshot.lastAlertDeliveredAt = max(snapshot.lastAlertDeliveredAt ?? date, date)
         snapshot.pending.removeAll { $0.id == id }
     }
     public mutating func failed(_ id: UUID, at date: Date) {
@@ -203,7 +218,11 @@ public struct CrySessionManager: Sendable {
         }
         return changed
     }
+    /// The server accepted the alert and then retired it (acknowledged or settled).
     public mutating func acknowledged(_ id: UUID) {
+        guard snapshot.pending.contains(where: { $0.id == id }) else { return }
+        let now = clock.now
+        snapshot.lastAlertDeliveredAt = max(snapshot.lastAlertDeliveredAt ?? now, now)
         snapshot.pending.removeAll { $0.id == id }
     }
     public mutating func permanentlyFailed(_ id: UUID, at date: Date) {
@@ -211,6 +230,15 @@ public struct CrySessionManager: Sendable {
         snapshot.failedAlerts.insert(FailedAlert(alert: item.alert, failedAt: date), at: 0)
         snapshot.failedAlerts = Array(snapshot.failedAlerts.prefix(100))
         snapshot.pending.removeAll { $0.id == id }
+    }
+    /// The Worker rejected the alert as invalid and stored nothing, so it sends no
+    /// reminders. Retire it, and let a still-crying episode queue a fresh alert
+    /// after `rejectedAlertRetryInterval` instead of staying silent until it ends.
+    public mutating func rejected(_ id: UUID, at date: Date) {
+        guard let item = snapshot.pending.first(where: { $0.id == id }) else { return }
+        permanentlyFailed(id, at: date)
+        guard !item.alert.isRepeat, item.alert.isTest != true, snapshot.current?.id == item.alert.episodeId else { return }
+        snapshot.current?.alertQueuedAt = nil; snapshot.current?.alertRejectedAt = date
     }
 }
 private extension PendingAlert { var id: UUID { alert.eventId } }

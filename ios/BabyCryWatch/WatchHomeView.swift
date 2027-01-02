@@ -15,13 +15,21 @@ struct WatchHomeView: View {
                         if let alert = model.alert { alertCard(alert, now: context.date) }
                         else { nurseryCard(now: context.date) }
                         if model.acknowledgementPending {
-                            Text("Acknowledgement queued for iPhone. The snooze starts when it syncs.").font(.caption2).foregroundStyle(.orange)
+                            Text("Waiting to sync with iPhone. Other devices may keep alerting until then. A snooze counts from your tap.").font(.caption2).foregroundStyle(.orange)
                         }
                         if let until = model.snapshot.alertsMutedUntil, until > context.date {
                             VStack(spacing: 4) {
                                 Text("Alerts resume in")
                                 Text(timerInterval: context.date...until, countsDown: true).monospacedDigit()
                                 Button("Resume alerts") { model.resumeAlerts() }.disabled(model.refreshing)
+                                Text("Snooze from now for").padding(.top, 6)
+                                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
+                                    ForEach(MonitoringConfiguration.snoozeExtensions, id: \.self) { length in
+                                        Button("\(Int(length / 60)) min") { model.extendSnooze(by: length) }
+                                            .buttonStyle(.borderedProminent).tint(.orange).foregroundStyle(.black)
+                                            .accessibilityLabel("Snooze for \(Int(length / 60)) minutes from now")
+                                    }
+                                }.font(.footnote.weight(.semibold)).disabled(model.refreshing)
                             }.font(.caption2).foregroundStyle(.secondary)
                         }
                         NavigationLink { WatchSetupView() } label: {
@@ -111,7 +119,7 @@ struct WatchHomeView: View {
             Text(alert.isTest ? "A test from your Listener." : alert.isDisconnected ? ConnectionLossCopy.body(silentFor: alert.duration) : alert.isDetectionPause ? DetectionPauseCopy.body : alert.isMonitoringFailure ? "The nursery iPhone stopped listening unexpectedly. Tap Start on it." : "Crying-like sound continued for \(duration(alert.duration)).").font(.footnote).multilineTextAlignment(.center)
             Text("Sent \(alert.createdAt.formatted(date: .omitted, time: .shortened))").font(.caption2).foregroundStyle(.secondary)
             if !alert.isRecent(at: now) { Text("Earlier alert · Check current nursery status.").font(.caption2).foregroundStyle(.orange) }
-            if !alert.isTest { Text("Tap Snooze to pause crying and connection-loss alerts for \(duration(model.snapshot.snoozeDuration ?? 60)).").font(.caption2).foregroundStyle(.secondary) }
+            if !alert.isTest { Text("Tap Snooze to pause crying and connection-loss alerts for \(duration(model.snapshot.snoozeDuration ?? MonitoringConfiguration.defaultSnoozeDuration)).").font(.caption2).foregroundStyle(.secondary) }
         }.padding(.vertical, 8)
     }
     private func stateTitle(online: Bool, now: Date) -> String {

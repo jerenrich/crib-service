@@ -6,6 +6,7 @@ import SwiftUI
     init() {
         let model = AppModel()
         _model = State(initialValue: model)
+        AppDelegate.log = model.log
         // Registration must finish during launch, before a background task can arrive.
         BackgroundRefreshController.shared.register(isParent: { [weak model] in model?.role == .parent })
     }

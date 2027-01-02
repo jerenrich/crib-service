@@ -7,6 +7,8 @@ enum Palette {
     static let mint = Color(red: 0.55, green: 0.86, blue: 0.76)
     static let muted = Color(red: 0.64, green: 0.73, blue: 0.79)
     static let amber = Color(red: 1, green: 0.75, blue: 0.44)
+    /// The classifier's baby-cry score, apart from the lavender sound level.
+    static let rose = Color(red: 0.933, green: 0.561, blue: 0.69)
 }
 func durationText(_ seconds: Double) -> String {
     let value = max(0, Int(seconds)); return String(format: "%02d:%02d", value / 60, value % 60)
@@ -69,13 +71,13 @@ struct SteppedSlider: View {
     var identifier: String
     let commit: (Double) async -> Void
     @State private var draft: Int?
-    @State private var saving: Int?
+    @State private var saving = SliderSaveTracker()
     @State private var editing = false
 
     private var nearest: Int {
         stops.indices.min { abs(stops[$0] - value) < abs(stops[$1] - value) } ?? 0
     }
-    private var shownIndex: Int? { draft ?? saving }
+    private var shownIndex: Int? { draft ?? saving.index }
     private var shown: Double { shownIndex.map { stops[$0] } ?? value }
 
     var body: some View {
@@ -111,10 +113,25 @@ struct SteppedSlider: View {
         let chosen = stops[draft]
         self.draft = nil
         guard chosen != value else { return }
-        saving = draft
+        saving.begin(draft)
         Task {
             await commit(chosen)
-            if saving == draft { saving = nil }
+            saving.end()
         }
+    }
+}
+
+/// The stop a slider shows while saves run: the latest choice, until every save
+/// has finished. An earlier save finishing, or a later one returning at once
+/// because a running save will apply it, cannot snap the thumb back.
+struct SliderSaveTracker {
+    private(set) var index: Int?
+    private var running = 0
+    mutating func begin(_ index: Int) {
+        running += 1; self.index = index
+    }
+    mutating func end() {
+        running = max(running - 1, 0)
+        if running == 0 { index = nil }
     }
 }

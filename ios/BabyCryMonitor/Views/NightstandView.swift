@@ -17,9 +17,47 @@ struct NightstandView: View {
     @State private var confirmStopMicrophone = false
     @State private var nightDimmed = false
     @State private var soundsPresented = false
+    @State private var caregiversPresented = false
     @State private var lastInteraction = Date()
-    @ScaledMetric(relativeTo: .caption) private var chartHeader: CGFloat = 40
-    private var ringSize: CGFloat { listener ? 200 : hasTwoCaregivers ? 96 : 112 }
+    /// Everything on the Parent screen except the sound panel, at standard text
+    /// size, with room for two-line status text. An iPhone SE keeps the 84 pt panel.
+    @ScaledMetric(relativeTo: .body) private var parentReservedHeight: CGFloat = 514
+    @ScaledMetric(relativeTo: .body) private var parentReservedHeightTwoCaregivers: CGFloat = 590
+    /// The restart notice above Start (`RestartGateNotice`), with its spacing.
+    @ScaledMetric(relativeTo: .body) private var restartGateNoticeHeight: CGFloat = 104
+    /// The battery notice above Start (`PowerGateNotice`), with its spacing:
+    /// up to three lines of text.
+    @ScaledMetric(relativeTo: .body) private var powerGateNoticeHeight: CGFloat = 96
+    /// What the sound panel gives up for the longer snoozes (`LongerSnoozeButtons`).
+    /// They need 88 pt with their spacing; the rest comes from the spare room in
+    /// `parentReservedHeight`.
+    @ScaledMetric(relativeTo: .body) private var longerSnoozeHeight: CGFloat = 64
+    /// The red warnings under the Parent's header, with their spacing. Measured,
+    /// because their text runs from two lines to several.
+    @State private var parentWarningsHeight: CGFloat = 0
+    /// Everything on the Listener screen except the status ring, at standard text
+    /// size, with an 84 pt sound panel and the regular 14 pt spacing.
+    @ScaledMetric(relativeTo: .body) private var listenerReservedHeight: CGFloat = 443
+    @State private var listenerHeight: CGFloat = .infinity
+    private var ringSize: CGFloat { listener ? listenerRingSize : hasTwoCaregivers ? 96 : 112 }
+    /// A short screen, such as an iPhone SE, tightens the spacing and then shrinks
+    /// the ring so the live chart keeps its room. Like the Parent's panel, this
+    /// follows the screen size, not the content.
+    /// The battery notice takes room from the ring, so Start stays on screen.
+    /// Where even the smallest ring leaves no room for it, as on an iPhone SE,
+    /// a one-line notice takes the activity summary's place instead.
+    private var listenerCompactPowerNotice: Bool {
+        powerGate != nil && listenerHeight < listenerReservedHeight + powerGateNoticeHeight + 140 - 7 * 4
+    }
+    private var listenerReserved: CGFloat {
+        listenerReservedHeight + (powerGate != nil && !listenerCompactPowerNotice ? powerGateNoticeHeight : 0)
+    }
+    private var listenerShort: Bool { listenerHeight < listenerReserved + 200 }
+    private var listenerSpacing: CGFloat { listenerShort ? 10 : 14 }
+    private var listenerRingSize: CGFloat {
+        guard listenerShort else { return 200 }
+        return min(200, max(140, listenerHeight - listenerReserved + 7 * 4))
+    }
     private var hasTwoCaregivers: Bool { model.caregiverDuty?.caregivers.count == 2 }
 
 
@@ -48,6 +86,35 @@ struct NightstandView: View {
     }
     private var parentStartUnavailable: Bool { !listener && model.paired && !monitoringActive && !model.canStartMonitoringRemotely && model.pendingMonitoringCommand == nil }
     private var busy: Bool { listener ? model.starting : model.requestingMonitoring || model.pendingMonitoringCommand != nil }
+    /// The restart notice shows whenever the Listener's restart is inside the
+    /// gate window, monitoring or not, so Start, Pause and a pending command
+    /// never move the chart. Only an unlock, or the window opening, does.
+    private var parentRestartNotice: Date? {
+        guard !listener, model.paired else { return nil }
+        return model.restartGate(at: model.now)
+    }
+    /// Near the Listener's restart the Parent's Start is a hold. Only where
+    /// Start itself would be offered.
+    private var parentRestartGate: Date? {
+        guard !monitoringActive, !busy, !parentStartUnavailable,
+              model.activeAlert == nil, snoozedUntil == nil,
+              ![.connectionLost, .unavailable].contains(model.parentMonitoringDisplayState) else { return nil }
+        return parentRestartNotice
+    }
+    /// Like the restart notice, the Parent's battery notice shows whenever the
+    /// Listener is short of battery, monitoring or not, so Start and Pause
+    /// never move the chart. Plugging in, or a charge that will last, lifts it.
+    private var parentPowerNotice: ListenerPowerReadiness? {
+        guard !listener, model.paired else { return nil }
+        return model.powerGate(at: model.now)
+    }
+    /// The battery gate, on both phones, wherever Start itself would be offered.
+    private var powerGate: ListenerPowerReadiness? {
+        guard model.paired, !monitoringActive, !busy, !parentStartUnavailable,
+              model.activeAlert == nil, snoozedUntil == nil,
+              listener || ![.connectionLost, .unavailable].contains(model.parentMonitoringDisplayState) else { return nil }
+        return model.powerGate(at: model.now)
+    }
     private var currentState: CryState? { listener ? model.state : soundLive ? frame?.state : nil }
     private var listenerAlertFailed: Bool {
         model.snapshot.current.map { model.snapshot.alertStatus(for: $0) == .failed } == true
@@ -56,6 +123,17 @@ struct NightstandView: View {
         guard let until = model.alertStatus?.alertsMutedUntil, until > model.now else { return nil }
         return until
     }
+    /// The fraction left of the whole snooze, including any longer one chosen since.
+    private func snoozeRemaining(until: Date, at date: Date) -> Double {
+        let total = model.alertStatus?.alertsMutedAt.map { until.timeIntervalSince($0) } ?? model.configuration.snoozeDuration
+        return max(0, until.timeIntervalSince(date)) / max(1, total)
+    }
+    /// No alert asks for the restart, so the Stopped hero must stay on the main screen.
+    private var listenerNeedsRestart: Bool { listener && model.needsRestart && !model.monitoring }
+    /// The status circle offers Resume only while a restart isn't needed: there
+    /// it would read "Stopped · Resume" and resume alerts, not monitoring.
+    /// Resume alerts stays in the Details sheet.
+    private var circleSnoozedUntil: Date? { listenerNeedsRestart ? nil : snoozedUntil }
 
     // MARK: Status
 
@@ -83,9 +161,26 @@ struct NightstandView: View {
         var timer: TimeInterval?
         /// Appends a live countdown to the detail line.
         var resumesAt: Date?
+        /// Short status inside the Parent's ring, such as how long Standby has lasted.
+        var ringTitle: String?
+        var ringDetail: String?
     }
 
     private var hero: Hero { hero(at: model.now) }
+
+    /// "since 07:58" from the shared timeline, "13+ hours" when the start is older
+    /// than the fetched history, or nothing until a current page confirms it.
+    private var standbySinceText: String? {
+        guard model.standbyStartIsCurrent else { return nil }
+        switch model.timelineStandbyStart {
+        case .at(let serverDate):
+            return "since " + serverDate.addingTimeInterval(-model.timelineClockOffset).formatted(date: .omitted, time: .shortened)
+        case .before(let serverDate):
+            let hours = Int(model.now.timeIntervalSince(serverDate.addingTimeInterval(-model.timelineClockOffset)) / 3600)
+            return hours >= 1 ? "\(hours)+ hours" : nil
+        case nil: return nil
+        }
+    }
 
     private func hero(at date: Date) -> Hero { listener ? listenerHero(at: date) : parentHero(at: date) }
 
@@ -118,7 +213,7 @@ struct NightstandView: View {
         default: break
         }
         if let until = snoozedUntil {
-            let remaining = max(0, until.timeIntervalSince(date)) / max(1, model.configuration.snoozeDuration)
+            let remaining = snoozeRemaining(until: until, at: date)
             let actor = (model.alertStatus?.snoozedBy).flatMap { id in
                 id == model.alertStatus?.listenerId ? "Nursery iPhone" : model.caregiverDuty?.caregivers.first { $0.id == id }?.name
             }
@@ -128,7 +223,8 @@ struct NightstandView: View {
             return Hero(title: "Detection paused", detail: "Another sound is playing on the nursery iPhone.", tone: .caution, ring: .dashed, icon: "speaker.wave.2")
         }
         if standby {
-            return Hero(title: "Standby", detail: "Microphone active · Detection paused", tone: .inactive, icon: "pause.circle")
+            return Hero(title: "Standby", detail: "Microphone on · Cry alerts off", tone: .inactive, icon: "pause.circle",
+                        ringTitle: "Paused", ringDetail: standbySinceText)
         }
         if model.parentMonitoringDisplayState == .stopped {
             return Hero(title: "Stopped", detail: "Monitoring is off on the nursery iPhone.", tone: .inactive, icon: "stop.circle")
@@ -163,18 +259,20 @@ struct NightstandView: View {
         if !model.paired && !model.monitoring {
             return Hero(title: "Not paired", detail: "Pair with the Parent iPhone to begin.", tone: .inactive, icon: "link")
         }
+        // A snooze must not hide that monitoring stopped.
+        if listenerNeedsRestart {
+            return Hero(title: "Stopped", detail: "Check the microphone before relying on alerts.", tone: .caution, icon: "mic.slash")
+        }
         if let until = snoozedUntil {
-            let remaining = max(0, until.timeIntervalSince(date)) / max(1, model.configuration.snoozeDuration)
+            let remaining = snoozeRemaining(until: until, at: date)
             return Hero(title: "Alerts snoozed", detail: "Resumes in", tone: .caution,
                         ring: .progress(min(1, remaining)), icon: "bell.slash", resumesAt: until)
         }
         if standby {
-            return Hero(title: "Standby", detail: "Microphone active · Detection paused", tone: .inactive, icon: "pause.circle")
+            return Hero(title: "Standby", detail: "Microphone on · Cry alerts off", tone: .inactive, icon: "pause.circle")
         }
         if !model.monitoring {
-            return model.needsRestart
-                ? Hero(title: "Stopped", detail: "Check the microphone before relying on alerts.", tone: .caution, icon: "mic.slash")
-                : Hero(title: "Stopped", detail: "Ready when you are", tone: .inactive, icon: "mic.slash")
+            return Hero(title: "Stopped", detail: "Ready when you are", tone: .inactive, icon: "mic.slash")
         }
         if model.paired, model.connectivity.checked, !model.connectivity.available {
             return Hero(title: "Internet unavailable", detail: "Alerts can't be delivered right now.", tone: .caution, ring: .dashed, icon: "wifi.slash")
@@ -220,7 +318,7 @@ struct NightstandView: View {
     /// With Keep screen awake on, the Parent dims after a minute untouched. Alerts and problems brighten it.
     private var parentCanDim: Bool {
         !listener && model.keepScreenAwake && (hero.tone == .calm || hero.tone == .inactive) && model.activeAlert == nil
-            && !pairing && !settingsPresented && !detailsPresented && !timing && !testConfigurationPresented && !soundsPresented
+            && !pairing && !settingsPresented && !detailsPresented && !timing && !testConfigurationPresented && !soundsPresented && !caregiversPresented
     }
 
     private func setNightDimmed(_ value: Bool) {
@@ -258,7 +356,8 @@ struct NightstandView: View {
         if listener { for event in model.snapshot.timelineEvents { byID[event.id] = event } }
         let events = byID.values.filter { $0.occurredAt >= start && $0.occurredAt <= end }
         let episodes = Set(events.filter { $0.category == .crying }.compactMap(\.episodeID)).count
-        let alerts = events.filter { $0.kind == "alert" }.count
+        // A rejected upload notified nobody, so it is not counted as an alert.
+        let alerts = events.filter { $0.kind == "alert" && !$0.isServerRejection }.count
         let gaps = events.filter { $0.kind == "heartbeat_missing" }.count
         func count(_ value: Int, _ noun: String) -> String { "\(value) \(noun)\(value == 1 ? "" : "s")" }
         var parts = [episodes == 0 ? "No sound episodes" : count(episodes, "sound episode")]
@@ -293,21 +392,32 @@ struct NightstandView: View {
     var body: some View {
         Group {
             if !listener {
-                ViewThatFits(in: .vertical) {
-                    compactParentContents
-                    ScrollView { compactParentContents }
+                GeometryReader { geometry in
+                    let panel = parentSoundPanelHeight(available: geometry.size.height)
+                    ViewThatFits(in: .vertical) {
+                        compactParentContents(soundPanelHeight: panel)
+                        // On a short screen the longer snoozes take the timing row's place,
+                        // so Pause stays above the tab bar. Settings still has the timing.
+                        if snoozedUntil != nil {
+                            compactParentContents(soundPanelHeight: panel, showsTiming: false)
+                            compactParentContents(soundPanelHeight: 60, showsTiming: false)
+                        }
+                        ScrollView { compactParentContents(soundPanelHeight: panel) }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             } else if typeSize.isAccessibilitySize {
                 // Large accessibility text needs its full reading height.
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         header
+                        registrationWarning
                         timedHero
                         activitySummary
                         chips
-                        soundPanel.frame(height: 100 + chartHeader)
+                        soundPanel(chartHeight: 100)
                         NurserySoundButton { soundsPresented = true }
+                        if let power = powerGate { PowerGateNotice(readiness: power, listener: true) }
                         actions
                         disclaimer
                     }
@@ -315,18 +425,14 @@ struct NightstandView: View {
                     .padding(.vertical, 8)
                 }
             } else {
-                VStack(spacing: 14) {
-                    header
-                    timedHero.padding(.top, 4)
-                    activitySummary.padding(.top, -10)
-                    chips
-                    soundPanel.frame(minHeight: 60, maxHeight: .infinity)
-                    NurserySoundButton { soundsPresented = true }
-                    actions
-                    disclaimer
+                // Larger text can still overflow; then the screen scrolls
+                // instead of pushing the header under the status bar.
+                ViewThatFits(in: .vertical) {
+                    listenerContents
+                    ScrollView { listenerContents }
                 }
-                .padding(.horizontal, 20)
-                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { listenerHeight = $0 }
             }
         }
         .background {
@@ -341,14 +447,21 @@ struct NightstandView: View {
             if parentCanDim && !nightDimmed && now.timeIntervalSince(lastInteraction) >= nightDimDelay { setNightDimmed(true) }
         }
         .onChange(of: parentCanDim) { _, canDim in if !canDim { setNightDimmed(false) } }
-        .onChange(of: scenePhase) { _, phase in if phase == .active { lastInteraction = Date() } }
+        // The ring's "since" time comes from the timeline; fetch it when Standby begins.
+        .onChange(of: standby) { _, now in if now && !listener { Task { await model.refreshStandbyStart() } } }
+        .onChange(of: scenePhase) { _, phase in
+            guard phase == .active else { return }
+            lastInteraction = Date()
+            if !listener { Task { await model.refreshStandbyStart() } }
+        }
         .fullScreenCover(isPresented: $nightDimmed) { nightDimOverlay }
         .task {
             // Activity is otherwise loaded only on its own tab; the Listener uses its local history.
             guard !listener else { return }
+            await model.refreshStandbyStart()
             while !Task.isCancelled {
-                await model.refreshTimeline()
                 do { try await Task.sleep(for: .seconds(300)) } catch { break }
+                await model.refreshTimeline()
             }
         }
         .alert("Stop microphone?", isPresented: $confirmStopMicrophone) {
@@ -358,6 +471,21 @@ struct NightstandView: View {
             Text("This turns off the nursery microphone. To resume monitoring, you may need to reopen the app on this iPhone. Leave it in Standby to resume from the Parent.")
         }
         .sheet(isPresented: $testConfigurationPresented) { AlertTestView() }
+        // Owned here, not by the duty row, so a status refresh that briefly drops
+        // the caregiver list cannot tear the sheet down mid-change.
+        .sheet(isPresented: $caregiversPresented) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Caregivers").font(.headline)
+                    if model.caregiverDuty?.secondary != nil { CaregiverDutyCard() }
+                    else { Text("Caregiver roles are unavailable right now. Check the connection and try again.").font(.subheadline).foregroundStyle(Palette.muted) }
+                }
+                .padding(20)
+            }
+            .presentationDetents([.medium, .large])
+            .presentationBackground(Palette.background)
+            .preferredColorScheme(.dark)
+        }
         .sheet(isPresented: $timing) { AlertTimingView() }
         .sheet(isPresented: $pairing) { PairingView() }
         .sheet(isPresented: $settingsPresented) { SettingsView() }
@@ -369,22 +497,93 @@ struct NightstandView: View {
         .sheet(isPresented: $detailsPresented) { detailsSheet }
     }
 
+    /// The live chart takes the height the rest of the Parent screen leaves free.
+    /// It follows the screen size rather than the content, so the chart keeps
+    /// its place while the status text above it changes.
+    private func parentSoundPanelHeight(available: CGFloat) -> CGFloat {
+        let reserved = (hasTwoCaregivers ? parentReservedHeightTwoCaregivers : parentReservedHeight) + (parentRestartNotice != nil ? restartGateNoticeHeight : 0) + (parentPowerNotice != nil ? powerGateNoticeHeight : 0)
+            + (parentHasWarnings ? parentWarningsHeight : 0) + (snoozedUntil != nil ? longerSnoozeHeight : 0)
+        return min(260, max(hasTwoCaregivers ? 80 : 84, available - reserved))
+    }
+
+    private var listenerContents: some View {
+        VStack(spacing: listenerSpacing) {
+            header
+            registrationWarning
+            timedHero.padding(.top, listenerShort ? 0 : 4)
+            Group {
+                if listenerCompactPowerNotice, let power = powerGate { PowerGateLine(readiness: power) } else { activitySummary }
+            }
+            .padding(.top, -listenerSpacing + 4)
+            chips
+            soundPanel().frame(minHeight: 60, maxHeight: .infinity)
+            NurserySoundButton { soundsPresented = true }
+            if let power = powerGate, !listenerCompactPowerNotice { PowerGateNotice(readiness: power, listener: true) }
+            actions
+            disclaimer
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 8)
+    }
+
     /// Keep the Parent's essential controls near the top. On short screens and
     /// with larger text, the same content can scroll rather than being clipped.
-    private var compactParentContents: some View {
+    /// Start and Pause stay in the bottom action row in every layout, so they
+    /// are always in the same place and always labeled.
+    private func compactParentContents(soundPanelHeight: CGFloat, showsTiming: Bool = true) -> some View {
         VStack(spacing: 8) {
             header
+            if parentHasWarnings {
+                VStack(spacing: 8) {
+                    wakeWarning
+                    registrationWarning
+                }
+                .onGeometryChange(for: CGFloat.self) { $0.size.height + 8 } action: { parentWarningsHeight = $0 }
+            }
             timedHero
-            soundPanel.frame(height: hasTwoCaregivers ? 80 : 84)
-            if hasTwoCaregivers { CaregiverDutyCard() }
-            timingSummary
+            if let until = snoozedUntil { LongerSnoozeButtons(until: until).padding(.vertical, 2) }
+            soundPanel().frame(height: soundPanelHeight)
+                .accessibilityElement(children: .contain).accessibilityIdentifier("nightstandSoundPanel")
+            if hasTwoCaregivers { CaregiverDutyRow { caregiversPresented = true } }
+            if showsTiming { timingSummary }
             NurserySoundButton { soundsPresented = true }
-            if !hasTwoCaregivers || needsConnectionRecovery || parentStartUnavailable || !model.paired { actions }
+            if let restart = parentRestartNotice { RestartGateNotice(restartAt: restart, now: model.now, monitoring: monitoringActive) }
+            if let power = parentPowerNotice { PowerGateNotice(readiness: power, listener: false, monitoring: monitoringActive) }
+            actions
             if !hasTwoCaregivers { disclaimer }
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .top)
+    }
+
+    private var parentHasWarnings: Bool {
+        !model.notifications.wakeProblems.isEmpty || model.parentPhoneRegistrationWarning != nil
+    }
+
+    /// Shown when this iPhone's own settings would keep a crying alert silent.
+    @ViewBuilder private var wakeWarning: some View {
+        let problems = model.notifications.wakeProblems
+        if !problems.isEmpty { warningBanner("Alerts may not wake you", systemImage: "bell.slash.fill", lines: problems) }
+    }
+
+    /// Shown on both iPhones while the server cannot push to the Parent iPhone.
+    @ViewBuilder private var registrationWarning: some View {
+        if let warning = model.parentPhoneRegistrationWarning {
+            warningBanner(AppModel.parentPhoneRegistrationTitle, systemImage: "iphone.slash", lines: [warning])
+        }
+    }
+
+    private func warningBanner(_ title: String, systemImage: String, lines: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label(title, systemImage: systemImage).font(.headline)
+            ForEach(lines, id: \.self) { Text($0).font(.footnote) }
+        }
+        .foregroundStyle(.white)
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.red.opacity(0.85), in: RoundedRectangle(cornerRadius: 12))
+        .accessibilityElement(children: .combine)
     }
 
     private var timingSummary: some View {
@@ -414,12 +613,6 @@ struct NightstandView: View {
             Label(listener ? "Nursery iPhone" : "Parent iPhone", systemImage: listener ? "mic" : "bell")
                 .font(.subheadline).foregroundStyle(Palette.muted)
             Spacer(minLength: 8)
-            if !listener && hasTwoCaregivers && !parentStartUnavailable && model.paired {
-                Button(action: toggleMonitoring) {
-                    Image(systemName: monitoringActive ? "pause.fill" : "play.fill").frame(width: 44, height: 44)
-                }.disabled(busy || model.managingDevice)
-                    .accessibilityLabel(controlTitle).accessibilityIdentifier("nightstandMonitoringControl")
-            }
             Button { detailsPresented = true } label: {
                 Label("Details", systemImage: "info.circle").font(.subheadline)
                     .padding(.horizontal, 14).frame(minHeight: 44).background(Palette.panel, in: Capsule())
@@ -444,7 +637,7 @@ struct NightstandView: View {
                 VStack(spacing: 10) {
                     heroText(value)
                     if !listener { parentHeroControl(value) }
-                    else if snoozedUntil != nil || model.activeAlert != nil { listenerHeroRing(value) }
+                    else if circleSnoozedUntil != nil || model.activeAlert != nil { listenerHeroRing(value) }
                 }
             } else {
                 heroRing(value)
@@ -473,7 +666,7 @@ struct NightstandView: View {
                 parentCircle(hero, title: model.resumingAlerts ? "Resuming…" : "Resume", detail: "alerts", icon: "play.fill")
             }
             .buttonStyle(.plain)
-            .disabled(model.resumingAlerts || model.managingDevice)
+            .disabled(model.resumingAlerts || model.extendingSnooze != nil || model.managingDevice)
             .accessibilityLabel("Resume alerts")
             .accessibilityIdentifier("nightstandResumeAlerts")
         } else if let alert = model.activeAlert {
@@ -486,7 +679,7 @@ struct NightstandView: View {
             .accessibilityLabel("Snooze alerts for \(spokenDuration(model.configuration.snoozeDuration))")
             .accessibilityIdentifier("nightstandSnooze")
         } else {
-            parentCircle(hero, title: hero.timer.map(clock) ?? "", detail: "", icon: hero.icon ?? "waveform")
+            parentCircle(hero, title: hero.timer.map(clock) ?? hero.ringTitle ?? "", detail: hero.ringDetail ?? "", icon: hero.icon ?? "waveform")
                 .accessibilityHidden(true)
         }
     }
@@ -499,6 +692,8 @@ struct NightstandView: View {
                 if !title.isEmpty { Text(title).font(.headline).foregroundStyle(hero.tone.color) }
                 if !detail.isEmpty { Text(detail).font(.caption).foregroundStyle(Palette.muted) }
             }
+            // The two-caregiver ring is small; "since 9:55 PM" or larger text must shrink, not spill.
+            .lineLimit(1).minimumScaleFactor(0.6)
             .multilineTextAlignment(.center)
             .padding(10)
         }
@@ -507,7 +702,7 @@ struct NightstandView: View {
     }
 
     @ViewBuilder private func listenerHeroRing(_ hero: Hero) -> some View {
-        if let until = snoozedUntil {
+        if let until = circleSnoozedUntil {
             Button { Task { await model.resumeAlerts(until: until) } } label: {
                 listenerAlertCircle(hero, title: model.resumingAlerts ? "Resuming…" : "Resume", icon: "play.fill")
             }
@@ -530,16 +725,18 @@ struct NightstandView: View {
 
     private func listenerAlertCircle(_ hero: Hero, title: String, icon: String) -> some View {
         ZStack {
-            StatusRing(fill: snoozedUntil == nil ? .full : hero.ring, color: Palette.amber, glow: snoozedUntil == nil)
-            VStack(spacing: 6) {
-                Image(systemName: icon).font(.title2).accessibilityHidden(true)
-                heroTitle(hero).font(.subheadline.weight(.medium))
-                Text(title).font(.system(.title, design: .rounded).weight(.semibold))
-                if snoozedUntil != nil {
+            StatusRing(fill: circleSnoozedUntil == nil ? .full : hero.ring, color: Palette.amber, glow: circleSnoozedUntil == nil)
+            VStack(spacing: ringSize >= 200 ? 6 : 3) {
+                Image(systemName: icon).font(ringSize >= 200 ? .title2 : .title3).accessibilityHidden(true)
+                heroTitle(hero).font(.subheadline.weight(.medium)).lineLimit(2).minimumScaleFactor(0.85)
+                Text(title).font(.system(ringSize >= 200 ? .title : .title2, design: .rounded).weight(.semibold))
+                if circleSnoozedUntil != nil {
                     heroDetail(hero).font(.footnote).foregroundStyle(Palette.muted)
                 } else {
                     Text(spokenDuration(model.configuration.snoozeDuration)).font(.subheadline)
-                    Text(model.monitoring ? "Nursery keeps listening" : model.microphoneActive ? "Detection paused" : "Microphone inactive").font(.caption).foregroundStyle(Palette.muted)
+                    if ringSize >= 200 {
+                        Text(model.monitoring ? "Nursery keeps listening" : model.microphoneActive ? "Detection paused" : "Microphone inactive").font(.caption).foregroundStyle(Palette.muted)
+                    }
                 }
             }
             .foregroundStyle(Palette.amber).multilineTextAlignment(.center)
@@ -560,7 +757,7 @@ struct NightstandView: View {
                     .font(.system(hero.timer == nil ? .title : .title3, design: .rounded).weight(.semibold))
                     .lineLimit(2).minimumScaleFactor(0.75)
                 if let timer = hero.timer {
-                    Text(clock(timer)).font(.system(size: 44, weight: .medium, design: .rounded)).monospacedDigit()
+                    Text(clock(timer)).font(.system(size: ringSize >= 200 ? 44 : 34, weight: .medium, design: .rounded)).monospacedDigit()
                         .contentTransition(.numericText())
                 }
                 heroDetail(hero).font(.footnote).foregroundStyle(Palette.muted).lineLimit(2).minimumScaleFactor(0.85)
@@ -590,7 +787,11 @@ struct NightstandView: View {
     }
 
     private func heroDetail(_ hero: Hero) -> Text {
-        guard let until = hero.resumesAt else { return Text(hero.detail) }
+        guard let until = hero.resumesAt else {
+            // The ring is hidden from VoiceOver, so speak its status with the detail.
+            guard let ring = hero.ringDetail else { return Text(hero.detail) }
+            return Text(hero.detail).accessibilityLabel("\(hero.detail), \(hero.ringTitle ?? "") \(ring)")
+        }
         return Text("\(hero.detail) ") + Text(timerInterval: model.now...max(model.now, until), countsDown: true).monospacedDigit()
     }
 
@@ -682,9 +883,41 @@ struct NightstandView: View {
 
     // MARK: Sound
 
-    private var soundPanel: some View {
+    private var currentLevel: Double { listener ? model.currentDBFS : levels.last ?? -100 }
+    /// Nil when the Listener sends no cry scores (an older build): no cry lane.
+    /// Before the first frame the Parent keeps an empty lane, so the bars don't
+    /// shrink when it arrives.
+    private var cryScores: [Double?]? {
+        if listener { return model.cryTrack.scores }
+        guard let frame else { return CryScoreTrack().scores }
+        return frame.cryScores
+    }
+    private var currentCryScore: Double? { cryScores?.last ?? nil }
+
+    /// A fixed `chartHeight` sizes the panel to its content (large text);
+    /// otherwise the chart fills whatever height the panel is given. A short
+    /// panel keeps the single compact header so the chart itself keeps its height.
+    private func soundPanel(chartHeight: CGFloat? = nil) -> some View {
+        Group {
+            if let chartHeight {
+                soundPanelContents(compact: false) { chart(height: chartHeight) }
+                    .padding(12)
+            } else {
+                GeometryReader { panel in
+                    soundPanelContents(compact: panel.size.height < 150) {
+                        GeometryReader { geometry in chart(height: max(8, geometry.size.height)) }
+                    }
+                    .padding(12)
+                    .frame(width: panel.size.width, height: panel.size.height)
+                }
+            }
+        }
+        .background(Palette.panel, in: RoundedRectangle(cornerRadius: 20))
+    }
+
+    private func soundPanelContents(compact: Bool, @ViewBuilder chart: () -> some View) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            let legend = HStack(spacing: 6) {
+            let alertLegend = HStack(spacing: 6) {
                 Path { path in
                     path.move(to: CGPoint(x: 0, y: 1))
                     path.addLine(to: CGPoint(x: 14, y: 1))
@@ -693,25 +926,113 @@ struct NightstandView: View {
                 .frame(width: 14, height: 2)
                 Text("Alert level").font(.caption).foregroundStyle(Palette.amber).fixedSize()
             }.accessibilityHidden(true)
+            let cryLegend = HStack(spacing: 5) {
+                RoundedRectangle(cornerRadius: 2).fill(Palette.rose).frame(width: 8, height: 8)
+                Text("Cry score").font(.caption).foregroundStyle(Palette.rose).fixedSize()
+            }
+            let legend = HStack(spacing: 12) {
+                alertLegend
+                if cryScores != nil { cryLegend }
+            }.accessibilityHidden(true)
             if typeSize.isAccessibilitySize {
-                liveStatus
-                legend
+                liveStatus(compact: false)
+                levelReadout(compact: false)
+            } else if compact {
+                let header = HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    liveStatus(compact: true)
+                    Spacer(minLength: 4)
+                    alertLegend
+                    levelReadout(compact: true)
+                }
+                if cryScores == nil {
+                    header
+                } else {
+                    // With the cry readout, a narrow phone has no room left for the legend.
+                    ViewThatFits(in: .horizontal) {
+                        header
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            liveStatus(compact: true)
+                            Spacer(minLength: 4)
+                            levelReadout(compact: true)
+                        }
+                    }
+                }
             } else {
-                HStack(alignment: .firstTextBaseline) {
-                    liveStatus
+                HStack(alignment: .center) {
+                    liveStatus(compact: false)
                     Spacer(minLength: 8)
-                    legend
+                    levelReadout(compact: false)
                 }
             }
-            GeometryReader { geometry in
-                SoundLevelChart(levels: levels, trigger: threshold,
-                    currentLevel: listener ? model.currentDBFS : levels.last ?? -100,
-                    monitoring: soundLive, height: max(8, geometry.size.height), color: Palette.lavender,
-                    notificationPositions: notificationPositions)
+            chart()
+            if typeSize.isAccessibilitySize {
+                // Accessibility text on a narrow phone stacks the two entries.
+                ViewThatFits(in: .horizontal) {
+                    legend
+                    VStack(alignment: .leading, spacing: 6) {
+                        alertLegend
+                        if cryScores != nil { cryLegend }
+                    }.accessibilityHidden(true)
+                }
+            } else if !compact {
+                // Larger text keeps the legend whole rather than truncating the times.
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        Text("30 s ago").fixedSize()
+                        Spacer(minLength: 8)
+                        legend
+                        Spacer(minLength: 8)
+                        Text(soundLive ? "Now" : "Last reading").fixedSize()
+                    }
+                    legend
+                }
+                .font(.caption2).foregroundStyle(Palette.muted).lineLimit(1)
+                .accessibilityHidden(true)
             }
         }
-        .padding(12)
-        .background(Palette.panel, in: RoundedRectangle(cornerRadius: 20))
+    }
+
+    private func chart(height: CGFloat) -> some View {
+        SoundLevelChart(levels: levels, trigger: threshold, currentLevel: currentLevel,
+            monitoring: soundLive, height: height, color: Palette.lavender,
+            notificationPositions: notificationPositions, cryScores: cryScores)
+    }
+
+    /// The newest reading as a number. VoiceOver reads it from the chart's value instead.
+    private func levelReadout(compact: Bool) -> some View {
+        let loud = soundLive && currentLevel >= threshold
+        let crying = soundLive && (currentCryScore.map { $0 >= CryConfidenceDetector.threshold } ?? false)
+        let number = Font.system(compact ? .subheadline : .title3, design: .rounded).weight(.semibold)
+        let level = HStack(alignment: .firstTextBaseline, spacing: 3) {
+            Text(soundLive ? "\u{2212}\(Int(abs(currentLevel.rounded())))" : "\u{2014}")
+                .font(number).monospacedDigit()
+                .foregroundStyle(loud ? Palette.amber : soundLive ? Palette.lavender : Palette.muted)
+                .contentTransition(.numericText())
+            Text("dB").font(.caption).foregroundStyle(Palette.muted)
+        }.fixedSize()
+        let cry = HStack(alignment: .firstTextBaseline, spacing: 3) {
+            Text(soundLive ? currentCryScore.map { "\(Int(($0 * 100).rounded()))%" } ?? "\u{2014}" : "\u{2014}")
+                .font(number).monospacedDigit()
+                .foregroundStyle(crying ? Palette.amber : soundLive ? Palette.rose : Palette.muted)
+                .contentTransition(.numericText())
+            Text("cry").font(.caption).foregroundStyle(Palette.muted)
+        }.fixedSize()
+        let row = HStack(alignment: .firstTextBaseline, spacing: compact ? 8 : 10) {
+            level
+            if cryScores != nil { cry }
+        }
+        return Group {
+            if compact || cryScores == nil || !typeSize.isAccessibilitySize {
+                row.fixedSize()
+            } else {
+                // Accessibility text on a narrow phone stacks the two readouts.
+                ViewThatFits(in: .horizontal) {
+                    row.fixedSize()
+                    VStack(alignment: .leading, spacing: 2) { level; cry }
+                }
+            }
+        }
+        .accessibilityHidden(true)
     }
 
     // MARK: Actions
@@ -753,18 +1074,20 @@ struct NightstandView: View {
             } else if parentStartUnavailable {
                 NurseryMonitoringInstruction()
                 secondaryMonitoringControl
+            } else if parentRestartGate != nil || powerGate != nil {
+                HoldToConfirmButton(title: PowerGate.holdTitle(restartAt: parentRestartGate, now: model.now),
+                                    tint: parentRestartGate != nil ? RestartGate.red : Palette.amber,
+                                    accessibilityID: "nightstandMonitoringControl") {
+                    if listener { Task { await model.start(ignoringPowerGate: true) } }
+                    else { Task { await model.requestMonitoring(true, ignoringRestartGate: true, ignoringPowerGate: true) } }
+                }
+                .disabled(model.managingDevice)
+                if listener && (standby || model.recoveringAudio) { stopMicrophoneButton }
             } else if !monitoringActive && !busy {
                 Button(action: toggleMonitoring) { actionLabel(controlTitle, icon: "play.fill", style: .primary) }
                     .disabled(model.managingDevice)
                     .accessibilityIdentifier("nightstandMonitoringControl")
-                if listener && (standby || model.recoveringAudio) {
-                    Button { confirmStopMicrophone = true } label: {
-                        actionLabel("Stop microphone", icon: "mic.slash", style: .secondary, compact: !typeSize.isAccessibilitySize)
-                    }
-                    .disabled(model.starting || model.managingDevice)
-                    .accessibilityLabel("Stop microphone")
-                    .accessibilityIdentifier("nightstandStopMicrophone")
-                }
+                if listener && (standby || model.recoveringAudio) { stopMicrophoneButton }
             } else {
                 Button { testConfigurationPresented = true } label: {
                     actionLabel(model.sendingTestPush ? "Sending…" : "Test alert", icon: "testtube.2", style: .secondary)
@@ -783,6 +1106,15 @@ struct NightstandView: View {
         .frame(minHeight: 56)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("nightstandActions")
+    }
+
+    private var stopMicrophoneButton: some View {
+        Button { confirmStopMicrophone = true } label: {
+            actionLabel("Stop microphone", icon: "mic.slash", style: .secondary, compact: !typeSize.isAccessibilitySize)
+        }
+        .disabled(model.starting || model.managingDevice)
+        .accessibilityLabel("Stop microphone")
+        .accessibilityIdentifier("nightstandStopMicrophone")
     }
 
     /// Pausing must stay available beside other actions, including in unknown states, to cancel repeating alerts.
@@ -952,10 +1284,10 @@ struct NightstandView: View {
         }.buttonStyle(.plain).accessibilityIdentifier("deviceSummary")
     }
 
-    private var liveStatus: some View {
-        HStack(spacing: 6) {
-            Circle().fill(soundLive ? Palette.lavender : Palette.muted).frame(width: 6, height: 6).accessibilityHidden(true)
-            Text(liveLabel).font(.caption).foregroundStyle(soundLive ? Palette.lavender : Palette.muted)
+    private func liveStatus(compact: Bool) -> some View {
+        HStack(spacing: compact ? 6 : 7) {
+            LiveDot(live: soundLive).accessibilityHidden(true)
+            Text(liveLabel).font(compact ? .caption : .footnote.weight(.semibold)).foregroundStyle(soundLive ? Palette.lavender : Palette.muted)
                 .modifier(NightstandStatusLines(lines: 1))
         }.accessibilityIdentifier("nightstandSoundStatus")
     }
@@ -985,7 +1317,7 @@ struct NightstandView: View {
             }
             if listener {
                 if !model.snapshot.pending.isEmpty { Text("\(model.snapshot.pending.count) pending alert(s)").foregroundStyle(Palette.amber) }
-                if let failure = model.snapshot.failedAlerts.first {
+                if let failure = model.snapshot.unresolvedFailure {
                     Text("Last alert delivery failed \(failure.failedAt.formatted(date: .abbreviated, time: .shortened)).").foregroundStyle(Palette.amber)
                 }
                 Text("You may lock the screen while monitoring or in Standby. Pause Monitoring on either iPhone keeps the microphone active and discards samples for remote resume. Stop microphone on this iPhone releases the microphone after confirmation.")
@@ -1015,6 +1347,27 @@ struct NightstandView: View {
     }
 }
 
+/// A dot that sends out a slow ripple while readings are live.
+private struct LiveDot: View {
+    let live: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Circle().fill(live ? Palette.lavender : Palette.muted)
+            .frame(width: 8, height: 8)
+            .background {
+                if live && !reduceMotion {
+                    Circle().stroke(Palette.lavender, lineWidth: 1.5)
+                        .phaseAnimator([false, true]) { ripple, expanded in
+                            ripple.scaleEffect(expanded ? 2.6 : 1).opacity(expanded ? 0 : 0.8)
+                        } animation: { expanded in
+                            expanded ? .easeOut(duration: 1.6) : nil
+                        }
+                }
+            }
+    }
+}
+
 /// Keep regular-size status slots stable; never truncate accessibility text.
 private struct NightstandStatusLines: ViewModifier {
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -1026,6 +1379,49 @@ private struct NightstandStatusLines: ViewModifier {
         } else {
             content.lineLimit(lines, reservesSpace: true)
         }
+    }
+}
+
+/// Longer snoozes, offered once the first short one has stopped the alerts. Solid,
+/// like the app's other main buttons, so they read as buttons half-asleep.
+private struct LongerSnoozeButtons: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dynamicTypeSize) private var typeSize
+    let until: Date
+
+    var body: some View {
+        VStack(spacing: 8) {
+            Text("Need longer? Snooze from now for").font(.footnote).foregroundStyle(Palette.muted)
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: typeSize.isAccessibilitySize ? 2 : 4), spacing: 8) {
+                ForEach(MonitoringConfiguration.snoozeExtensions, id: \.self) { duration in
+                    Button { Task { await model.extendSnooze(by: duration, until: until) } } label: {
+                        Text(spokenDuration(duration)).opacity(model.extendingSnooze == duration ? 0 : 1)
+                            .overlay { if model.extendingSnooze == duration { ProgressView().tint(Palette.background) } }
+                    }
+                    .buttonStyle(LongerSnoozeButtonStyle())
+                    .accessibilityLabel("Snooze for \(spokenDuration(duration)) from now")
+                    .accessibilityIdentifier("longerSnooze\(Int(duration / 60))")
+                }
+            }
+            .disabled(model.extendingSnooze != nil || model.resumingAlerts || model.managingDevice)
+        }
+        .accessibilityElement(children: .contain)
+    }
+}
+
+private struct LongerSnoozeButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.headline).lineLimit(1).minimumScaleFactor(0.7)
+            .foregroundStyle(Palette.background)
+            .padding(.horizontal, 6)
+            .frame(maxWidth: .infinity, minHeight: 50)
+            .background(Palette.amber, in: RoundedRectangle(cornerRadius: 16))
+            .opacity(enabled ? 1 : 0.5)
+            .brightness(configuration.isPressed ? -0.15 : 0)
+            .scaleEffect(configuration.isPressed ? 0.96 : 1)
+            .contentShape(RoundedRectangle(cornerRadius: 16))
     }
 }
 
@@ -1097,6 +1493,62 @@ struct CaregiverDutyCard: View {
     }
 }
 
+/// One-line duty summary for the Parent's main screen, so the monitoring
+/// control keeps its row. Swap stays one tap; the rest opens the full card.
+struct CaregiverDutyRow: View {
+    @Environment(AppModel.self) private var model
+    /// Opens the full card; the Monitor owns that sheet.
+    var showDetails: () -> Void
+    var body: some View {
+        if let duty = model.caregiverDuty, let primary = duty.primary, let secondary = duty.secondary {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 8) {
+                    Button(action: showDetails) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("\(Text(primary.id == duty.myId ? "You" : primary.name).fontWeight(.semibold)) \(primary.id == duty.myId ? "are" : "is") on duty")
+                                .font(.subheadline)
+                            Text(secondaryLine(secondary, me: secondary.id == duty.myId, after: duty.escalationSeconds))
+                                .font(.caption).foregroundStyle(Palette.muted)
+                        }
+                        .lineLimit(1).minimumScaleFactor(0.8)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Shows caregiver roles")
+                    .accessibilityIdentifier("caregiverDutySummary")
+                    Button {
+                        Task { await model.updateCaregiverDuty(primaryId: secondary.id) }
+                    } label: {
+                        Label(model.changingCaregiverDuty ? "Swapping…" : "Swap", systemImage: "arrow.up.arrow.down")
+                            .font(.subheadline.weight(.medium)).padding(.horizontal, 12).frame(minHeight: 44)
+                            .background(Palette.background.opacity(0.5), in: Capsule())
+                    }
+                    .buttonStyle(.plain).tint(Palette.lavender)
+                    .accessibilityLabel("Swap caregiver roles")
+                    .accessibilityIdentifier("swapCaregiverRoles")
+                }
+                // The full card is off screen now, so a failed swap must say so here.
+                if let error = model.caregiverError {
+                    Text(error).font(.caption).foregroundStyle(Palette.amber)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.bottom, 6)
+                        .accessibilityIdentifier("caregiverDutyError")
+                }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 4)
+            .background(Palette.panel, in: RoundedRectangle(cornerRadius: 16))
+            .disabled(model.changingCaregiverDuty || model.managingDevice)
+        }
+    }
+
+    private func secondaryLine(_ secondary: CaregiverDuty.Caregiver, me: Bool, after seconds: Int) -> String {
+        let delay = spokenDuration(Double(seconds))
+        if secondary.secondaryEnabled { return me ? "You back up after \(delay)" : "\(secondary.name) backs up after \(delay)" }
+        return me ? "You're off duty" : "\(secondary.name) is off duty"
+    }
+}
+
 struct CaregiverConnectionView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -1132,7 +1584,7 @@ struct CaregiverConnectionView: View {
                                 .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                                 .accessibilityIdentifier("createCaregiverInvitation")
                         } else {
-                            Text("Enter the invitation created in Caregivers on the already paired Parent iPhone.")
+                            Text("Enter the invitation created in Caregivers & duty on the already paired Parent iPhone.")
                             TextField("Six-digit invitation code", text: $code).keyboardType(.numberPad).textContentType(.oneTimeCode)
                                 .onChange(of: code) { _, value in code = String(value.filter(\.isNumber).prefix(6)) }
                             Button("Join family") {

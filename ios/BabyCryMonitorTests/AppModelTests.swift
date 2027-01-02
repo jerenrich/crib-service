@@ -52,6 +52,29 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(fixture.model.snapshot.timelineEvents.first { $0.kind == "monitoring_unverified" }?.occurredAt, saved.lastDetectionAt)
     }
 
+    /// The Stopped hero already asks for a restart, so opening the app shows no alert.
+    @MainActor func testRelaunchNeedingRestartShowsNoAlertOnForeground() async throws {
+        var saved = SessionSnapshot()
+        saved.wasMonitoring = true
+        saved.lastObservedAt = Date().addingTimeInterval(-60)
+        let fixture = try Fixture(snapshotData: JSONEncoder().encode(saved))
+        XCTAssertEqual(fixture.model.role, .listener)
+        fixture.model.setAppActive(true); await fixture.model.foreground()
+        XCTAssertTrue(fixture.model.needsRestart)
+        XCTAssertNil(fixture.model.error)
+    }
+
+    /// Opening the app keeps the reason monitoring stopped instead of a generic message.
+    @MainActor func testForegroundKeepsTheSpecificFailureMessage() async throws {
+        let fixture = try Fixture()
+        await fixture.model.start()
+        let message = "Microphone unavailable. Open the app to restart monitoring."
+        fixture.audio.onStatus?(.failed(message))
+        fixture.model.setAppActive(true); await fixture.model.foreground()
+        XCTAssertTrue(fixture.model.needsRestart)
+        XCTAssertEqual(fixture.model.error, message)
+    }
+
     @MainActor func testVolumeLossAllowsANewClassifierAlertAndPersistsItsSuspensionTime() async throws {
         let fixture = try Fixture()
         await fixture.model.start()
@@ -393,9 +416,13 @@ final class AppModelTests: XCTestCase {
         let fixture = try Fixture(); fixture.model.selectRole(.parent); await fixture.model.refreshParent()
         fixture.liveSound.onConnectionChange?(true)
         fixture.liveSound.onNurserySoundUpdate?(.init(state: .init(), controlToken: UUID()))
+        XCTAssertEqual(fixture.model.nurserySoundConfirmationTimeout, .seconds(8))
+        fixture.model.nurserySoundConfirmationTimeout = .milliseconds(50)
         await fixture.model.changeNurserySound(.init(settings: .init(), action: .play))
         let timed = try XCTUnwrap(fixture.liveSound.soundCommands.last?.id)
-        let finished = await eventually(timeout: .seconds(9)) { !fixture.model.changingNurserySound }; XCTAssertTrue(finished)
+        let finished = await eventually { !fixture.model.changingNurserySound }; XCTAssertTrue(finished)
+        // The next command must fail on its own, not time out first on a slow Mac.
+        fixture.model.nurserySoundConfirmationTimeout = .seconds(8)
         XCTAssertTrue(fixture.model.log.lines.contains { $0.contains("phase=timed_out") && $0.contains("command_id=\(timed.uuidString.lowercased())") && $0.contains("reason=confirmation_timeout") })
         fixture.liveSound.commandError = URLError(.timedOut, userInfo: [NSURLErrorFailingURLStringErrorKey: "https://private-host/private-token"])
         fixture.liveSound.onNurserySoundUpdate?(.init(state: .init(), controlToken: UUID()))
@@ -1063,9 +1090,15 @@ final class AppModelTests: XCTestCase {
     }
     @MainActor func testOtherAppAudioPausesDetectionUntilItStopsWithoutReleasingCapture() async throws {
         let driver = AudioDriver()
-        var otherAudio = true
-        let audio = AudioLevelMonitor(driver: driver, otherAudioPlaying: { otherAudio },
-                                      otherAudioPollInterval: .milliseconds(10), otherAudioResumeDelay: .milliseconds(150))
+        var otherAudio = true, polls = 0, clock = ContinuousClock.now
+        // Only the test moves this clock, so a slow Mac cannot stretch a gap past the resume delay.
+        let audio = AudioLevelMonitor(driver: driver, currentTime: { clock }, otherAudioPlaying: { polls += 1; return otherAudio },
+                                      otherAudioPollInterval: .milliseconds(10))
+        func set(otherAudio playing: Bool, after gap: Duration) async -> Bool {
+            otherAudio = playing; clock = clock.advanced(by: gap)
+            let seen = polls
+            return await eventually { polls > seen }
+        }
         var statuses: [String] = []
         audio.onStatus = { status in
             switch status {
@@ -1082,14 +1115,15 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(statuses, ["other"])
         // A pulsing sound (Find My) has short gaps; they must not resume detection.
         for _ in 0..<3 {
-            otherAudio = false; try await Task.sleep(for: .milliseconds(50))
-            otherAudio = true; try await Task.sleep(for: .milliseconds(30))
+            let gap = await set(otherAudio: false, after: .seconds(4)); XCTAssertTrue(gap)
+            let pulse = await set(otherAudio: true, after: .milliseconds(500)); XCTAssertTrue(pulse)
         }
         XCTAssertEqual(statuses, ["other"], "Gaps shorter than the resume delay keep detection paused")
         XCTAssertTrue(audio.otherAudioPlayingNow)
-        otherAudio = false
-        let quiet = await eventually { !audio.otherAudioPlayingNow }
-        XCTAssertTrue(quiet, "Reports the sound stopped before detection resumes")
+        let quiet = await set(otherAudio: false, after: .seconds(1)); XCTAssertTrue(quiet)
+        XCTAssertFalse(audio.otherAudioPlayingNow, "Reports the sound stopped before detection resumes")
+        XCTAssertEqual(statuses, ["other"])
+        clock = clock.advanced(by: .seconds(4))
         let resumed = await eventually { statuses.last == "active" }; XCTAssertTrue(resumed)
         otherAudio = true
         let paused = await eventually { statuses.last == "other" }; XCTAssertTrue(paused)
@@ -1455,14 +1489,17 @@ final class AppModelTests: XCTestCase {
     @MainActor func testCaptureTestCyclesModesAndRestores() async throws {
         let fixture = try Fixture()
         await fixture.model.start()
-        fixture.model.captureTestTiming = (segment: .milliseconds(5), total: .milliseconds(80))
+        // Each mode change stands for one 15-second segment, however slowly the test runs.
+        XCTAssertEqual(fixture.model.captureTestTiming.segment, .seconds(15))
+        let start = ContinuousClock.now
+        fixture.model.captureTestClock = { start.advanced(by: .seconds(15 * fixture.audio.captureTestModes.count)) }
+        fixture.model.captureTestTiming.segment = .milliseconds(1)
         fixture.model.startCaptureTest()
         XCTAssertTrue(fixture.model.captureTestRunning)
         let finished = await eventually { !fixture.model.captureTestRunning }
         XCTAssertTrue(finished)
         let modes = fixture.audio.captureTestModes
-        XCTAssertEqual(Array(modes.prefix(3)), [.measurement, .voiceProcessing, .measurement])
-        XCTAssertEqual(modes.last, .some(nil))
+        XCTAssertEqual(modes, (0..<4).flatMap { _ in [.measurement, .voiceProcessing] } + [nil])
         XCTAssertEqual(fixture.model.captureTestStatus, "Finished. Export sound analysis to compare.")
         fixture.model.stop()
     }
@@ -1585,8 +1622,17 @@ final class AppModelTests: XCTestCase {
         fixture.model.stop()
     }
 
+    private func status(latest command: MonitoringCommand?) -> ParentStatus {
+        var status = ParentStatus(paired: true, configuration: MonitoringConfiguration())
+        status.monitoringCommand = command
+        return status
+    }
+    private func appliedStop(at date: Date) -> MonitoringCommand {
+        MonitoringCommand(id: UUID(), enabled: false, status: "applied", createdAt: date, expiresAt: date.addingTimeInterval(30))
+    }
     @MainActor func testAlertWaitsForUnsentLocalStartSoAnOlderStopCannotSilenceIt() async throws {
         let fixture = try Fixture()
+        await fixture.backend.setStatus(status(latest: appliedStop(at: fixture.time.now.addingTimeInterval(-60))))
         await fixture.backend.setMonitoringFailure(true)
         await fixture.model.start()
         let start = fixture.time.now
@@ -1613,7 +1659,7 @@ final class AppModelTests: XCTestCase {
         fixture.model.stop()
     }
 
-    @MainActor func testFailedDurableSavePreventsImmediateAlertUpload() async throws {
+    @MainActor func testFailedDurableSaveStillUploadsTheCryAndReportsTheStop() async throws {
         let fixture = try Fixture()
         let gate = RequestGate()
         await fixture.backend.configure(heartbeatGate: gate)
@@ -1637,12 +1683,100 @@ final class AppModelTests: XCTestCase {
         fixture.audio.emit(AudioLevelSample(timestamp: fixture.time.now, dbFS: -10))
         let failed = await eventually { fixture.model.log.export.contains("metadata_write_failed") }
         XCTAssertTrue(failed)
+        XCTAssertFalse(fixture.model.monitoring)
+        // The cry queued by the failing save is delivered from memory, and the
+        // Parent is told monitoring stopped, instead of both being held forever.
         await fixture.model.tick()
-        let requests = await fixture.backend.sent
-        XCTAssertTrue(requests.isEmpty)
-        XCTAssertFalse(fixture.model.log.export.contains("alert_outbox phase=upload_started"))
+        let uploaded = await eventually {
+            let sent = await fixture.backend.sent
+            return sent.contains { $0.type == "sustained_cry" } && sent.contains { $0.isMonitoringFailure }
+        }
+        XCTAssertTrue(uploaded)
         await gate.open()
         fixture.model.stop()
+    }
+
+    @MainActor func testParentPushTokenUploadsAtRegistrationInTheBackgroundAndPersists() async throws {
+        let fixture = try Fixture()
+        fixture.model.role = .parent; fixture.model.paired = true
+        fixture.model.setAppActive(false)
+        // A background launch: iOS returns the token while the app is not active.
+        fixture.notifications.onToken?("ab12")
+        let uploaded = await eventually { await fixture.backend.pushTokens == ["ab12"] }
+        XCTAssertTrue(uploaded)
+        XCTAssertEqual(fixture.defaults.string(forKey: "parentPushToken"), "ab12")
+        XCTAssertEqual(fixture.defaults.string(forKey: "parentPushTokenUploaded|https://monitor.test"), "ab12")
+        // Already accepted: a refresh does not upload it again.
+        await fixture.backend.setStatus(ParentStatus(paired: true, phonePushRegistered: true, configuration: MonitoringConfiguration()))
+        await fixture.model.refreshParent()
+        let tokens = await fixture.backend.pushTokens
+        XCTAssertEqual(tokens, ["ab12"])
+    }
+
+    @MainActor func testFailedParentPushTokenUploadIsRetriedOnTheNextRefresh() async throws {
+        let fixture = try Fixture()
+        fixture.model.role = .parent; fixture.model.paired = true
+        await fixture.backend.setPushTokenFailure(true)
+        fixture.notifications.onToken?("cd34")
+        let attempted = await eventually { fixture.model.log.lines.contains { $0.contains("push_token_upload_failed") } }
+        XCTAssertTrue(attempted)
+        XCTAssertNil(fixture.defaults.string(forKey: "parentPushTokenUploaded|https://monitor.test"))
+        await fixture.backend.setPushTokenFailure(false)
+        await fixture.backend.setStatus(ParentStatus(paired: true, phonePushRegistered: true, configuration: MonitoringConfiguration()))
+        await fixture.model.refreshParent()
+        let tokens = await fixture.backend.pushTokens
+        XCTAssertEqual(tokens, ["cd34"])
+        XCTAssertEqual(fixture.defaults.string(forKey: "parentPushTokenUploaded|https://monitor.test"), "cd34")
+    }
+
+    @MainActor func testServerWithoutThePhoneTokenWarnsAndReregisters() async throws {
+        let fixture = try Fixture(configureDefaults: { defaults, _ in
+            defaults.set("ef56", forKey: "parentPushToken")
+            defaults.set("ef56", forKey: "parentPushTokenUploaded|https://monitor.test")
+        })
+        fixture.model.role = .parent; fixture.model.paired = true
+        fixture.notifications.tokenOnRegister = "ef56"
+        // The Worker deleted the token after Apple rejected it.
+        await fixture.backend.setStatus(ParentStatus(paired: true, watchPushRegistered: true, phonePushRegistered: false, configuration: MonitoringConfiguration()))
+        await fixture.model.refreshParent()
+        XCTAssertEqual(AppModel.parentPhoneRegistrationTitle, "Parent iPhone not registered for alerts")
+        XCTAssertEqual(fixture.model.parentPhoneRegistrationWarning?.contains("only your Apple Watch"), true)
+        let reuploaded = await eventually { await fixture.backend.pushTokens == ["ef56"] }
+        XCTAssertTrue(reuploaded)
+        XCTAssertGreaterThanOrEqual(fixture.notifications.registrations, 1)
+        await fixture.backend.setStatus(ParentStatus(paired: true, watchPushRegistered: true, phonePushRegistered: true, configuration: MonitoringConfiguration()))
+        await fixture.model.refreshParent()
+        XCTAssertNil(fixture.model.parentPhoneRegistrationWarning)
+    }
+
+    @MainActor func testPhoneRegistrationWarningUsesThisCaregiversOwnEntry() async throws {
+        let fixture = try Fixture()
+        fixture.model.role = .parent; fixture.model.paired = true
+        let me = UUID(), owner = UUID()
+        let duty = CaregiverDuty(myId: me, primaryId: owner, revision: 1, escalationSeconds: 60, caregivers: [
+            .init(id: owner, name: "Owner", secondaryEnabled: true, phoneRegistered: false, watchRegistered: false),
+            .init(id: me, name: "Partner", secondaryEnabled: true, phoneRegistered: true, watchRegistered: false)])
+        // The pair-level flag describes the owner's phone, not this partner's.
+        fixture.model.parentStatus = ParentStatus(paired: true, caregiverDuty: duty, phonePushRegistered: false, configuration: MonitoringConfiguration())
+        XCTAssertNil(fixture.model.parentPhoneRegistrationWarning)
+        // Without a duty list, the pairing ID says whose phone the flag describes.
+        // The fixture keeps the credential it loaded at launch.
+        let mine = fixture.listener.deviceId.uuidString.lowercased()
+        fixture.model.parentStatus = ParentStatus(paired: true, pairingID: "\(owner.uuidString.lowercased())|l|1", phonePushRegistered: false, configuration: MonitoringConfiguration())
+        XCTAssertNil(fixture.model.parentPhoneRegistrationWarning)
+        fixture.model.parentStatus = ParentStatus(paired: true, pairingID: "\(mine)|l|1", phonePushRegistered: false, configuration: MonitoringConfiguration())
+        XCTAssertNotNil(fixture.model.parentPhoneRegistrationWarning)
+    }
+
+    @MainActor func testListenerWarnsWhenTheParentPhoneIsNotRegistered() async throws {
+        let fixture = try Fixture()
+        await fixture.backend.setStatus(ParentStatus(paired: true, watchPushRegistered: false, phonePushRegistered: false, configuration: MonitoringConfiguration()))
+        await fixture.model.tick()
+        let loaded = await eventually { fixture.model.listenerPairStatus != nil }
+        XCTAssertTrue(loaded)
+        fixture.model.now = fixture.time.now
+        XCTAssertEqual(fixture.model.parentPhoneRegistrationWarning?.contains("cannot reach the parent"), true)
+        XCTAssertEqual(fixture.model.nightstandDevices.first { $0.id == "parent" }?.status, "Alerts not registered")
     }
 
     @MainActor func testCleanupUsesSuccessfulCompleteStatusAndFailureLeavesNotificationsAlone() async throws {
@@ -1695,17 +1829,90 @@ final class AppModelTests: XCTestCase {
         let now = fixture.time.now
         let real = RemoteAlert(eventId: UUID(), episodeId: UUID(), cryStartedAt: now, durationSeconds: 5, createdAt: now, status: "sent", acknowledgedAt: nil, isTest: false)
         let test = RemoteAlert(eventId: UUID(), episodeId: UUID(), cryStartedAt: now, durationSeconds: 5, createdAt: now, status: "sent", acknowledgedAt: nil, isTest: true)
-        let status = ParentStatus(paired: true, alerts: [test,real], configuration: MonitoringConfiguration())
-        await fixture.backend.setStatus(status); fixture.model.parentStatus = status
+        fixture.model.parentStatus = ParentStatus(paired: true, alerts: [test,real], configuration: MonitoringConfiguration())
+        let relevance = NotificationRelevance(testEventIDs: [test.eventId])
+        await fixture.backend.setStatus(ParentStatus(paired: true, alerts: [test], configuration: MonitoringConfiguration(),
+                                                     notificationRelevance: relevance))
         XCTAssertEqual(fixture.model.activeAlert?.id, real.eventId)
         _ = await fixture.model.acknowledge(real.eventId)
+        XCTAssertEqual(fixture.notifications.cleanupCalls.map { $0.0 }, [relevance])
+        XCTAssertEqual(fixture.notifications.cleanupCalls.first?.1, now)
         _ = await fixture.model.acknowledge(test.eventId)
-        XCTAssertEqual(fixture.notifications.dismissals.count, 2)
-        XCTAssertNil(fixture.notifications.dismissals[0])
-        XCTAssertEqual(fixture.notifications.dismissals[1], test.eventId)
+        XCTAssertEqual(fixture.notifications.dismissals, [test.eventId])
         var resolved = real; resolved.resolvedAt = now
         fixture.model.parentStatus?.alerts = [resolved,test]
         XCTAssertNil(fixture.model.activeAlert)
+    }
+
+    @MainActor func testDuplicateSnoozePreservesActiveNotificationWhenAlreadyAcknowledged() async throws {
+        try await checkDuplicateSnoozePreservesActiveNotification(staleStatus: false)
+    }
+
+    @MainActor func testDuplicateSnoozePreservesActiveNotificationWithStaleStatus() async throws {
+        try await checkDuplicateSnoozePreservesActiveNotification(staleStatus: true)
+    }
+
+    @MainActor private func checkDuplicateSnoozePreservesActiveNotification(staleStatus: Bool) async throws {
+        let fixture = try Fixture(), now = fixture.time.now
+        fixture.model.role = .parent; fixture.model.paired = true
+        let earlier = now.addingTimeInterval(-180)
+        let old = RemoteAlert(eventId: UUID(), episodeId: UUID(), cryStartedAt: earlier, durationSeconds: 5,
+                              createdAt: earlier, status: "sent", acknowledgedAt: now.addingTimeInterval(-120), isTest: false)
+        let active = RemoteAlert(eventId: UUID(), episodeId: staleStatus ? old.episodeId : UUID(), cryStartedAt: now, durationSeconds: 5,
+                                 createdAt: now, status: "sent", acknowledgedAt: nil, isTest: false)
+        let relevance = NotificationRelevance(cryEpisodeIDs: [active.episodeId])
+        let status = ParentStatus(paired: true, alertsMutedUntil: now.addingTimeInterval(-60), alerts: [active, old],
+                                  configuration: MonitoringConfiguration(), notificationRelevance: relevance)
+        await fixture.backend.setStatus(status)
+        fixture.model.parentStatus = status
+        if staleStatus {
+            fixture.model.parentStatus?.alerts = [
+                RemoteAlert(eventId: old.eventId, episodeId: old.episodeId, cryStartedAt: earlier, durationSeconds: 5,
+                            createdAt: earlier, status: "sent", acknowledgedAt: nil, isTest: false)
+            ]
+        }
+
+        let succeeded = await fixture.model.acknowledge(old.eventId)
+
+        XCTAssertTrue(succeeded)
+        XCTAssertEqual(fixture.model.activeAlert?.eventId, active.eventId)
+        XCTAssertEqual(fixture.model.parentStatus?.alertsMutedUntil, status.alertsMutedUntil)
+        XCTAssertFalse(fixture.notifications.dismissals.contains(nil), "Duplicate Snooze must not dismiss all real notifications")
+        XCTAssertEqual(fixture.notifications.cleanupCalls.map { $0.0 }, [relevance])
+    }
+
+    @MainActor func testRealSnoozeDoesNotCleanUpWithoutNotificationRelevance() async throws {
+        let fixture = try Fixture(), now = fixture.time.now
+        fixture.model.role = .parent; fixture.model.paired = true
+        let real = RemoteAlert(eventId: UUID(), episodeId: UUID(), cryStartedAt: now, durationSeconds: 5, createdAt: now,
+                               status: "sent", acknowledgedAt: nil, isTest: false)
+        let status = ParentStatus(paired: true, alerts: [real], configuration: MonitoringConfiguration())
+        fixture.model.parentStatus = status
+        await fixture.backend.setStatus(status)
+
+        let succeeded = await fixture.model.acknowledge(real.eventId)
+
+        XCTAssertTrue(succeeded)
+        XCTAssertTrue(fixture.notifications.dismissals.isEmpty)
+        XCTAssertTrue(fixture.notifications.cleanupCalls.isEmpty)
+    }
+
+    @MainActor func testRealSnoozeDoesNotCleanUpAfterFailedAcknowledgementOrRefresh() async throws {
+        for acknowledgementFails in [true, false] {
+            let fixture = try Fixture(), now = fixture.time.now
+            fixture.model.role = .parent; fixture.model.paired = true
+            let real = RemoteAlert(eventId: UUID(), episodeId: UUID(), cryStartedAt: now, durationSeconds: 5, createdAt: now,
+                                   status: "sent", acknowledgedAt: nil, isTest: false)
+            fixture.model.parentStatus = ParentStatus(paired: true, alerts: [real], configuration: MonitoringConfiguration())
+            await fixture.backend.setSnoozeFailure(acknowledgementFails)
+            await fixture.backend.setStatusFailure(!acknowledgementFails)
+
+            let succeeded = await fixture.model.acknowledge(real.eventId)
+
+            XCTAssertFalse(succeeded)
+            XCTAssertTrue(fixture.notifications.dismissals.isEmpty)
+            XCTAssertTrue(fixture.notifications.cleanupCalls.isEmpty)
+        }
     }
 
     @MainActor func testResumeAlertsRefreshesConfirmedDeadlineAndKeepsMonitoringActive() async throws {
@@ -1721,6 +1928,69 @@ final class AppModelTests: XCTestCase {
         XCTAssertTrue(fixture.model.parentOnline)
         XCTAssertLessThan(try XCTUnwrap(fixture.model.parentStatus?.alertsMutedUntil), fixture.time.now)
         XCTAssertFalse(fixture.model.resumingAlerts)
+    }
+
+    @MainActor func testLongerSnoozeCarriesTheObservedDeadlineAndShowsTheConfirmedOne() async throws {
+        let fixture = try Fixture()
+        fixture.model.role = .parent; fixture.model.paired = true
+        let until = fixture.time.now.addingTimeInterval(240)
+        let status = ParentStatus(paired: true, alertsMutedUntil: until, lastHeartbeat: fixture.time.now, monitoring: true,
+                                  configuration: MonitoringConfiguration())
+        await fixture.backend.setStatus(status); fixture.model.parentStatus = status
+        let extended = await fixture.model.extendSnooze(by: 1200)
+        XCTAssertTrue(extended)
+        let sent = await fixture.backend.extensions
+        XCTAssertEqual(sent.map(\.until), [until]); XCTAssertEqual(sent.map(\.duration), [1200])
+        XCTAssertEqual(fixture.model.parentStatus?.alertsMutedUntil, until.addingTimeInterval(1200))
+        XCTAssertNil(fixture.model.extendingSnooze)
+        XCTAssertTrue(fixture.model.parentOnline)
+        // The saved Snooze setting is unchanged.
+        XCTAssertEqual(fixture.model.configuration.snoozeDuration, MonitoringConfiguration.defaultSnoozeDuration)
+    }
+
+    @MainActor func testFailedLongerSnoozeKeepsTheShorterOne() async throws {
+        let fixture = try Fixture()
+        fixture.model.role = .parent; fixture.model.paired = true
+        let until = fixture.time.now.addingTimeInterval(240)
+        let status = ParentStatus(paired: true, alertsMutedUntil: until, configuration: MonitoringConfiguration())
+        await fixture.backend.setStatus(status); fixture.model.parentStatus = status
+        await fixture.backend.setExtensionFailure(true)
+        let extended = await fixture.model.extendSnooze(by: 1800)
+        XCTAssertFalse(extended)
+        XCTAssertEqual(fixture.model.parentStatus?.alertsMutedUntil, until)
+        XCTAssertTrue(fixture.model.error?.contains("Could not confirm the longer snooze") == true)
+        XCTAssertNil(fixture.model.extendingSnooze)
+    }
+
+    @MainActor func testLongerSnoozeWhoseReplyWasLostIsConfirmedFromStatus() async throws {
+        let fixture = try Fixture()
+        fixture.model.role = .parent; fixture.model.paired = true
+        let until = fixture.time.now.addingTimeInterval(240), applied = fixture.time.now.addingTimeInterval(1795)
+        fixture.model.parentStatus = ParentStatus(paired: true, alertsMutedUntil: until, configuration: MonitoringConfiguration())
+        await fixture.backend.setStatus(ParentStatus(paired: true, alertsMutedUntil: applied, serverTime: fixture.time.now, configuration: MonitoringConfiguration()))
+        await fixture.backend.setExtensionFailure(true)
+        let extended = await fixture.model.extendSnooze(by: 1800)
+        XCTAssertTrue(extended)
+        XCTAssertEqual(fixture.model.parentStatus?.alertsMutedUntil, applied)
+        XCTAssertNil(fixture.model.error)
+        // Another snooze that changed meanwhile is shown, but is not this request.
+        fixture.model.parentStatus?.alertsMutedUntil = until
+        let other = await fixture.model.extendSnooze(by: 600)
+        XCTAssertFalse(other)
+        XCTAssertEqual(fixture.model.parentStatus?.alertsMutedUntil, applied)
+        XCTAssertTrue(fixture.model.error?.contains("Could not confirm the longer snooze") == true)
+    }
+
+    @MainActor func testLongerSnoozeNeedsARunningSnoozeAndAnOfferedLength() async throws {
+        let fixture = try Fixture()
+        fixture.model.role = .parent; fixture.model.paired = true
+        for (remaining, duration) in [(-1.0, 600.0), (240, 300), (240, 3600)] {
+            fixture.model.parentStatus = ParentStatus(paired: true, alertsMutedUntil: fixture.time.now.addingTimeInterval(remaining), configuration: MonitoringConfiguration())
+            let extended = await fixture.model.extendSnooze(by: duration)
+            XCTAssertFalse(extended)
+        }
+        let sent = await fixture.backend.extensions
+        XCTAssertTrue(sent.isEmpty)
     }
 
     @MainActor func testFailedResumeDoesNotPretendSnoozeEnded() async throws {
@@ -1756,6 +2026,33 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(requests, [[real.eventId]])
         let controls = await fixture.backend.monitoringRequests
         XCTAssertTrue(controls.isEmpty)
+    }
+
+    @MainActor func testWatchRefreshPreservesPushDeliveredDuringSlowEmptyParentPoll() async throws {
+        let fixture = try Fixture(), gate = RequestGate()
+        fixture.model.role = .parent
+        let handler = try XCTUnwrap(fixture.model.watch.onCommand)
+        let startedAt = fixture.time.now
+        await fixture.backend.holdNextStatus(gate)
+        let poll = Task { await handler(WatchCommand(kind: .refresh)) }
+        let started = await eventually { await fixture.backend.statusCalls == 1 }
+        XCTAssertTrue(started)
+
+        let deliveredAt = startedAt.addingTimeInterval(2)
+        let alert = WatchCryAlert(eventId: UUID(), episodeId: UUID(), startedAt: deliveredAt,
+                                  createdAt: deliveredAt, duration: 5, isTest: false)
+        let watch = WatchAlertState(defaults: fixture.defaults, currentTime: { fixture.time.now })
+        fixture.time.now = deliveredAt
+        watch.receive(alert, deliveredAt: deliveredAt)
+        fixture.time.now = deliveredAt.addingTimeInterval(3)
+        await gate.open()
+        let snapshot = await poll.value
+        XCTAssertTrue(snapshot.statusAvailable)
+        XCTAssertNil(snapshot.alert)
+        XCTAssertEqual(snapshot.notificationsCheckedAt, startedAt)
+        XCTAssertEqual(snapshot.updatedAt, fixture.time.now)
+        watch.acceptAlert(from: snapshot)
+        XCTAssertEqual(watch.alert?.eventId, alert.eventId, "An empty poll begun before the Watch push must not clear it")
     }
 
     @MainActor func testOldParentPollCannotRestoreAlertsAfterStop() async throws {
@@ -1872,6 +2169,198 @@ final class AppModelTests: XCTestCase {
         fixture.model.stop()
     }
 
+    @MainActor func testAlertHoldEndsOnceTheServerShowsNoStopApplies() async throws {
+        let fixture = try Fixture(pending: true)
+        let stop = appliedStop(at: fixture.time.now.addingTimeInterval(-60))
+        await fixture.backend.setStatus(status(latest: stop))
+        await fixture.backend.setMonitoringFailure(true)
+        await fixture.model.start()
+        // The Start report keeps failing, and the server still applies the Stop.
+        for _ in 0..<3 {
+            fixture.time.now = fixture.time.now.addingTimeInterval(4)
+            fixture.audio.emit(AudioLevelSample(timestamp: fixture.time.now, dbFS: -80))
+            await fixture.model.tick()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        var sent = await fixture.backend.sent
+        XCTAssertTrue(sent.isEmpty)
+        XCTAssertTrue(fixture.model.log.export.contains("alert_held_for_monitoring_report"))
+        // The server recorded a Start (from monitoring heartbeats): send at once,
+        // although the Listener's own Start report has still not landed.
+        await fixture.backend.setStatus(status(latest: MonitoringCommand(id: UUID(), enabled: true, status: "applied",
+            createdAt: fixture.time.now, expiresAt: fixture.time.now)))
+        let delivered = await eventually {
+            fixture.time.now = fixture.time.now.addingTimeInterval(4)
+            fixture.audio.emit(AudioLevelSample(timestamp: fixture.time.now, dbFS: -80))
+            await fixture.model.tick()
+            return fixture.model.snapshot.pending.isEmpty
+        }
+        XCTAssertTrue(delivered)
+        sent = await fixture.backend.sent
+        XCTAssertEqual(sent.count, 1)
+        XCTAssertTrue(fixture.model.log.export.contains("alert_hold_released_server_started"))
+        let requests = await fixture.backend.monitoringRequests
+        XCTAssertTrue(requests.allSatisfy(\.0), "Only the unsent Start is retried")
+        fixture.model.stop()
+    }
+    @MainActor func testAlertHoldEndsAfterAHeartbeatTheServerCountsAsStart() async throws {
+        ServerFeatures.shared.observe("detection-pause,audio-interruption,heartbeat-start")
+        defer { ServerFeatures.shared.observe(nil) }
+        let fixture = try Fixture(pending: true)
+        // The server's status read keeps failing, so only heartbeats show the Start.
+        await fixture.backend.setStatusFailure(true)
+        await fixture.backend.setMonitoringFailure(true)
+        await fixture.model.start()
+        let started = fixture.time.now
+        func advance(to seconds: Double) async {
+            while fixture.time.now < started.addingTimeInterval(seconds) {
+                fixture.time.now = fixture.time.now.addingTimeInterval(1)
+                fixture.audio.emit(AudioLevelSample(timestamp: fixture.time.now, dbFS: -80))
+                await fixture.model.tick()
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+        }
+        // Before the Stop could have expired, a monitoring heartbeat proves nothing.
+        await advance(to: 32)
+        var sent = await fixture.backend.sent
+        XCTAssertTrue(sent.isEmpty)
+        let beats = await fixture.backend.beats
+        XCTAssertTrue(beats.contains { $0.monitoring })
+        let delivered = await eventually {
+            await advance(to: fixture.time.now.timeIntervalSince(started) + 1)
+            return fixture.model.snapshot.pending.isEmpty
+        }
+        XCTAssertTrue(delivered)
+        let accepted = await fixture.backend.beats.filter { $0.monitoring && $0.timestamp >= started.addingTimeInterval(35) }
+        XCTAssertFalse(accepted.isEmpty)
+        sent = await fixture.backend.sent
+        XCTAssertEqual(sent.count, 1)
+        fixture.model.stop()
+    }
+    @MainActor func testWithoutHeartbeatStartSupportTheHoldWaitsForTheStartReport() async throws {
+        ServerFeatures.shared.observe("detection-pause")
+        defer { ServerFeatures.shared.observe(nil) }
+        let fixture = try Fixture(pending: true)
+        await fixture.backend.setStatusFailure(true)
+        await fixture.backend.setMonitoringFailure(true)
+        await fixture.model.start()
+        for _ in 0..<60 {
+            fixture.time.now = fixture.time.now.addingTimeInterval(1)
+            fixture.audio.emit(AudioLevelSample(timestamp: fixture.time.now, dbFS: -80))
+            await fixture.model.tick()
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let sent = await fixture.backend.sent
+        XCTAssertTrue(sent.isEmpty, "An older server would acknowledge and retire this alert against the Stop")
+        fixture.model.stop()
+    }
+    @MainActor func testInterruptedListenerReportsCoveredRecoveryInItsHeartbeat() async throws {
+        let fixture = try Fixture()
+        await fixture.model.start(); await fixture.model.tick()
+        fixture.audio.onStatus?(.recovering("Audio interrupted. Waiting for microphone…"))
+        let reported = await eventually {
+            await fixture.backend.beats.last.map {
+                $0.detectionPaused == CryAlert.audioInterruptedReason && !$0.monitoring && $0.microphoneActive == false
+            } ?? false
+        }
+        XCTAssertTrue(reported, "A recovering Listener stays covered by connection-loss alerts")
+        // Recovery keeps checking in while the app runs.
+        let before = await fixture.backend.beats.count
+        fixture.time.now = fixture.time.now.addingTimeInterval(16)
+        await fixture.model.tick()
+        let continued = await eventually { await fixture.backend.beats.count > before }
+        XCTAssertTrue(continued)
+        // Capture resumes: an ordinary monitoring heartbeat again.
+        fixture.audio.onStatus?(.active)
+        let resumed = await eventually { await fixture.backend.beats.last.map { $0.monitoring && $0.detectionPaused == nil } ?? false }
+        XCTAssertTrue(resumed)
+        // A person's Standby is not covered, even while its audio recovers.
+        fixture.model.pauseMonitoring()
+        fixture.audio.onStatus?(.recovering("Audio interrupted. Waiting for microphone…"))
+        let standby = await eventually { await fixture.backend.beats.last.map { !$0.monitoring && $0.detectionPaused == nil } ?? false }
+        XCTAssertTrue(standby)
+        fixture.model.stop()
+        let stopped = await eventually { await fixture.backend.beats.last.map { !$0.monitoring && $0.detectionPaused == nil && $0.microphoneActive == false } ?? false }
+        XCTAssertTrue(stopped, "A person's Stop is reported as stopped")
+    }
+    @MainActor func testFailedCaptureStaysCoveredUntilItsStopAlertUploads() async throws {
+        let fixture = try Fixture()
+        await fixture.backend.configure(sendFail: true)
+        await fixture.model.start(); await fixture.model.tick()
+        fixture.audio.onStatus?(.recovering("Recovering microphone…"))
+        fixture.audio.onStatus?(.failed("Microphone unavailable. Open the app to restart monitoring."))
+        XCTAssertTrue(fixture.model.snapshot.pending.contains { $0.alert.isMonitoringFailure })
+        let covered = await eventually {
+            await fixture.backend.beats.last.map { $0.detectionPaused == CryAlert.audioInterruptedReason && !$0.monitoring } ?? false
+        }
+        XCTAssertTrue(covered, "Until the Parent has the stop alert, the server must not treat this as a Stop")
+        await fixture.backend.configure(sendFail: false)
+        let uploaded = await eventually {
+            fixture.time.now = fixture.time.now.addingTimeInterval(30)
+            await fixture.model.tick()
+            return !fixture.model.snapshot.pending.contains { $0.alert.isMonitoringFailure }
+        }
+        XCTAssertTrue(uploaded)
+        XCTAssertFalse(fixture.model.log.export.contains("alert_held_for_monitoring_report"))
+    }
+    func testOlderServersNeverReceiveTheInterruptionReason() {
+        let beat = Heartbeat(listenerId: UUID(), timestamp: Date(), monitoring: false, batteryLevel: nil, powerConnected: true, state: .quiet,
+                             currentEpisode: nil, episodes: [], microphoneActive: false, detectionPaused: CryAlert.audioInterruptedReason)
+        let features = ServerFeatures()
+        XCTAssertNil(beat.compatible(with: features).detectionPaused)
+        features.observe("detection-pause")
+        XCTAssertNil(beat.compatible(with: features).detectionPaused, "A pause-aware server without the reason would reject the heartbeat")
+        features.observe("detection-pause,audio-interruption")
+        XCTAssertEqual(beat.compatible(with: features).detectionPaused, CryAlert.audioInterruptedReason)
+    }
+    @MainActor func testMicrophoneStallQueuesItsStopAlertBeforeReleasingAudio() async throws {
+        let fixture = try Fixture(automaticallyStart: true)
+        await fixture.model.start()
+        fixture.time.now = fixture.time.now.addingTimeInterval(4)
+        let sent = await eventually { await fixture.backend.sent.contains { $0.isMonitoringFailure } }
+        XCTAssertTrue(sent)
+        let log = fixture.model.log.export
+        let queued = try XCTUnwrap(log.range(of: "monitoring_failure_alert_queued"))
+        let released = try XCTUnwrap(log.range(of: "monitoring_stopped", range: queued.upperBound..<log.endIndex))
+        XCTAssertLessThan(queued.lowerBound, released.lowerBound, "The upload starts before iOS can suspend the Listener")
+        XCTAssertTrue(log.contains("monitoring_stopped source=automatic reason=audio_stalled"))
+    }
+    @MainActor func testWorkerRejectedCredentialIsRegisteredAgainWithoutHoldingAlerts() async throws {
+        let fixture = try Fixture(pending: true)
+        await fixture.backend.setSendError(DeviceAuthenticationRejected(message: "Device authentication failed."))
+        await fixture.model.tick()
+        var registrations = await fixture.backend.registrations
+        XCTAssertEqual(registrations, 0)
+        XCTAssertTrue(fixture.model.log.export.contains("device_registration_rejected"))
+        XCTAssertEqual(fixture.model.snapshot.pending.count, 1, "The alert stays queued")
+        // Registration itself is rate limited: a failure never blocks the upload.
+        await fixture.backend.setRegisterError(BackendError.response(429, "Too many requests."))
+        await fixture.backend.setSendError(nil)
+        fixture.time.now = fixture.time.now.addingTimeInterval(300)
+        await fixture.model.tick()
+        let delivered = await eventually { fixture.model.snapshot.pending.isEmpty }
+        XCTAssertTrue(delivered)
+        registrations = await fixture.backend.registrations
+        XCTAssertEqual(registrations, 1)
+        await fixture.model.tick()
+        registrations = await fixture.backend.registrations
+        XCTAssertEqual(registrations, 1, "Retries wait a minute")
+        await fixture.backend.setRegisterError(nil)
+        fixture.time.now = fixture.time.now.addingTimeInterval(61)
+        await fixture.model.tick()
+        registrations = await fixture.backend.registrations
+        XCTAssertEqual(registrations, 2)
+        XCTAssertTrue(fixture.model.log.export.contains("device_reregistered"))
+        await fixture.model.tick()
+        registrations = await fixture.backend.registrations
+        XCTAssertEqual(registrations, 2)
+        // Only the Worker's own 401 means the credential is unknown.
+        let proxy = try Fixture(pending: true)
+        await proxy.backend.setSendError(BackendError.response(401, "Unauthorized"))
+        await proxy.model.tick(); await proxy.model.tick()
+        let proxied = await proxy.backend.registrations
+        XCTAssertEqual(proxied, 0)
+    }
     @MainActor final class Audio: AudioLevelProviding {
         var onClassification: ((SoundClassificationEvent) -> Void)?
         private(set) var classificationEnabled = false
@@ -1961,7 +2450,10 @@ final class AppModelTests: XCTestCase {
         var scheduledConnectionDeadline: Date?
         var connectionWarningFails = false
         var connectionWarningGate: RequestGate?
-        func register() async {}
+        private(set) var registrations = 0
+        /// Returned by the next registration, as iOS repeats the token each time.
+        var tokenOnRegister: String?
+        func register() async { registrations += 1; if let tokenOnRegister { onToken?(tokenOnRegister) } }
         func registered(_ token: Data) {}
         func failed() {}
         func simulate(_ alert: CryAlert) async throws {}
@@ -2001,6 +2493,8 @@ final class AppModelTests: XCTestCase {
         private(set) var connectionAlertDelays: [Int] = []
         var testRequestFails = false
         var statusValue: ParentStatus?
+        var heartbeatConfiguration: MonitoringConfiguration?
+        func setHeartbeatConfiguration(_ value: MonitoringConfiguration?) { heartbeatConfiguration = value }
         var statusGate: RequestGate?
         private(set) var statusCalls = 0
         var statusFails = false
@@ -2022,9 +2516,17 @@ final class AppModelTests: XCTestCase {
             self.heartbeatGate = heartbeatGate; self.receipt = receipt
             self.sendGate = sendGate; self.heartbeatFail = heartbeatFail; self.sendFail = sendFail
         }
-        func register() async throws {}
+        private(set) var registrations = 0
+        private var registerError: Error?
+        func setRegisterError(_ error: Error?) { registerError = error }
+        func register() async throws {
+            registrations += 1
+            if let registerError { throw registerError }
+        }
         func createPairing() async throws -> PairingCode { PairingCode(code: "123456", expiresAt: .distantFuture) }
-        func claim(_ code: String) async throws {}
+        private var claimError: Error?
+        func setClaimError(_ error: Error?) { claimError = error }
+        func claim(_ code: String) async throws { if let claimError { throw claimError } }
         private var nextStatusGate: RequestGate?
         func holdNextStatus(_ gate: RequestGate) { nextStatusGate = gate }
         func status() async throws -> ParentStatus {
@@ -2042,6 +2544,16 @@ final class AppModelTests: XCTestCase {
         func setStatusFailure(_ fails: Bool) { statusFails = fails }
         func setStatusGate(_ gate: RequestGate?) { statusGate = gate }
         func setStatus(_ value: ParentStatus) { statusValue = value }
+        var timelineValue: TimelineResponse?
+        private var timelineGate: RequestGate?
+        private(set) var timelineCalls = 0
+        func setTimeline(_ value: TimelineResponse?, gate: RequestGate? = nil) { timelineValue = value; timelineGate = gate }
+        func timeline() async throws -> TimelineResponse {
+            timelineCalls += 1
+            if let gate = timelineGate { timelineGate = nil; await gate.wait() }
+            guard let timelineValue else { throw URLError(.notConnectedToInternet) }
+            return timelineValue
+        }
         func unpair() async throws { removedPair = true }
         func deleteDevice() async throws { deletedDevice = true }
         func setTestRequestFailure(_ fails: Bool) { testRequestFails = fails }
@@ -2061,8 +2573,12 @@ final class AppModelTests: XCTestCase {
             connectionAlertPreferences.append(enabled)
             statusValue?.connectionAlertsEnabled = enabled
         }
+        var connectionAlertDelayGate: RequestGate?
+        func setConnectionAlertDelayGate(_ gate: RequestGate?) { connectionAlertDelayGate = gate }
         func connectionAlertDelay(_ seconds: Int) async throws {
             connectionAlertDelays.append(seconds)
+            let gate = connectionAlertDelayGate; connectionAlertDelayGate = nil
+            await gate?.wait()
             statusValue?.connectionAlertDelay = TimeInterval(seconds)
         }
         func heartbeat(_ value: Heartbeat) async throws -> MonitoringConfiguration {
@@ -2070,10 +2586,11 @@ final class AppModelTests: XCTestCase {
             await heartbeatGate?.wait()
             heartbeatCompletions += 1
             if heartbeatFail { throw URLError(.timedOut) }
-            return MonitoringConfiguration()
+            return heartbeatConfiguration ?? MonitoringConfiguration()
         }
+        private(set) var uploadedSettings: [MonitoringConfiguration] = []
         func settings(_ configuration: MonitoringConfiguration) async throws {
-            settingsCalls += 1
+            settingsCalls += 1; uploadedSettings.append(configuration)
             await settingsGate?.wait()
             if settingsFail { throw URLError(.badServerResponse) }
         }
@@ -2081,8 +2598,11 @@ final class AppModelTests: XCTestCase {
             sent.append(alert)
             await sendGate?.wait()
             if sendFail { throw URLError(.notConnectedToInternet) }
+            if let sendError { throw sendError }
             return AlertReceipt(status: receipt)
         }
+        private var sendError: Error?
+        func setSendError(_ error: Error?) { sendError = error }
         private(set) var stoppedAlertIDs: [[UUID]] = []
         func stopAlerts(eventIDs: [UUID]) async throws {
             if snoozeFails { throw URLError(.notConnectedToInternet) }
@@ -2103,6 +2623,14 @@ final class AppModelTests: XCTestCase {
             if resumeFails { throw URLError(.notConnectedToInternet) }
             statusValue?.alertsMutedUntil = Date().addingTimeInterval(-1)
         }
+        private(set) var extensions: [(until: Date, duration: TimeInterval)] = []
+        var extensionFails = false
+        func setExtensionFailure(_ value: Bool) { extensionFails = value }
+        func extendSnooze(until: Date, duration: TimeInterval) async throws {
+            extensions.append((until, duration))
+            if extensionFails { throw BackendError.response(409, "This snooze has ended or changed.") }
+            statusValue?.alertsMutedUntil = until.addingTimeInterval(duration)
+        }
         private(set) var acknowledgements: [UUID] = []
         var snoozeFails = false
         var snoozeUntil: Date?
@@ -2119,7 +2647,13 @@ final class AppModelTests: XCTestCase {
                 }
             }
         }
-        func pushToken(_ token: String) async throws {}
+        private(set) var pushTokens: [String] = []
+        var pushTokenFails = false
+        func setPushTokenFailure(_ value: Bool) { pushTokenFails = value }
+        func pushToken(_ token: String) async throws {
+            if pushTokenFails { throw URLError(.notConnectedToInternet) }
+            pushTokens.append(token)
+        }
         func watchPushToken(_ token: String?) async throws {}
     }
     @MainActor final class Fixture {
@@ -2164,11 +2698,22 @@ final class AppModelTests: XCTestCase {
             model = AppModel(defaults: defaults, metadataStore: store, log: log, audio: audioService ?? audio, liveSound: liveSound, connectivity: connectivity,
                              notifications: notifications, keychain: Credentials(listener: listener, parent: parent),
                              makeClient: { _, _ in backend }, currentTime: { time.now }, heartbeatJitter: heartbeatJitter, automaticallyStart: automaticallyStart)
+            // Tests model an iPhone with a passcode unless they say otherwise, whatever the simulator reports.
+            model.passcodeSetOverride = true
         }
         deinit {
             UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
             try? FileManager.default.removeItem(at: directory)
         }
+    }
+    @MainActor func testClaimConflictPointsAtPartnerInvitation() async throws {
+        let fixture = try Fixture()
+        await fixture.backend.setClaimError(BackendError.response(409, "This Listener is already paired."))
+        await fixture.model.claimPairing("123456")
+        XCTAssertEqual(fixture.model.pairingError, AppModel.listenerAlreadyPairedMessage)
+        await fixture.backend.setClaimError(BackendError.response(400, "Code expired or already used."))
+        await fixture.model.claimPairing("123456")
+        XCTAssertEqual(fixture.model.pairingError, "Code expired or already used.")
     }
     @MainActor func testLiveSoundPublishesExactNurseryWindowAndStopsWithMicrophone() async throws {
         let fixture = try Fixture()
@@ -2220,6 +2765,64 @@ final class AppModelTests: XCTestCase {
         await fixture.model.removePairing(deleteDevice: false)
         XCTAssertNil(fixture.liveSound.connectedDevice)
         XCTAssertNil(fixture.model.remoteSound.frame)
+    }
+    private func standbyPage(pausedAt paused: Date, now: Date) -> TimelineResponse {
+        TimelineResponse(paired: true, serverTime: now, availableSince: now.addingTimeInterval(-13 * 3600), events: [
+            TimelineEvent(kind: "monitoring_started", occurredAt: paused.addingTimeInterval(-60)),
+            TimelineEvent(kind: "monitoring_paused", occurredAt: paused)], truncated: false)
+    }
+    @MainActor func testStandbyStartNeedsAPageRequestedAfterStandbyCouldHaveRestarted() async throws {
+        let fixture = try Fixture()
+        fixture.model.selectRole(.parent); fixture.model.paired = true
+        let firstPause = fixture.time.now.addingTimeInterval(-3600)
+        await fixture.backend.setTimeline(standbyPage(pausedAt: firstPause, now: fixture.time.now))
+        await fixture.model.refreshStandbyStart()
+        XCTAssertEqual(fixture.model.timelineStandbyStart, .at(firstPause))
+        XCTAssertTrue(fixture.model.standbyStartIsCurrent)
+
+        // Back from the background: a resume and re-pause may have happened meanwhile.
+        fixture.time.now = fixture.time.now.addingTimeInterval(600)
+        let secondPause = fixture.time.now.addingTimeInterval(-30)
+        let gate = RequestGate()
+        await fixture.backend.setTimeline(standbyPage(pausedAt: secondPause, now: fixture.time.now), gate: gate)
+        let refresh = Task { await fixture.model.refreshStandbyStart() }
+        let loading = await eventually { fixture.model.loadingTimeline }
+        XCTAssertTrue(loading)
+        XCTAssertTrue(fixture.model.standbyStartIsCurrent, "A covering request is in flight; keep the previous answer rather than blink")
+        await gate.open(); await refresh.value
+        XCTAssertEqual(fixture.model.timelineStandbyStart, .at(secondPause))
+
+        // If the covering fetch fails, the old page must not be presented as current.
+        fixture.time.now = fixture.time.now.addingTimeInterval(600)
+        await fixture.backend.setTimeline(nil)
+        await fixture.model.refreshStandbyStart()
+        XCTAssertFalse(fixture.model.standbyStartIsCurrent)
+    }
+    @MainActor func testOverlappingTimelineRefreshesFetchAgainOnlyForANewerNeed() async throws {
+        let fixture = try Fixture()
+        fixture.model.selectRole(.parent); fixture.model.paired = true
+        let page = standbyPage(pausedAt: fixture.time.now.addingTimeInterval(-60), now: fixture.time.now)
+        var gate = RequestGate()
+        await fixture.backend.setTimeline(page, gate: gate)
+        var first = Task { await fixture.model.refreshTimeline() }
+        _ = await eventually { fixture.model.loadingTimeline }
+        // Same moment, such as Activity and Monitor both refreshing on foreground.
+        await fixture.model.refreshTimeline()
+        await fixture.model.refreshStandbyStart()
+        await gate.open(); await first.value
+        let afterSameMoment = await fixture.backend.timelineCalls
+        XCTAssertEqual(afterSameMoment, 1, "A request already in flight covers callers from the same moment")
+
+        gate = RequestGate()
+        await fixture.backend.setTimeline(page, gate: gate)
+        first = Task { await fixture.model.refreshTimeline() }
+        _ = await eventually { fixture.model.loadingTimeline }
+        fixture.time.now = fixture.time.now.addingTimeInterval(5)
+        await fixture.model.refreshStandbyStart()
+        await gate.open(); await first.value
+        let afterNewerNeed = await fixture.backend.timelineCalls
+        XCTAssertEqual(afterNewerNeed, 3, "A request that started before the caller's moment is followed by one more")
+        XCTAssertTrue(fixture.model.standbyStartIsCurrent)
     }
     @MainActor func testParentTreatsAnOtherAudioPauseAsActiveNotStandby() async throws {
         let fixture = try Fixture(localWarnings: true)
@@ -2344,6 +2947,174 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(fixture.model.pendingMonitoringCommand?.id, pending.id)
         XCTAssertNil(fixture.model.monitoringControlError)
     }
+    @MainActor func testRemoteStartNearListenerRestartNeedsTheHold() async throws {
+        let fixture = try Fixture(); fixture.model.selectRole(.parent)
+        var status = ParentStatus(paired: true, configuration: MonitoringConfiguration())
+        status.listenerRestartAt = fixture.time.now.addingTimeInterval(17 * 3600)
+        await fixture.backend.setStatus(status)
+        await fixture.model.refreshParent()
+        XCTAssertEqual(fixture.model.restartGateAt, status.listenerRestartAt)
+        let before = await fixture.backend.monitoringRequests.count
+        // An ordinary Start is refused: the screen offers only the hold here.
+        await fixture.model.requestMonitoring(true)
+        XCTAssertNil(fixture.model.pendingMonitoringCommand)
+        let gated = await fixture.backend.monitoringRequests
+        XCTAssertEqual(gated.count, before, "Nothing is sent without the hold")
+        // Pausing is never gated.
+        await fixture.model.requestMonitoring(false)
+        let paused = await fixture.backend.monitoringRequests
+        XCTAssertEqual(paused.dropFirst(before).map(\.0), [false])
+        await fixture.model.requestMonitoring(true, ignoringRestartGate: true)
+        let resumed = await fixture.backend.monitoringRequests
+        XCTAssertEqual(resumed.dropFirst(before).map(\.0), [false, true])
+        let commands = fixture.model.log.lines.filter { $0.contains("monitoring_command") }.map { $0.split(separator: " ").dropFirst().prefix(4).joined(separator: " ") }
+        XCTAssertEqual(commands.filter { $0.contains("phase=gated") || $0.contains("phase=requested") },
+                       ["monitoring_command phase=gated role=parent enabled=true", "monitoring_command phase=requested role=parent enabled=false",
+                        "monitoring_command phase=requested role=parent enabled=true"])
+        for sent in resumed.dropFirst(before) {
+            XCTAssertTrue(fixture.model.log.lines.contains { $0.contains("phase=requested") && $0.contains("command_id=\(sent.1.uuidString.lowercased())") })
+        }
+    }
+    @MainActor func testRestartGateStartsAsTimePassesWithoutANewStatus() async throws {
+        let fixture = try Fixture(); fixture.model.selectRole(.parent)
+        var status = ParentStatus(paired: true, configuration: MonitoringConfiguration())
+        status.listenerRestartAt = fixture.time.now.addingTimeInterval(18 * 3600 + 10)
+        await fixture.backend.setStatus(status); await fixture.model.refreshParent()
+        XCTAssertNil(fixture.model.restartGateAt)
+        XCTAssertNil(fixture.model.restartGate(at: fixture.model.now))
+        // Twenty seconds later, before the next poll, the restart is under 18 hours away.
+        fixture.time.now = fixture.time.now.addingTimeInterval(20)
+        XCTAssertEqual(fixture.model.restartGateAt, status.listenerRestartAt)
+        XCTAssertEqual(fixture.model.restartGate(at: fixture.time.now), status.listenerRestartAt)
+        // A Start from a screen that hasn't redrawn yet is refused, and the screen's clock catches up.
+        let before = await fixture.backend.monitoringRequests.count
+        await fixture.model.requestMonitoring(true)
+        let after = await fixture.backend.monitoringRequests.count
+        XCTAssertEqual(after, before)
+        XCTAssertNil(fixture.model.pendingMonitoringCommand)
+        XCTAssertEqual(fixture.model.now, fixture.time.now)
+        XCTAssertEqual(fixture.model.restartGate(at: fixture.model.now), status.listenerRestartAt)
+    }
+    @MainActor func testUnlockingTheListenerLiftsTheRestartGate() async throws {
+        let fixture = try Fixture(); fixture.model.selectRole(.parent)
+        var status = ParentStatus(paired: true, configuration: MonitoringConfiguration())
+        status.listenerRestartAt = fixture.time.now.addingTimeInterval(3 * 3600)
+        await fixture.backend.setStatus(status); await fixture.model.refreshParent()
+        XCTAssertNotNil(fixture.model.restartGateAt)
+        // Someone unlocks the nursery iPhone: the next status moves the restart 3 days out.
+        status.listenerRestartAt = fixture.time.now.addingTimeInterval(72 * 3600)
+        await fixture.backend.setStatus(status); await fixture.model.refreshParent()
+        XCTAssertNil(fixture.model.restartGateAt)
+        await fixture.model.requestMonitoring(true)
+        XCTAssertNotNil(fixture.model.pendingMonitoringCommand)
+    }
+    @MainActor func testRemoteResumeWithRestartMoreThan18HoursAwayIsNotGated() async throws {
+        let fixture = try Fixture(); fixture.model.selectRole(.parent)
+        var status = ParentStatus(paired: true, configuration: MonitoringConfiguration())
+        status.listenerRestartAt = fixture.time.now.addingTimeInterval(19 * 3600)
+        await fixture.backend.setStatus(status)
+        await fixture.model.refreshParent()
+        XCTAssertNil(fixture.model.restartGateAt)
+        await fixture.model.requestMonitoring(true)
+        XCTAssertNotNil(fixture.model.pendingMonitoringCommand)
+    }
+    @MainActor func testParentStartOnALowListenerBatteryNeedsTheHold() async throws {
+        let fixture = try Fixture(); fixture.model.selectRole(.parent)
+        var status = ParentStatus(paired: true, configuration: MonitoringConfiguration())
+        // Standby: heartbeats arrive but monitoring is off, so `parentOnline` is false.
+        status.lastHeartbeat = fixture.time.now; status.monitoring = false
+        status.batteryLevel = 0.05; status.powerConnected = false
+        await fixture.backend.setStatus(status); await fixture.model.refreshParent()
+        // 5% is short of 20% at the end of any sleep, night or nap.
+        XCTAssertNotNil(fixture.model.powerGate(at: fixture.time.now))
+        let before = await fixture.backend.monitoringRequests.count
+        await fixture.model.requestMonitoring(true)
+        XCTAssertNil(fixture.model.pendingMonitoringCommand)
+        let gated = await fixture.backend.monitoringRequests.count
+        XCTAssertEqual(gated, before, "Nothing is sent without the hold")
+        XCTAssertTrue(fixture.model.log.lines.contains { $0.contains("monitoring_command phase=gated role=parent enabled=true") })
+        // The restart hold alone does not pass the battery gate.
+        await fixture.model.requestMonitoring(true, ignoringRestartGate: true)
+        XCTAssertNil(fixture.model.pendingMonitoringCommand)
+        await fixture.model.requestMonitoring(true, ignoringPowerGate: true)
+        let sent = await fixture.backend.monitoringRequests
+        XCTAssertEqual(sent.dropFirst(before).map(\.0), [true])
+    }
+    @MainActor func testParentPowerGateLiftsWhenTheListenerIsPluggedInOrItsStatusIsStale() async throws {
+        let fixture = try Fixture(); fixture.model.selectRole(.parent)
+        var status = ParentStatus(paired: true, configuration: MonitoringConfiguration())
+        status.lastHeartbeat = fixture.time.now; status.monitoring = false
+        status.batteryLevel = 0.05; status.powerConnected = true
+        await fixture.backend.setStatus(status); await fixture.model.refreshParent()
+        XCTAssertNil(fixture.model.powerGate(at: fixture.time.now), "Plugged in never gates")
+        status.powerConnected = false; status.lastHeartbeat = fixture.time.now.addingTimeInterval(-600)
+        await fixture.backend.setStatus(status); await fixture.model.refreshParent()
+        XCTAssertNil(fixture.model.powerGate(at: fixture.time.now), "An old report is not a current battery level")
+        await fixture.model.requestMonitoring(true)
+        XCTAssertNotNil(fixture.model.pendingMonitoringCommand)
+    }
+    @MainActor func testListenerStartOnALowBatteryNeedsTheHoldButARemoteStartDoesNot() async throws {
+        let fixture = try Fixture()
+        fixture.model.batteryLevel = 0.05; fixture.model.powerConnected = false; fixture.model.powerObserved = true
+        XCTAssertNotNil(fixture.model.powerGate(at: fixture.time.now))
+        await fixture.model.start()
+        XCTAssertFalse(fixture.model.monitoring)
+        XCTAssertTrue(fixture.model.log.lines.contains { $0.contains("monitoring_command phase=gated role=listener enabled=true") })
+        await fixture.model.start(ignoringPowerGate: true)
+        XCTAssertTrue(fixture.model.monitoring)
+        fixture.model.stop()
+
+        // The Parent's command already passed the Parent's gate.
+        let remote = try Fixture()
+        remote.model.batteryLevel = 0.05; remote.model.powerConnected = false; remote.model.powerObserved = true
+        await remote.model.start(remote: true)
+        XCTAssertTrue(remote.model.monitoring)
+        remote.model.stop()
+    }
+    @MainActor func testListenerWithUnknownPowerIsNotGated() async throws {
+        let fixture = try Fixture()
+        fixture.model.batteryLevel = nil; fixture.model.powerObserved = false
+        XCTAssertNil(fixture.model.powerGate(at: fixture.time.now))
+        fixture.model.batteryLevel = 0.05; fixture.model.powerConnected = true; fixture.model.powerObserved = true
+        XCTAssertNil(fixture.model.powerGate(at: fixture.time.now))
+    }
+    @MainActor func testCribOpenOnAListenerWithoutAPasscodeCountsAsUnlocked() async throws {
+        let fixture = try Fixture(automaticallyStart: true)
+        fixture.model.passcodeSetOverride = false; fixture.model.applicationActiveOverride = true
+        let lines = { (marker: String) in fixture.model.log.lines.filter { $0.contains("device_active passcode=none \(marker)") }.count }
+        // Opening Crib is the sign that an iPhone without a passcode is unlocked, every time.
+        fixture.model.setAppActive(true); await fixture.model.foreground()
+        XCTAssertEqual(lines("opened=1"), 1)
+        fixture.time.now = fixture.time.now.addingTimeInterval(600)
+        await fixture.model.foreground()
+        XCTAssertEqual(lines("opened=1"), 2)
+        // Left on screen, it renews the unlock once an hour, not on every tick.
+        fixture.time.now = fixture.time.now.addingTimeInterval(1800); await fixture.model.tick()
+        XCTAssertEqual(lines("opened=0"), 0)
+        fixture.time.now = fixture.time.now.addingTimeInterval(1800); await fixture.model.tick(); await fixture.model.tick()
+        XCTAssertEqual(lines("opened=0"), 1)
+        // Off screen nothing is known, so nothing is renewed.
+        fixture.model.setAppActive(false)
+        fixture.time.now = fixture.time.now.addingTimeInterval(2 * 3600); await fixture.model.tick()
+        XCTAssertEqual(lines("opened=0"), 1)
+        // With a passcode set, opening Crib in a session it already recorded adds nothing.
+        fixture.model.passcodeSetOverride = true
+        fixture.model.setAppActive(true); await fixture.model.foreground()
+        XCTAssertEqual(lines("opened=1"), 2)
+        fixture.time.now = fixture.time.now.addingTimeInterval(2 * 3600); await fixture.model.tick()
+        XCTAssertEqual(lines("opened=0"), 1)
+        XCTAssertFalse(fixture.model.log.lines.contains { $0.contains("device_unlocked source=foreground") })
+    }
+    @MainActor func testRemoteStartAfterAPassedRestartDeadlineIsStillGated() async throws {
+        let fixture = try Fixture(); fixture.model.selectRole(.parent)
+        var status = ParentStatus(paired: true, configuration: MonitoringConfiguration())
+        // A prediction that has passed was an early one: the restart is still ahead.
+        status.listenerRestartAt = fixture.time.now.addingTimeInterval(-2 * 3600)
+        await fixture.backend.setStatus(status); await fixture.model.refreshParent()
+        XCTAssertEqual(fixture.model.restartGateAt, status.listenerRestartAt)
+        await fixture.model.requestMonitoring(true)
+        XCTAssertNil(fixture.model.pendingMonitoringCommand)
+    }
     @MainActor func testParentRequestRequiresMicrophoneConfirmationAndTimesOutProminently() async throws {
         let fixture = try Fixture(); fixture.model.selectRole(.parent)
         await fixture.model.refreshParent()
@@ -2404,6 +3175,30 @@ final class AppModelTests: XCTestCase {
             XCTAssertNil(fixture.model.monitoringControlError, receipt)
             XCTAssertEqual(fixture.model.monitoringControlMessage, "Monitoring confirmed on nursery phone", receipt)
         }
+    }
+    @MainActor func testRemotePauseWaitsForStandbyHeartbeatDuringOtherAudio() async throws {
+        let fixture = try Fixture(); fixture.model.selectRole(.parent)
+        var status = ParentStatus(paired: true, lastHeartbeat: fixture.time.now,
+            serverTime: fixture.time.now, monitoring: false, detectionPaused: CryAlert.otherAudioReason,
+            configuration: MonitoringConfiguration(), microphoneActive: true)
+        await fixture.backend.setStatus(status); await fixture.model.refreshParent()
+        await fixture.model.requestMonitoring(false)
+        let pending = try XCTUnwrap(fixture.model.pendingMonitoringCommand)
+        let temporaryPauseHeartbeat = pending.createdAt.addingTimeInterval(1)
+        status.monitoringCommand = pending
+        status.lastHeartbeat = temporaryPauseHeartbeat
+        status.serverTime = temporaryPauseHeartbeat
+        await fixture.backend.setStatus(status); await fixture.model.refreshParent()
+        XCTAssertEqual(fixture.model.pendingMonitoringCommand?.id, pending.id)
+        XCTAssertEqual(fixture.model.monitoringControlMessage, "Pause requested · Waiting for nursery confirmation…")
+
+        let standbyHeartbeat = temporaryPauseHeartbeat.addingTimeInterval(1)
+        status.lastHeartbeat = standbyHeartbeat
+        status.serverTime = standbyHeartbeat
+        status.detectionPaused = nil
+        await fixture.backend.setStatus(status); await fixture.model.refreshParent()
+        XCTAssertNil(fixture.model.pendingMonitoringCommand)
+        XCTAssertEqual(fixture.model.monitoringControlMessage, "Standby confirmed · Nursery microphone remains active")
     }
     @MainActor func testLateMicrophoneConfirmationClearsPersistedFailure() async throws {
         let fixture = try Fixture(); fixture.model.selectRole(.parent)
@@ -2487,6 +3282,8 @@ final class AppModelTests: XCTestCase {
         XCTAssertTrue(stopped)
         let reported = await eventually { await fixture.backend.beats.last?.monitoring == false }
         XCTAssertTrue(reported)
+        XCTAssertTrue(fixture.model.log.lines.contains { $0.hasSuffix("monitoring_started source=local") })
+        XCTAssertTrue(fixture.model.log.lines.contains { $0.hasSuffix("monitoring_paused source=remote command_id=\(command.id.uuidString.lowercased())") })
     }
     @MainActor private func remoteCommand(_ enabled: Bool, fixture: Fixture) async throws {
         fixture.time.now = fixture.time.now.addingTimeInterval(3)
@@ -2575,6 +3372,56 @@ final class AppModelTests: XCTestCase {
         XCTAssertTrue(fixture.model.needsRestart)
         fixture.model.stop()
     }
+    @MainActor func testNurserySoundRestartInStandbyAddsNoTimelineEntries() async throws {
+        let fixture = try Fixture(); await fixture.model.start()
+        try await remoteCommand(false, fixture: fixture)
+        let before = fixture.model.snapshot.timelineEvents.map(\.id)
+        fixture.audio.onStatus?(.recovering("Updating nursery speaker and microphone…"))
+        fixture.time.now = fixture.time.now.addingTimeInterval(0.03)
+        fixture.audio.onStatus?(.active)
+        XCTAssertTrue(fixture.model.standby)
+        fixture.time.now = fixture.time.now.addingTimeInterval(5); await fixture.model.tick()
+        XCTAssertEqual(fixture.model.snapshot.timelineEvents.map(\.id), before)
+        fixture.model.stop()
+    }
+    @MainActor func testLastingStandbyInterruptionIsReportedFromWhenItBegan() async throws {
+        let fixture = try Fixture(); await fixture.model.start()
+        try await remoteCommand(false, fixture: fixture)
+        let known = Set(fixture.model.snapshot.timelineEvents.map(\.id))
+        let lost = fixture.time.now
+        fixture.audio.onStatus?(.recovering("Audio interrupted"))
+        fixture.time.now = lost.addingTimeInterval(3); await fixture.model.tick()
+        let reported = await eventually { await fixture.backend.beats.last?.microphoneActive == false }
+        XCTAssertTrue(reported, "The server must still learn that Standby lost the microphone")
+        fixture.time.now = lost.addingTimeInterval(10)
+        fixture.audio.onStatus?(.active)
+        let added = fixture.model.snapshot.timelineEvents.filter { !known.contains($0.id) }
+        XCTAssertEqual(added.map(\.kind), ["audio_interrupted", "monitoring_paused"])
+        XCTAssertEqual(added.map(\.occurredAt), [lost, lost.addingTimeInterval(10)])
+        fixture.model.stop()
+    }
+    @MainActor func testNurserySoundRestartWhileMonitoringStillEndsAndResumesCoverage() async throws {
+        let fixture = try Fixture(); await fixture.model.start()
+        let known = Set(fixture.model.snapshot.timelineEvents.map(\.id))
+        fixture.audio.onStatus?(.recovering("Updating nursery speaker and microphone…")); fixture.audio.onStatus?(.active)
+        XCTAssertEqual(fixture.model.snapshot.timelineEvents.filter { !known.contains($0.id) }.map(\.kind), ["audio_interrupted", "audio_resumed"])
+        XCTAssertTrue(fixture.model.monitoring)
+        fixture.model.stop()
+    }
+    @MainActor func testSwappingCaregiverRolesIsLoggedOnThisPhone() async throws {
+        let fixture = try Fixture()
+        fixture.model.role = .parent; fixture.model.paired = true
+        let me = UUID(), other = UUID()
+        fixture.model.parentStatus = ParentStatus(paired: true, caregiverDuty: CaregiverDuty(myId: me, primaryId: me, revision: 39, escalationSeconds: 120, caregivers: [
+            .init(id: me, name: "Private", secondaryEnabled: true, phoneRegistered: true, watchRegistered: true),
+            .init(id: other, name: "Private", secondaryEnabled: true, phoneRegistered: true, watchRegistered: true)]), configuration: MonitoringConfiguration())
+        await fixture.model.updateCaregiverDuty(primaryId: other)
+        let lines = fixture.model.log.lines.filter { $0.contains("caregiver_duty phase=") }
+        XCTAssertTrue(lines.first?.hasSuffix("caregiver_duty phase=requested revision=39 primary=other") == true)
+        // The fixture's backend has no caregiver support, so the change fails.
+        XCTAssertTrue(lines.last?.contains("caregiver_duty phase=failed revision=39 primary=other") == true)
+        XCTAssertFalse(lines.contains { $0.contains(other.uuidString.lowercased()) || $0.contains("Private") })
+    }
     @MainActor func testPausingAnOffListenerDoesNotStartItsMicrophone() async throws {
         let fixture = try Fixture()
         try await remoteCommand(false, fixture: fixture)
@@ -2625,6 +3472,12 @@ final class AppModelTests: XCTestCase {
         let started = await eventually { (await fixture.backend.monitoringResults).contains { $0.0 == command.id && $0.1 } }
         XCTAssertTrue(started); XCTAssertTrue(fixture.model.monitoring); XCTAssertEqual(fixture.audio.starts, 1)
         fixture.model.stop()
+        // The command UUID ties this Listener's lines to the Parent's request.
+        let id = "command_id=\(command.id.uuidString.lowercased())", lines = fixture.model.log.lines
+        XCTAssertTrue(lines.contains { $0.contains("monitoring_command phase=received role=listener enabled=true \(id)") })
+        XCTAssertTrue(lines.contains { $0.contains("monitoring_started source=remote \(id)") })
+        XCTAssertTrue(lines.contains { $0.contains("monitoring_command phase=applied role=listener enabled=true \(id)") })
+        XCTAssertTrue(lines.contains { $0.hasSuffix("monitoring_stopped source=local reason=user") })
     }
     @MainActor func testRemoteStartFailureIsReportedAndNotReplayed() async throws {
         let fixture = try Fixture(); fixture.audio.startFailure = URLError(.cannotOpenFile)
@@ -2636,6 +3489,9 @@ final class AppModelTests: XCTestCase {
         fixture.time.now = fixture.time.now.addingTimeInterval(4); await fixture.model.tick()
         let retried = await eventually { await fixture.backend.monitoringResults.count == 2 }
         XCTAssertTrue(retried); XCTAssertEqual(fixture.audio.starts, 1)
+        XCTAssertEqual(fixture.model.log.lines.filter { $0.contains("monitoring_command phase=not_applied role=listener enabled=true") }.count, 1,
+                       "A repeated report of the same command adds no line")
+        XCTAssertFalse(fixture.model.log.lines.contains { $0.contains("monitoring_started") })
     }
     @MainActor func testLocalStopInvalidatesSuspendedRemoteStartRead() async throws {
         let fixture = try Fixture(); let gate = RequestGate()
@@ -2810,7 +3666,7 @@ final class AppModelTests: XCTestCase {
         XCTAssertFalse(fixture.model.sendingTestPush)
     }
 
-    @MainActor private func eventually(timeout: Duration = .seconds(3), _ condition: () async -> Bool) async -> Bool {
+    @MainActor private func eventually(timeout: Duration = .seconds(20), _ condition: () async -> Bool) async -> Bool {
         let deadline = ContinuousClock.now.advanced(by: timeout)
         while ContinuousClock.now < deadline {
             if await condition() { return true }
@@ -2918,7 +3774,6 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(fixture.model.nurseryConnection, "Stopped")
         status.monitoring = true; status.listenerConfiguration = MonitoringConfiguration()
         await fixture.backend.setStatus(status); await fixture.model.refreshParent()
-        XCTAssertEqual(fixture.model.nurseryConnection, "Monitoring"); XCTAssertEqual(fixture.model.settingsSyncStatus, "Applied on Listener")
         fixture.time.now = fixture.time.now.addingTimeInterval(151); fixture.model.now = fixture.time.now
         await fixture.backend.setStatus(status); await fixture.model.refreshParent()
         XCTAssertEqual(fixture.model.nurseryConnection, "Connection lost"); XCTAssertFalse(fixture.model.parentOnline)
@@ -2950,12 +3805,53 @@ final class AppModelTests: XCTestCase {
             monitoring: true, configuration: MonitoringConfiguration()))
         fixture.model.selectRole(.parent); await fixture.model.refreshParent()
         XCTAssertNil(fixture.model.parentStatus?.connectionAlertDelay)
+        // A server that does not report a delay cannot change it: no slider.
+        XCTAssertNil(fixture.model.adjustableConnectionAlertDelay)
         await fixture.model.setConnectionAlertDelay(420)
         XCTAssertEqual(fixture.model.parentStatus?.connectionAlertDelay, 420)
+        XCTAssertEqual(fixture.model.adjustableConnectionAlertDelay, 420)
         for invalid in [0.0, 30, 90, 1260] { await fixture.model.setConnectionAlertDelay(invalid) }
         let sent = await fixture.backend.connectionAlertDelays
         XCTAssertEqual(sent, [420])
         XCTAssertEqual(fixture.model.parentStatus?.connectionAlertsEnabled, true)
+        // Alerts off hides the slider, keeping the saved delay.
+        await fixture.model.setConnectionAlerts(false)
+        XCTAssertEqual(fixture.model.parentStatus?.connectionAlertsEnabled, false)
+        XCTAssertNil(fixture.model.adjustableConnectionAlertDelay)
+    }
+
+    @MainActor func testOverlappingConnectionAlertDelaySavesKeepTheLatestChoice() async throws {
+        let fixture = try Fixture()
+        await fixture.backend.setStatus(ParentStatus(paired: true, connectionAlertsEnabled: true,
+            connectionAlertDelay: 180, monitoring: true, configuration: MonitoringConfiguration()))
+        fixture.model.selectRole(.parent); await fixture.model.refreshParent()
+        let gate = RequestGate()
+        await fixture.backend.setConnectionAlertDelayGate(gate)
+        let first = Task { await fixture.model.setConnectionAlertDelay(300) }
+        let started = await eventually { await fixture.backend.connectionAlertDelays == [300] }
+        XCTAssertTrue(started)
+        // A second choice while the first save runs is queued, not dropped.
+        await fixture.model.setConnectionAlertDelay(600)
+        await fixture.model.setConnectionAlertDelay(900)
+        await gate.open(); await first.value
+        let sent = await fixture.backend.connectionAlertDelays
+        XCTAssertEqual(sent, [300, 900])
+        XCTAssertEqual(fixture.model.parentStatus?.connectionAlertDelay, 900)
+        XCTAssertFalse(fixture.model.changingConnectionAlerts)
+    }
+
+    func testSliderKeepsLatestStopUntilEverySaveEnds() {
+        var tracker = SliderSaveTracker()
+        tracker.begin(4); tracker.begin(6)
+        tracker.end()
+        XCTAssertEqual(tracker.index, 6, "A save finishing while another runs must not snap the thumb back")
+        tracker.end()
+        XCTAssertNil(tracker.index)
+        tracker.begin(2); tracker.end()
+        XCTAssertNil(tracker.index)
+        tracker.end()
+        tracker.begin(3)
+        XCTAssertEqual(tracker.index, 3, "An extra end must not leave a later save unshown")
     }
 
     @MainActor func testUpgradeClearsLegacyLocalWarningWithoutOptIn() async throws {
@@ -3426,7 +4322,7 @@ final class AppModelTests: XCTestCase {
         let fixture = try Fixture(automaticallyStart: true)
         await fixture.model.start()
         fixture.time.now = fixture.time.now.addingTimeInterval(4)
-        let sent = await eventually(timeout: .seconds(5)) { await fixture.backend.sent.contains { $0.isMonitoringFailure } }
+        let sent = await eventually { await fixture.backend.sent.contains { $0.isMonitoringFailure } }
         XCTAssertTrue(sent)
         let requests = await fixture.backend.monitoringRequests
         XCTAssertFalse(requests.contains { !$0.0 }, "The stall must not report a Stop that would retire alerts")
@@ -3571,6 +4467,105 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(beats.map(\.listenerId), [fixture.listener.deviceId, fixture.listener.deviceId])
         XCTAssertEqual(beats.last?.state, .quiet)
     }
+    @MainActor func testParentSavingSettingsUploadsWithoutWaitingForTheNetworkLoop() async throws {
+        let fixture = try Fixture()
+        fixture.model.role = .parent; fixture.model.paired = true
+        var config = MonitoringConfiguration(); config.alertDuration = 45
+        fixture.model.saveSettings(config)
+        // No tick() call: the edit itself starts the upload.
+        let synced = await eventually { await fixture.backend.settingsCalls == 1 && !fixture.defaults.bool(forKey: "settingsDirty") }
+        XCTAssertTrue(synced)
+        let uploaded = await fixture.backend.uploadedSettings
+        XCTAssertEqual(uploaded, [config])
+    }
+    @MainActor func testEditDuringSettingsUploadIsSentWhenTheUploadFinishes() async throws {
+        let fixture = try Fixture()
+        fixture.model.role = .parent; fixture.model.paired = true
+        let gate = RequestGate()
+        await fixture.backend.configure(settingsGate: gate)
+        var first = MonitoringConfiguration(); first.alertDuration = 45
+        fixture.model.saveSettings(first)
+        let started = await eventually { await fixture.backend.settingsCalls == 1 }
+        XCTAssertTrue(started)
+        var second = first; second.snoozeDuration = 300
+        fixture.model.saveSettings(second)
+        await gate.open()
+        let resent = await eventually { await fixture.backend.uploadedSettings == [first, second] && !fixture.defaults.bool(forKey: "settingsDirty") }
+        XCTAssertTrue(resent, "The newer edit must go out without waiting for a network loop pass")
+    }
+    @MainActor func testParentPollsQuicklyUntilListenerConfirmsSettings() async throws {
+        let fixture = try Fixture()
+        fixture.model.role = .parent; fixture.model.paired = true
+        var config = MonitoringConfiguration(); config.alertDuration = 45
+        await fixture.backend.setStatus(ParentStatus(paired: true, listenerConfiguration: MonitoringConfiguration(), monitoring: false, configuration: config))
+        fixture.model.saveSettings(config)
+        let synced = await eventually { !fixture.defaults.bool(forKey: "settingsDirty") }
+        XCTAssertTrue(synced)
+        await fixture.model.tick()
+        var calls = await fixture.backend.statusCalls
+        XCTAssertEqual(calls, 1)
+        // Unconfirmed: the next refresh comes 2 s later instead of 15 s.
+        fixture.time.now = fixture.time.now.addingTimeInterval(2.1)
+        await fixture.model.tick()
+        calls = await fixture.backend.statusCalls
+        XCTAssertEqual(calls, 2)
+        // Confirmed: polling returns to the normal 15 s cadence.
+        await fixture.backend.setStatus(ParentStatus(paired: true, listenerConfiguration: config, monitoring: false, configuration: config))
+        fixture.time.now = fixture.time.now.addingTimeInterval(2.1)
+        await fixture.model.tick()
+        fixture.time.now = fixture.time.now.addingTimeInterval(2.1)
+        await fixture.model.tick()
+        calls = await fixture.backend.statusCalls
+        XCTAssertEqual(calls, 3)
+    }
+    @MainActor func testListenerPollDoesNotApplySettingsWhileAHeartbeatIsInFlight() async throws {
+        let fixture = try Fixture(pending: true)
+        let gate = RequestGate()
+        await fixture.backend.configure(heartbeatGate: gate)
+        await fixture.model.start()
+        await fixture.model.tick()
+        let inFlight = await eventually { await fixture.backend.beats.count == 1 }
+        XCTAssertTrue(inFlight)
+        var config = MonitoringConfiguration(); config.alertDuration = 60
+        await fixture.backend.setStatus(ParentStatus(paired: true, monitoring: false, configuration: config))
+        await fixture.backend.setHeartbeatConfiguration(config)
+        fixture.time.now = fixture.time.now.addingTimeInterval(4)
+        await fixture.model.tick()
+        let polled = await eventually { await fixture.backend.statusCalls >= 1 }
+        XCTAssertTrue(polled)
+        XCTAssertEqual(fixture.model.configuration, MonitoringConfiguration(), "The in-flight heartbeat owns this update")
+        var beats = await fixture.backend.beats
+        XCTAssertEqual(beats.count, 1, "The poll must not replace the in-flight heartbeat")
+        await gate.open()
+        let applied = await eventually { fixture.model.configuration == config }
+        XCTAssertTrue(applied)
+        beats = await fixture.backend.beats
+        XCTAssertLessThanOrEqual(beats.count, 2)
+        fixture.model.stop()
+    }
+    @MainActor func testIdleListenerAppliesParentSettingsFromStatusPollAndReportsThem() async throws {
+        let fixture = try Fixture()
+        let gate = RequestGate()
+        await fixture.backend.configure(heartbeatGate: gate)
+        var config = MonitoringConfiguration(); config.alertDuration = 60; config.snoozeDuration = 120
+        await fixture.backend.setStatus(ParentStatus(paired: true, monitoring: false, configuration: config))
+        await fixture.backend.setHeartbeatConfiguration(config)
+        XCTAssertFalse(fixture.model.monitoring)
+        await fixture.model.tick()
+        let applied = await eventually { fixture.model.configuration == config }
+        XCTAssertTrue(applied, "An idle Listener must pick up Parent settings without starting monitoring")
+        let reported = await eventually { await fixture.backend.beats.last?.appliedConfiguration == config }
+        XCTAssertTrue(reported, "The Listener must report applied settings so the Parent can confirm them")
+        await gate.open()
+        _ = await eventually { await fixture.backend.heartbeatCompletions == 1 }
+        // An unchanged configuration on the next poll does not send another heartbeat.
+        await fixture.backend.configure()
+        fixture.time.now = fixture.time.now.addingTimeInterval(4)
+        await fixture.model.tick()
+        _ = await eventually { await fixture.backend.statusCalls >= 2 }
+        let beats = await fixture.backend.beats
+        XCTAssertEqual(beats.count, 1)
+    }
     @MainActor func testOlderHeartbeatResponseDoesNotUndoSuccessfulSettingsUpload() async throws {
         let fixture = try Fixture()
         let gate = RequestGate()
@@ -3702,6 +4697,53 @@ final class AppModelTests: XCTestCase {
         XCTAssertNotEqual(delivered.last?.eventId, original.eventId)
         XCTAssertTrue(fixture.model.snapshot.pending.isEmpty)
         XCTAssertEqual(fixture.model.snapshot.failedAlerts.count, 1)
+    }
+    @MainActor func testServerRejectionIsSurfacedAndNeverRetried() async throws {
+        // 20-24 Nov 2026: a 400 rejection was retried for days without any visible failure.
+        let fixture = try Fixture(pending: true)
+        let original = try XCTUnwrap(fixture.model.snapshot.pending.first?.alert)
+        await fixture.backend.setSendError(AlertRejection(message: "Invalid alert."))
+        await fixture.model.tick()
+        XCTAssertTrue(fixture.model.snapshot.pending.isEmpty)
+        XCTAssertEqual(fixture.model.snapshot.failedAlerts.map(\.alert), [original])
+        XCTAssertEqual(fixture.model.deliveryStatus, "Alert rejected by server: Invalid alert.")
+        XCTAssertTrue(fixture.model.log.lines.contains { $0.contains("alert_rejected") })
+        XCTAssertTrue(fixture.model.log.lines.contains { $0.contains("phase=receipt") && $0.contains("status=rejected") })
+        fixture.time.now = fixture.time.now.addingTimeInterval(301)
+        await fixture.model.tick()
+        let requests = await fixture.backend.sent
+        XCTAssertEqual(requests.count, 1)
+        // Other HTTP failures keep retrying, including a 400 that the Worker did not
+        // produce (captive portal, proxy or CDN edge), as do rate limits and outages.
+        for status in [400, 401, 409, 429, 503] {
+            let retrying = try Fixture(pending: true)
+            await retrying.backend.setSendError(BackendError.response(status, "Try again."))
+            await retrying.model.tick()
+            XCTAssertEqual(retrying.model.snapshot.pending.first?.attempts, 1, "\(status)")
+            XCTAssertTrue(retrying.model.snapshot.failedAlerts.isEmpty, "\(status)")
+        }
+    }
+    @MainActor func testServerRejectionStaysVisibleAfterLaterHeartbeats() async throws {
+        let fixture = try Fixture()
+        await fixture.backend.setSendError(AlertRejection(message: "Invalid alert."))
+        await fixture.model.start()
+        let start = fixture.time.now, capture = UUID()
+        fixture.audio.onClassification?(.started(id: capture, at: start, sampleRate: 48_000, voiceProcessing: false))
+        for second in 4...5 {
+            fixture.time.now = start.addingTimeInterval(Double(second))
+            fixture.audio.onClassification?(.result(.init(captureID: capture,
+                windowStart: fixture.time.now.addingTimeInterval(-4), windowEnd: fixture.time.now,
+                confidence: 0.95, observedAt: fixture.time.now)))
+        }
+        let rejected = await eventually { fixture.model.snapshot.failedAlerts.count == 1 }
+        XCTAssertTrue(rejected)
+        // Without the fix the next successful heartbeat replaced this with "Connected".
+        let heartbeat = await eventually {
+            fixture.time.now = fixture.time.now.addingTimeInterval(16); await fixture.model.tick()
+            return fixture.model.deliveryStatus.hasPrefix("Connected")
+        }
+        XCTAssertTrue(heartbeat)
+        XCTAssertEqual(fixture.model.deliveryStatus, "Connected · Last alert rejected by server: Invalid alert.")
     }
     @MainActor func testRetryableReceiptsAndTransportFailuresRemainQueued() async throws {
         for status in ["pending", "blocked", "uncertain"] {

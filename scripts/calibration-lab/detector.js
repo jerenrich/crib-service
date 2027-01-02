@@ -11,24 +11,28 @@ export const DEFAULTS = Object.freeze({
   threshold: -35,          // absoluteThreshold, dBFS
   alertDuration: 5,        // seconds of qualifying sound before an alert
   quietResetDuration: 20,  // seconds of quiet that end an episode
-  requiredFraction: 0.8,   // SoundEvidenceWindow.requiredFraction
+  requiredFraction: 0.75,  // SoundEvidenceWindow.requiredFraction (full window)
+  runningTotalSpan: 3,     // SoundEvidenceWindow.runningTotalSpan (in windows; 0 = rule off, as in older builds)
   classifierEnabled: true, // the app always runs the classifier trigger
   classifierThreshold: 0.6,
   // Experimental, not in the app: a volume alert also needs the classifier to
   // have scored at least gateMin within the last gateWindow seconds.
   gateEnabled: false,
   // Replay with the settings the phone logged for each sample (threshold,
-  // observation window, quiet reset, and each run's classifier threshold).
+  // observation window, quiet reset, and each run's classifier threshold,
+  // required coverage and running-total rule).
   asRecorded: false,
   gateMin: 0.1,
   gateWindow: 10,
 });
 
 const RECENT_DURATION = 5;
+const RECENT_FRACTION = 0.8;  // SoundEvidenceWindow.recentFraction
+const TOTAL_MINIMUM = 30;     // SoundEvidenceWindow.runningTotalMinimum
 const EPS = 1e-9;
 
 class EvidenceWindow {
-  constructor(fraction) { this.f = fraction; this.iv = []; this.head = 0; this.startedAt = null; this.endedAt = null; }
+  constructor() { this.iv = []; this.head = 0; this.startedAt = null; this.endedAt = null; }
   // Trims to the last hour with a head index, exactly like the Swift (and in O(1)
   // amortised time: refiltering the array here made noisy nights take seconds).
   append(start, end, positive) {
@@ -53,19 +57,31 @@ class EvidenceWindow {
     }
     return d;
   }
-  qualifies(end, duration, onset) {
+  qualifies(end, duration, onset, fraction) {
     if (this.startedAt === null || this.endedAt !== end || end - Math.max(this.startedAt, onset) < duration) return false;
-    return this.positive(end - duration, end) + EPS >= duration * this.f && this.recent(end);
+    return this.positive(end - duration, end) + EPS >= duration * fraction && this.recent(end);
   }
   recent(end) {
     if (this.startedAt === null || this.endedAt !== end) return false;
     const d = Math.min(RECENT_DURATION, end - this.startedAt);
     if (!(d > 0)) return false;
-    return this.positive(end - d, end) + EPS >= d * this.f;
+    return this.positive(end - d, end) + EPS >= d * RECENT_FRACTION;
+  }
+  // The start of the earliest crying counted once it adds up, otherwise null.
+  runningTotalStart(end, duration, span, cutoff) {
+    if (!(span > 0) || this.endedAt !== end) return null;
+    duration = Math.max(duration, TOTAL_MINIMUM);
+    const start = Math.max(end - duration * span, cutoff ?? -Infinity);
+    if (!(this.positive(start, end) + EPS >= duration)) return null;
+    for (let k = this.head; k < this.iv.length; k++) {
+      const i = this.iv[k];
+      if (i.p && i.e > start) return Math.max(start, i.s);
+    }
+    return null;
   }
   sustains(start, end) {
     if (this.endedAt !== end || !(end > start)) return false;
-    return this.positive(start, end) + EPS >= (end - start) * this.f;
+    return this.positive(start, end) + EPS >= (end - start) * RECENT_FRACTION;
   }
 }
 
@@ -73,12 +89,12 @@ class EvidenceWindow {
 /// `cap` is -1 for old exports without PCM frames, otherwise the window is
 /// [sf, ef] frames at `sr` Hz of capture `cap`.
 class VolumeDetector {
-  constructor(fraction) { this.f = fraction; this.reset(); }
+  constructor() { this.reset(); }
   reset() {
     this.state = 'quiet'; this.quietSince = null; this.cryStartedAt = null;
     this.frames = []; this.firstFrame = null; this.activeSince = null; this.lastTimestamp = null;
     this.lastCap = -1; this.lastSr = 0; this.lastEf = 0;  // the last accepted window (lastCap -1 = none)
-    this.evidence = new EvidenceWindow(this.f); this.evidenceThreshold = null;
+    this.evidence = new EvidenceWindow(); this.evidenceThreshold = null;
     this.lastEvidenceTime = null; this.quietEvidenceSince = null; this.cryEvidenceSince = null;
     this.inputInterrupted = false;
   }
@@ -99,7 +115,7 @@ class VolumeDetector {
       if (!continuous) { this.reset(); this.inputInterrupted = true; }
     }
     const thr = cfg.threshold, loud = s.db >= thr, time = windowed ? s.ef / s.sr : s.t;
-    if (this.evidenceThreshold !== thr) { this.evidence = new EvidenceWindow(this.f); this.evidenceThreshold = thr; }
+    if (this.evidenceThreshold !== thr) { this.evidence = new EvidenceWindow(); this.evidenceThreshold = thr; }
     if (windowed) this.evidence.append(s.sf / s.sr, s.ef / s.sr, loud);
     else if (this.lastTimestamp !== null) this.evidence.append(Math.max(this.lastTimestamp, s.t - 0.25), s.t, loud);
     this.lastTimestamp = s.t; this.lastEvidenceTime = time;
@@ -132,7 +148,7 @@ class VolumeDetector {
         if (this.quietEvidenceSince !== null && time - this.quietEvidenceSince >= cfg.quietResetDuration) {
           this.state = 'quiet'; this.cryStartedAt = null; this.cryEvidenceSince = null;
           this.frames = []; this.activeSince = null; this.firstFrame = time;
-          this.evidence = new EvidenceWindow(this.f);
+          this.evidence = new EvidenceWindow();
         }
     }
   }
@@ -141,7 +157,7 @@ class VolumeDetector {
       || this.lastEvidenceTime === null || this.lastTimestamp === null) return false;
     const age = now - this.lastTimestamp;
     if (age < -1 || age > 2) return false;
-    return this.evidence.qualifies(this.lastEvidenceTime, cfg.alertDuration, this.cryEvidenceSince);
+    return this.evidence.qualifies(this.lastEvidenceTime, cfg.alertDuration, this.cryEvidenceSince, cfg.requiredFraction);
   }
 }
 
@@ -149,17 +165,18 @@ class VolumeDetector {
 /// not the current one are ignored; gaps, stops and unavailability clear the
 /// evidence, as in the app.
 class ConfidenceDetector {
-  constructor(fraction) { this.f = fraction; this.reset(); }
+  constructor() { this.reset(); }
   reset() {
     this.captureID = null; this.captureStartedAt = -Infinity; this.minimumCapturedWindowStart = -Infinity;
     this.observationStartedAt = null; this.cryStartedAt = null; this.quietSince = null;
     this.retainsEpisode = false; this.lastWindowEnd = null; this.lastObservationAt = null;
     this.lastCapturedWindowEndAt = null; this.lastPositiveCapturedAt = null; this.run = null; this.latestInputAt = null;
-    this.confirmed = false; this.evidence = new EvidenceWindow(this.f); this.latestPositive = false; this.settled = false;
+    this.confirmedByTotal = false; this.totalCutoff = null; this.episodeAlerted = false;
+    this.confirmed = false; this.evidence = new EvidenceWindow(); this.latestPositive = false; this.settled = false;
   }
   get state() { return this.confirmed ? 'crying' : this.observationStartedAt === null ? 'quiet' : 'possibleCry'; }
   interrupt(date) {
-    this.observationStartedAt = null; this.evidence = new EvidenceWindow(this.f); this.latestPositive = false;
+    this.observationStartedAt = null; this.evidence = new EvidenceWindow(); this.totalCutoff = null; this.latestPositive = false;
     if (this.retainsEpisode && this.quietSince === null) this.quietSince = date;
   }
   started(id, at, now, cfg) {
@@ -221,15 +238,17 @@ class ConfidenceDetector {
       if (!this.confirmed && (this.run === null || !this.evidence.sustains(this.run.evidenceStart, c.we))) {
         this.run = { windowStart: c.ws, evidenceStart };
       }
-      if (this.evidence.recent(c.we)) { this.retainsEpisode = true; this.quietSince = null; this.settled = false; }
+      const totalStart = this.evidence.runningTotalStart(c.we, cfg.alertDuration, cfg.runningTotalSpan, this.totalCutoff);
+      if (this.evidence.recent(c.we) || (totalStart !== null && (!this.confirmed || this.confirmedByTotal))) { this.retainsEpisode = true; this.quietSince = null; this.settled = false; }
       else if (this.quietSince === null) this.quietSince = capturedEnd;
       const start = this.observationStartedAt;
-      if (start !== null && this.evidence.qualifies(c.we, cfg.alertDuration, start)) {
-        if (!this.confirmed) {
-          const onset = Math.max(start, this.run?.windowStart ?? start);
+      if (start !== null) {
+        const windowReady = this.evidence.qualifies(c.we, cfg.alertDuration, start, cfg.requiredFraction);
+        if (!this.confirmed && (windowReady || totalStart !== null)) {
+          const onset = windowReady ? Math.max(start, this.run?.windowStart ?? start) : totalStart;
           this.cryStartedAt = capturedEnd - (c.we - onset);
+          this.confirmed = true; this.confirmedByTotal = !windowReady;
         }
-        this.confirmed = true;
       }
     } else if (this.quietSince === null) this.quietSince = capturedEnd;
     this.advance(now, cfg);
@@ -237,8 +256,9 @@ class ConfidenceDetector {
   advance(now, cfg) {
     if (this.lastCapturedWindowEndAt !== null && now - this.lastCapturedWindowEndAt > 3) this.interrupt(this.lastCapturedWindowEndAt);
     if (!this.settled && this.quietSince !== null && now - this.quietSince >= cfg.quietResetDuration) {
-      this.confirmed = false; this.cryStartedAt = null; this.retainsEpisode = false;
+      this.confirmed = false; this.confirmedByTotal = false; this.cryStartedAt = null; this.retainsEpisode = false;
       this.observationStartedAt = null; this.latestPositive = false; this.settled = true;
+      if (this.episodeAlerted) this.totalCutoff = this.evidence.endedAt;
     }
     if (!this.confirmed && this.observationStartedAt !== null && this.lastPositiveCapturedAt !== null
       && now - this.lastPositiveCapturedAt >= cfg.quietResetDuration) this.observationStartedAt = null;
@@ -248,8 +268,13 @@ class ConfidenceDetector {
       || this.lastWindowEnd === null || this.lastObservationAt === null || this.lastCapturedWindowEndAt === null) return false;
     const a = now - this.lastObservationAt, b = now - this.lastCapturedWindowEndAt;
     if (a < -1 || a > 3 || b < -1 || b > 3) return false;
-    return this.evidence.qualifies(this.lastWindowEnd, cfg.alertDuration, this.observationStartedAt);
+    return this.evidence.qualifies(this.lastWindowEnd, cfg.alertDuration, this.observationStartedAt, cfg.requiredFraction)
+      || this.evidence.runningTotalStart(this.lastWindowEnd, cfg.alertDuration, cfg.runningTotalSpan, this.totalCutoff) !== null;
   }
+  // Crying that settled before its episode alerted has been reported too.
+  episodeDidAlert() { if (this.settled) this.totalCutoff = this.evidence.endedAt; }
+  // Crying that already alerted must not count towards the next running total.
+  alertedEpisodeEnded() { this.totalCutoff = this.evidence.endedAt; }
 }
 
 /**
@@ -261,15 +286,18 @@ export function simulate(night, settings) {
   const cfg = { ...DEFAULTS, ...settings };
   const changes = cfg.asRecorded ? night.settingsChanges ?? [] : [];
   let nextChange = 0;
-  const configuredClassifierThreshold = cfg.classifierThreshold;
+  const configuredClassifierThreshold = cfg.classifierThreshold, configuredFraction = cfg.requiredFraction,
+    configuredSpan = cfg.runningTotalSpan;
   const applyChange = (c) => {
     cfg.threshold = c.threshold; cfg.alertDuration = c.alertDuration; cfg.quietResetDuration = c.quietResetDuration;
-    // A run whose threshold is unknown uses the configured one, not the previous run's.
+    // A run whose threshold or coverage is unknown uses the configured one, not the previous run's.
     cfg.classifierThreshold = c.classifierThreshold ?? configuredClassifierThreshold;
+    cfg.requiredFraction = c.requiredFraction ?? configuredFraction;
+    cfg.runningTotalSpan = c.runningTotalSpan ?? configuredSpan;
   };
   if (changes.length) applyChange(changes[0]);
-  const vol = new VolumeDetector(cfg.requiredFraction);
-  const cls = new ConfidenceDetector(cfg.requiredFraction);
+  const vol = new VolumeDetector();
+  const cls = new ConfidenceDetector();
   let current = null, lastObservedAt = null, lastVolumeInputAt = null, lastDetectionAt = null;
   const episodes = [], alerts = [];
   const recentScores = []; // [capturedEnd, conf] for the experimental gate
@@ -282,6 +310,7 @@ export function simulate(night, settings) {
   const end = (at) => {
     if (!current) return;
     current.endedAt = Math.max(current.startedAt, at);
+    if (current.alertAt !== null) cls.alertedEpisodeEnded();
     episodes.push(current); current = null;
   };
   const record = (t) => { lastDetectionAt = Math.max(lastDetectionAt ?? t, t); };
@@ -318,6 +347,7 @@ export function simulate(night, settings) {
     if (current.alertAt === null && (volumeReady || classifierReady)) {
       current.alertAt = now; current.trigger = volumeReady ? 'volume' : 'classifier';
       alerts.push(current);
+      cls.episodeDidAlert();
     }
   };
   const suspend = () => {
@@ -343,6 +373,7 @@ export function simulate(night, settings) {
   const knownCaptures = new Set();
   for (let n = 0; n < night.order.length; n++) {
     const i = night.at[n];
+    cls.episodeAlerted = current !== null && current.alertAt !== null;
     switch (night.order[n]) {
       case 1: { // level
         // The app swaps settings in without resetting anything (CrySessionManager.configure).

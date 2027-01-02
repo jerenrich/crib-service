@@ -36,6 +36,85 @@ final class WatchAlertStateTests: XCTestCase {
         XCTAssertFalse(wrongRole.notificationIsInactive(alert, deliveredAt: delivered))
     }
 
+    @MainActor func testNewConnectionProblemShowsDuringALongSnoozeButCryingDoesNot() throws {
+        let suite = "WatchAlertStateTests.\(UUID())", defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let now = Date()
+        let state = WatchAlertState(defaults: defaults, currentTime: { now })
+        state.acceptAlert(from: WatchSnapshot(statusAvailable: true, alertsMutedUntil: now.addingTimeInterval(1500), alertsMutedAt: now.addingTimeInterval(-300)))
+        func alert(_ type: String?, _ offset: TimeInterval) -> WatchCryAlert {
+            WatchCryAlert(eventId: UUID(), episodeId: UUID(), startedAt: now.addingTimeInterval(offset), createdAt: now.addingTimeInterval(offset),
+                          duration: 0, isTest: false, type: type)
+        }
+        state.receive(alert(nil, -1)); XCTAssertNil(state.alert)
+        // Sent before the snooze began, so it was snoozed too.
+        state.receive(alert("listener_disconnected", -400)); XCTAssertNil(state.alert)
+        for type in ["listener_disconnected", "monitoring_failed"] {
+            let problem = alert(type, -1)
+            state.receive(problem); XCTAssertEqual(state.alert?.eventId, problem.eventId)
+            state.acknowledgeCurrent()
+            state.receive(problem); XCTAssertNil(state.alert)
+            state.confirmAcknowledgement(problem.eventId)
+        }
+    }
+
+    @MainActor func testCryingAlertsReturnOnTheWatchOnceAConnectionProblemEndsALongSnooze() throws {
+        for (length, returns) in [(1800.0, true), (300, false)] {
+            let suite = "WatchAlertStateTests.\(UUID())", defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let start = Date()
+            var now = start
+            let state = WatchAlertState(defaults: defaults, currentTime: { now })
+            func alert(_ type: String?, _ offset: TimeInterval, episode: UUID = UUID()) -> WatchCryAlert {
+                WatchCryAlert(eventId: UUID(), episodeId: episode, startedAt: start, createdAt: start.addingTimeInterval(offset), duration: 0, isTest: false, type: type)
+            }
+            let cry = alert(nil, -1)
+            state.receive(cry); state.acknowledgeCurrent(); state.confirmAcknowledgement(cry.eventId)
+            let stale = WatchSnapshot(statusAvailable: true, alertsMutedUntil: start.addingTimeInterval(length), alertsMutedAt: start)
+            state.acceptAlert(from: stale)
+            now = start.addingTimeInterval(100)
+            state.receive(alert("listener_disconnected", 100)); XCTAssertEqual(state.alert?.type, "listener_disconnected")
+            // The phone has not reached the service, and the Watch app has restarted.
+            state.acceptAlert(from: stale)
+            let restarted = WatchAlertState(defaults: defaults, currentTime: { now })
+            restarted.acceptAlert(from: stale)
+            now = start.addingTimeInterval(200)
+            restarted.receive(alert(nil, 90)); XCTAssertNil(restarted.alert, "Created before the snooze ended")
+            let again = alert(nil, 200, episode: cry.episodeId)
+            restarted.receive(again); XCTAssertEqual(restarted.alert?.eventId, returns ? again.eventId : nil)
+            guard returns else { continue }
+            // Snoozing that alert works, and keeps working while the phone is behind.
+            restarted.acknowledgeCurrent(); XCTAssertNil(restarted.alert); XCTAssertTrue(restarted.acknowledgementPending)
+            restarted.acceptAlert(from: stale)
+            restarted.receive(alert(nil, 210, episode: cry.episodeId)); XCTAssertNil(restarted.alert)
+        }
+    }
+
+    /// The connection alert came while the Watch app was closed, so it never saw the end.
+    @MainActor func testWatchSnoozeWorksOnAnAlertSentAfterAnUnseenEndOfTheSnooze() throws {
+        let suite = "WatchAlertStateTests.\(UUID())", defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let start = Date(), episode = UUID()
+        var now = start
+        let state = WatchAlertState(defaults: defaults, currentTime: { now })
+        func cry(_ offset: TimeInterval) -> WatchCryAlert {
+            WatchCryAlert(eventId: UUID(), episodeId: episode, startedAt: start, createdAt: start.addingTimeInterval(offset), duration: 0, isTest: false)
+        }
+        let first = cry(-5)
+        state.receive(first); state.acknowledgeCurrent(); state.confirmAcknowledgement(first.eventId)
+        state.acceptAlert(from: WatchSnapshot(statusAvailable: true, alertsMutedUntil: start.addingTimeInterval(1800), alertsMutedAt: start))
+        now = start.addingTimeInterval(600)
+        state.handleNotification(cry(-1), acknowledging: true)
+        XCTAssertFalse(state.acknowledgementPending, "An old notification must not start another snooze")
+        var sent: [UUID?] = []
+        state.sendAcknowledgement = { sent.append($0.eventId) }
+        let again = cry(600)
+        state.handleNotification(again, acknowledging: true)
+        XCTAssertTrue(state.acknowledgementPending); XCTAssertEqual(sent, [again.eventId])
+        state.handleNotification(cry(601), acknowledging: true)
+        XCTAssertEqual(sent.count, 1, "Snoozed again from that tap")
+    }
+
     func testStatusFetchCannotRetireAPushThatArrivesDuringTheFetch() {
         let (alert, delivered, snapshot) = notificationFixture()
         var beforeArrival = snapshot
@@ -61,11 +140,84 @@ final class WatchAlertStateTests: XCTestCase {
         XCTAssertFalse(relevant.notificationIsInactive(real, deliveredAt: delivered))
     }
 
+    @MainActor func testOpeningRetainedReminderKeepsLatestAlertInActiveEpisode() throws {
+        let (old, delivered, resolved) = notificationFixture()
+        let now = old.createdAt.addingTimeInterval(301)
+        let current = WatchCryAlert(eventId: UUID(), episodeId: old.episodeId, startedAt: old.startedAt,
+                                    createdAt: now, duration: 5, isTest: false)
+        var active = resolved
+        active.updatedAt = now
+        active.notificationsCheckedAt = now
+        active.notificationRelevance?.cryEpisodeIDs = [old.episodeId]
+
+        for selectedFromSnapshot in [false, true] {
+            let fixture = try Fixture()
+            let state = fixture.makeState(currentTime: { now })
+            if selectedFromSnapshot {
+                active.alert = current
+                state.acceptAlert(from: active)
+            } else {
+                state.receive(current, snapshot: active, deliveredAt: now)
+            }
+            XCTAssertEqual(state.alert?.eventId, current.eventId)
+            XCTAssertTrue(state.handleNotification(old, acknowledging: false, snapshot: active, deliveredAt: delivered))
+            XCTAssertEqual(state.alert?.eventId, current.eventId, "Selected from snapshot: \(selectedFromSnapshot)")
+        }
+    }
+
+    @MainActor func testOpeningEqualTimestampOrNewerReminderUpdatesCurrentAlert() throws {
+        let (initial, delivered, resolved) = notificationFixture()
+        let fixture = try Fixture()
+        let state = fixture.makeState()
+        var active = resolved
+        active.notificationRelevance?.cryEpisodeIDs = [initial.episodeId]
+        state.receive(initial, snapshot: active, deliveredAt: delivered)
+
+        for offset: TimeInterval in [0, 1] {
+            let incoming = WatchCryAlert(eventId: UUID(), episodeId: initial.episodeId, startedAt: initial.startedAt,
+                                         createdAt: initial.createdAt.addingTimeInterval(offset), duration: 5, isTest: false)
+            XCTAssertTrue(state.handleNotification(incoming, acknowledging: false, snapshot: active,
+                                                   deliveredAt: delivered.addingTimeInterval(offset)))
+            XCTAssertEqual(state.alert?.eventId, incoming.eventId)
+        }
+    }
+
+    @MainActor func testEmptyStatusStartedBeforeWatchPushDoesNotClearAlert() throws {
+        let fixture = try Fixture()
+        let state = fixture.makeState()
+        let (alert, delivered, resolved) = notificationFixture()
+        var slow = resolved
+        slow.notificationsCheckedAt = delivered.addingTimeInterval(-0.1)
+        state.receive(alert, deliveredAt: delivered)
+
+        state.acceptAlert(from: slow)
+        XCTAssertEqual(state.alert?.eventId, alert.eventId, "Publication after delivery does not make an older poll authoritative")
+
+        state.acceptAlert(from: resolved)
+        XCTAssertNil(state.alert, "A successful empty check started after delivery should clear the alert")
+    }
+
+    @MainActor func testUnavailableOrUncheckedStatusDoesNotClearWatchPush() throws {
+        let fixture = try Fixture()
+        let state = fixture.makeState()
+        let (alert, delivered, resolved) = notificationFixture()
+        state.receive(alert, deliveredAt: delivered)
+
+        var unavailable = resolved; unavailable.statusAvailable = false
+        state.acceptAlert(from: unavailable)
+        XCTAssertEqual(state.alert?.eventId, alert.eventId)
+
+        var unchecked = resolved; unchecked.notificationsCheckedAt = nil
+        state.acceptAlert(from: unchecked)
+        XCTAssertEqual(state.alert?.eventId, alert.eventId)
+    }
+
     @MainActor func testResolvedNotificationCannotResurrectAnAlertOrSnoozeANewerEpisode() throws {
         let fixture = try Fixture(); fixture.activated = true
         let state = fixture.makeState()
         let (old, delivered, resolved) = notificationFixture()
         let current = fixture.alert()
+        state.dismissTestNotification = { _ in XCTFail("An inactive notification must not trigger cleanup") }
         state.receive(current)
         state.receive(old, snapshot: resolved, deliveredAt: delivered)
         XCTAssertEqual(state.alert, current)
@@ -193,15 +345,39 @@ final class WatchAlertStateTests: XCTestCase {
         state.acceptAlert(from: WatchSnapshot(statusAvailable: true, alertsMutedUntil: Date()))
         let current = fixture.alert()
         state.receive(current)
+        var dismissals: [UUID] = []
+        state.dismissTestNotification = { dismissals.append($0) }
 
         // Notification Center can retain an episode already acknowledged in the app.
         state.handleNotification(old, acknowledging: true)
 
+        XCTAssertTrue(dismissals.isEmpty, "Duplicate Snooze must not remove newer real notifications")
         XCTAssertEqual(state.alert, current)
         XCTAssertEqual(fixture.commands.map(\.eventId), [old.eventId])
         XCTAssertFalse(state.acknowledgementPending)
         state.acceptAlert(from: WatchSnapshot(alert: current))
         XCTAssertEqual(state.alert, current)
+    }
+
+    @MainActor func testWatchSnoozeWithStaleStateDefersCleanupForSameEpisodeReminder() throws {
+        let fixture = try Fixture()
+        fixture.activated = true
+        let state = fixture.makeState()
+        let current = fixture.alert()
+        let earlier = current.createdAt.addingTimeInterval(-120)
+        let old = WatchCryAlert(eventId: UUID(), episodeId: current.episodeId, startedAt: current.startedAt,
+                               createdAt: earlier, duration: current.duration, isTest: false)
+        let snapshot = WatchSnapshot(parentMode: true, paired: true, statusAvailable: true,
+                                     notificationRelevance: NotificationRelevance(cryEpisodeIDs: [current.episodeId]),
+                                     notificationsCheckedAt: current.createdAt, alert: current)
+        state.receive(current, deliveredAt: current.createdAt)
+        var dismissals: [UUID] = []
+        state.dismissTestNotification = { dismissals.append($0) }
+
+        XCTAssertTrue(state.handleNotification(old, acknowledging: true, snapshot: snapshot, deliveredAt: earlier))
+
+        XCTAssertEqual(fixture.commands.map(\.eventId), [old.eventId])
+        XCTAssertTrue(dismissals.isEmpty, "A queued real Snooze must wait for server relevance before removing notifications")
     }
 
     @MainActor func testSnoozingOlderNotificationClearsEveryCryingEpisode() throws {
@@ -320,7 +496,10 @@ final class WatchAlertStateTests: XCTestCase {
         let current = fixture.alert()
         state.receive(current)
         let test = WatchCryAlert(eventId: UUID(), episodeId: UUID(), startedAt: Date(), createdAt: Date(), duration: 5, isTest: true)
+        var dismissals: [UUID] = []
+        state.dismissTestNotification = { dismissals.append($0) }
         state.handleNotification(test, acknowledging: true)
+        XCTAssertEqual(dismissals, [test.eventId])
         XCTAssertEqual(state.alert, current)
     }
 
@@ -359,18 +538,18 @@ final class WatchAlertStateTests: XCTestCase {
         state.receive(initial); XCTAssertEqual(state.alert, after)
     }
 
-    @MainActor func testDefaultSnoozeIsOneMinuteAndNewSettingsDoNotChangeExistingSnooze() throws {
+    @MainActor func testDefaultSnoozeIsFiveMinutesAndNewSettingsDoNotChangeExistingSnooze() throws {
         let fixture = try Fixture()
         let now = Date(timeIntervalSince1970: 1000)
         let state = WatchAlertState(defaults: fixture.defaults, currentTime: { now })
         let initial = WatchCryAlert(eventId: UUID(), episodeId: UUID(), startedAt: now, createdAt: now, duration: 5, isTest: false)
         state.receive(initial); state.acknowledgeCurrent(); state.confirmAcknowledgement(initial.eventId)
-        state.acceptAlert(from: WatchSnapshot(snoozeDuration: 300))
+        state.acceptAlert(from: WatchSnapshot(snoozeDuration: 60))
         let before = WatchCryAlert(eventId: UUID(), episodeId: initial.episodeId, startedAt: now,
-                                   createdAt: now.addingTimeInterval(59), duration: 5, isTest: false)
+                                   createdAt: now.addingTimeInterval(299), duration: 5, isTest: false)
         state.receive(before); XCTAssertNil(state.alert)
         let after = WatchCryAlert(eventId: UUID(), episodeId: initial.episodeId, startedAt: now,
-                                  createdAt: now.addingTimeInterval(60), duration: 5, isTest: false)
+                                  createdAt: now.addingTimeInterval(300), duration: 5, isTest: false)
         state.receive(after); XCTAssertEqual(state.alert, after)
     }
 

@@ -1,6 +1,6 @@
 import {familyFor,sharedDevice,decorateFamilyStatus,inviteCaregiver,joinCaregiver,updateDuty,detachCaregiver} from './caregivers';
 import {confirmAlarmScheduled,recordAlarmAttempts} from './alarm-scheduling';
-import {retiredWatchTest,sendWatchTest} from './watch-test';
+import {retiredWatchTest,sendWatchTest,sendPartnerTest} from './watch-test';
 import {sendStandaloneProbe} from './watch-latency-probe';
 import {requestMonitoring,completeMonitoring} from './monitoring';
 import {timeline} from './timeline';
@@ -12,11 +12,13 @@ export {ProviderTokens} from './provider-token';
 import {providerTokens} from './provider-token';
 import {openLiveSound} from './live-sound';
 import {APIError,type Env,serverFeatures} from './types';
+import {flushRestartWarnings,validTimeZone} from './restart-warnings';
+import {observeNetwork} from './home-network';
 import {body,rateLimit} from './security';
 import {admitAlert,admitHeartbeat,authenticate,register,savePushToken,saveWatchPushToken,saveSilentWatchAlarms,removeDeviceData,pairFor,listenerSnoozeDevice} from './devices';
 import {connectionPreferences,flushConnections} from './connections';
 import {createPairing,claimPairing} from './pairing';
-import {receiveAlert,acknowledge,resumeAlerts,stopAlerts,flushPending} from './alerts';
+import {receiveAlert,acknowledge,resumeAlerts,extendSnooze,stopAlerts,flushPending} from './alerts';
 import {saveHeartbeat,listenerStatus,saveSettings} from './status';
 import {operationFor,recordDiagnostic,observeLateWrites,type Stage} from './diagnostics';
 import {queueStatusDiagnostic,queueHeartbeatDiagnostic} from './status-diagnostics';
@@ -76,8 +78,17 @@ export default {
     const requestLimit=alertTestControl?1200:watchTestPush?660:600;
     if(!alertUpload&&!heartbeatUpload&&!alertTestStart)await latency.measure('rate_limit_ms',()=>rateLimit(env,scope,device.id,requestLimit,600,latency,'device_rate_limit_ms'));
     stage='handler';
+    // Restart warnings respect each caregiver's waking hours; store a changed zone only.
+    const timeZone=device.role==='parent'?validTimeZone(request.headers.get('x-crib-time-zone')):null;
+    if(timeZone&&timeZone!==device.time_zone)await env.DB.prepare('UPDATE devices SET time_zone=? WHERE id=?').bind(timeZone,device.id).run();
+    // At-home restart reminders compare networks. Never delay a crying alert for it.
+    if(!alertUpload){const observed=observeNetwork(env,device,ip).catch(()=>{});if(ctx)ctx.waitUntil(observed);else await observed;}
     const family=device.role==='parent'?await familyFor(env,device):null;
-    const sharedRoutes=['GET /v1/listener/status','GET /v1/timeline','GET /v1/live-sound','POST /v1/monitoring','POST /v1/settings','POST /v1/alert/resume','POST /v1/alert/stop','POST /v1/alert/acknowledge','POST /v1/connection-alerts'];
+    // A fixed role label on people's control actions: which side paused, resumed,
+    // snoozed or changed settings. `parent` means no second caregiver has joined.
+    if(['POST /v1/monitoring','POST /v1/settings','POST /v1/alert/resume','POST /v1/alert/extend','POST /v1/alert/stop','POST /v1/alert/acknowledge','POST /v1/connection-alerts'].includes(route))
+     latency.details.actor=device.role==='listener'?'listener':!family?'parent':family.owner_id===device.id?'owner':'partner';
+    const sharedRoutes=['GET /v1/listener/status','GET /v1/timeline','GET /v1/live-sound','POST /v1/monitoring','POST /v1/settings','POST /v1/alert/resume','POST /v1/alert/extend','POST /v1/alert/stop','POST /v1/alert/acknowledge','POST /v1/connection-alerts'];
     const nurserySnooze=device.role==='listener'&&['POST /v1/alert/acknowledge','POST /v1/alert/resume','POST /v1/alert/stop'].includes(route);
     const shared=nurserySnooze?await listenerSnoozeDevice(env,device):sharedRoutes.includes(route)?await sharedDevice(env,device,family):device;
     const special=await latency.measure('handler_ms',async()=>{switch(route){
@@ -126,6 +137,7 @@ export default {
      case 'POST /v1/test-push':{
       if(device.role!=='parent')throw new APIError(403,'Only the Parent can request a test.');
       await rateLimit(env,'test-push',device.id,6,600);
+      if(family?.partner_id===device.id){result=await sendPartnerTest(env,device,family,requestId,latency);break;}
       const pair=await pairFor(env,device);if(!pair)throw new APIError(409,'Pair a Listener first.');
       const listener=await env.DB.prepare('SELECT * FROM devices WHERE id=?').bind(pair.listener_id).first<import('./types').Device>();
       if(!listener)throw new APIError(409,'Listener unavailable.');
@@ -144,6 +156,7 @@ export default {
      case 'POST /v1/settings':result=await saveSettings(env,shared,await body(request));break;
      case 'POST /v1/alert/stop':result=await stopAlerts(env,shared,await body(request));break;
      case 'POST /v1/alert/resume':result=await resumeAlerts(env,shared,await body(request));break;
+     case 'POST /v1/alert/extend':result=await extendSnooze(env,shared,await body(request),device.id);break;
      case 'POST /v1/alert/acknowledge':result=await acknowledge(env,shared,await body(request),device.id);break;
      default:throw new APIError(404,'Endpoint not found.');
     }});
@@ -154,13 +167,13 @@ export default {
   }catch(error){
    latency.failure(error);
    const expected=error instanceof APIError;
-   return await respond({error:expected?error.message:'Server configuration or storage unavailable.'},expected?error.status:503,expected?'rejected':'internal_error');
+   return await respond(expected?{error:error.message,...(error.code?{code:error.code}:{})}:{error:'Server configuration or storage unavailable.'},expected?error.status:503,expected?'rejected':'internal_error');
   }finally{stopProgress?.();}
  },
  async scheduled(_controller:ScheduledController,env:Env,ctx?:ExecutionContext):Promise<void> {
   const requestId=crypto.randomUUID(),started=Date.now(),latency=new Latency();
   try {
-   const results=await Promise.allSettled([flushPending(env,requestId,latency,ctx),latency.measure('maintenance_connections_ms',()=>flushConnections(env,requestId))]);
+   const results=await Promise.allSettled([flushPending(env,requestId,latency,ctx),latency.measure('maintenance_connections_ms',()=>flushConnections(env,requestId)),flushRestartWarnings(env,requestId)]);
    if(results.some(result=>result.status==='rejected'))throw new Error('Maintenance failed.');
    await recordDiagnostic(env,{requestId,started,operation:'maintenance',stage:'handler',outcome:'ok',details:latency.details});
   } catch {

@@ -35,6 +35,8 @@ import Observation
     private var storagePrepared = false
     private static let timestampStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
     private static let events: Set<String> = [
+        "inactivity_restart_test_started", "inactivity_restart_test_stopped", "network_check_in_received",
+        "app_terminating", "memory_warning", "thermal_state", "low_power_mode",
         "alert_pipeline_ready", "classifier_alert_pipeline_ready", "nursery_sound_pipeline_ready", "app_launched", "background_time_expired", "alarm_snapshot_failed", "alarm_snapshot_unavailable", "alarm_lock_probe_failed", "alarm_journal_failed", "alarm_attempts_upload_discarded", "monitoring_start_superseded", "foreground", "background", "monitoring_recovered_after_relaunch",
         "paired_successfully", "pairing_created", "pairing_failed", "credential_failed", "metadata_load_failed",
         "monitoring_started", "monitoring_stopped", "monitoring_paused", "monitoring_start_failed", "microphone_permission_denied",
@@ -42,13 +44,14 @@ import Observation
         "audio_interruption_began", "audio_interruption_ended", "audio_other_playing", "audio_other_stopped", "audio_reactivation_recovered", "audio_reactivation_failed", "audio_route_changed", "audio_services_reset", "audio_engine_changed", "audio_capture_mode", "audio_capture_test", "audio_capture_restore_failed",
         "crying_started", "possible_cry", "crying_ended", "crying_resumed", "quiet_gap_started",
         "alert_threshold_reached", "classifier_alert_threshold_reached", "metadata_write_failed", "alert_apns_accepted", "alert_acknowledged",
-        "alert_delivery_failed", "alert_uncertain", "alert_blocked", "alert_server_pending", "alert_retry_scheduled", "alert_retry_after_recovery",
+        "alert_delivery_failed", "alert_rejected", "alert_uncertain", "alert_blocked", "alert_server_pending", "alert_retry_scheduled", "alert_retry_after_recovery",
         "alert_resolved", "alert_held_for_monitoring_report", "monitoring_failure_alert_queued", "monitoring_failure_alert_cleared",
+        "alert_hold_released_server_started", "device_registration_rejected", "device_reregistration_failed", "device_reregistered", "credential_save_failed",
         "test_push_apns_accepted", "heartbeat_retry_scheduled", "heartbeat_recovered", "settings_synced",
         "settings_sync_failed", "parent_status_failed", "parent_status_recovered", "backend_unavailable",
-        "network_available", "network_unavailable", "push_token_received", "push_token_uploaded", "push_received",
+        "network_available", "network_unavailable", "push_token_received", "push_token_uploaded", "push_token_upload_failed", "push_token_missing_on_server", "push_received",
         "notification_permission_allowed", "notification_permission_denied", "notification_permission_failed",
-        "notification_sound_permission_before_request", "notification_alert_permission", "notification_sound_permission", "notification_time_sensitive_permission",
+        "notification_sound_permission_before_request", "notification_alert_permission", "notification_sound_permission", "notification_time_sensitive_permission", "notification_wake_problems",
         "parent_connection_warning_armed", "parent_connection_warning_cancelled", "parent_connection_warning_failed",
         "push_registration_failed", "local_notification_scheduled", "local_notification_failed", "watch_sync_failed", "watch_token_synced",
         "watch_notification_authorization", "watch_alert_permission", "watch_sound_permission", "watch_time_sensitive_permission",
@@ -90,14 +93,15 @@ import Observation
         guard Self.events.contains(event) else { return }
         let repetitive: Set<String> = ["alert_retry_scheduled", "alert_uncertain", "alert_blocked", "alert_server_pending",
                                       "heartbeat_retry_scheduled", "settings_sync_failed", "parent_status_failed",
-                                      "backend_unavailable", "watch_sync_failed", "watch_snapshot_failed", "watch_snapshot_received",
+                                      "backend_unavailable", "push_token_upload_failed", "watch_sync_failed", "watch_snapshot_failed", "watch_snapshot_received",
                                       "listener_status_failed", "monitoring_start_blocked_storage", "monitoring_start_blocked_safety",
                                       "parent_connection_warning_armed", "parent_connection_warning_failed", "watch_payload_unrecognized",
-                                      "alert_held_for_monitoring_report"]
+                                      "alert_held_for_monitoring_report", "memory_warning"]
         // State re-read on every foreground: keep the first value and any change.
         let states: Set<String> = ["notification_sound_permission_before_request", "notification_alert_permission",
-                                   "notification_sound_permission", "notification_time_sensitive_permission",
-                                   "notification_permission_allowed", "notification_permission_denied", "push_token_uploaded"]
+                                   "notification_sound_permission", "notification_time_sensitive_permission", "notification_wake_problems",
+                                   "notification_permission_allowed", "notification_permission_denied", "push_token_uploaded",
+                                   "thermal_state", "low_power_mode"]
         let details = error.map { Self.errorDetails($0) } ?? ""
         let fingerprint = "event_\(event)_\(code ?? 0)_\(details)"
         if states.contains(event) {
@@ -108,6 +112,66 @@ import Observation
         if repetitive.contains(event), let last = recent[fingerprint], Date().timeIntervalSince(last) < 60 { sampledRecords += 1; return }
         recent[fingerprint] = Date()
         append(event + (code.map { " code=\($0)" } ?? "") + (details.isEmpty ? "" : " " + details))
+    }
+    #if os(iOS)
+    func inactivityRestart(_ event: InactivityRestartEvent) { append(event.logLine) }
+    #endif
+    /// What this process started as. iOS also launches Crib in the background for a
+    /// push or refresh, and after a crash or restart; only fixed tokens and numbers.
+    func launchContext(appState: String, protectedDataAvailable: Bool?, role: String?, paired: Bool,
+                       monitoringInterruptedAt: Date?, lowPowerMode: Bool, thermalState: Int) {
+        var entry = "launch_context app_state=\(["active", "inactive", "background"].contains(appState) ? appState : "unknown")"
+        entry += " protected_data=\(protectedDataAvailable.map(String.init) ?? "unknown")"
+        entry += " role=\(role.flatMap { ["listener", "parent"].contains($0) ? $0 : nil } ?? "unset") paired=\(paired)"
+        // Monitoring was on when the previous process last saved its state.
+        entry += " monitoring_interrupted=\(monitoringInterruptedAt != nil)"
+        if let at = monitoringInterruptedAt { entry += " monitoring_last_observed_at=\(at.formatted(Self.timestampStyle))" }
+        entry += " low_power=\(lowPowerMode) thermal=\((0...3).contains(thermalState) ? String(thermalState) : "unknown")"
+        append(entry + " " + Self.buildFields)
+    }
+    /// A monitoring change on the Listener: which iPhone asked for it, and why it stopped.
+    func monitoring(_ change: String, source: String, commandID: UUID? = nil, reason: String? = nil) {
+        guard ["started", "paused", "stopped"].contains(change), ["local", "remote", "automatic"].contains(source) else { return }
+        var entry = "monitoring_\(change) source=\(source)"
+        if let commandID { entry += " command_id=\(commandID.uuidString.lowercased())" }
+        if let reason, ["user", "role_change", "unpair", "pairing_changed", "audio_stalled"].contains(reason) { entry += " reason=\(reason)" }
+        append(entry)
+    }
+    /// A remote Start or Pause. The command UUID is the same on the Parent, the
+    /// server's `monitoring_commands` row and the Listener.
+    func monitoringCommand(phase: String, role: String, enabled: Bool? = nil, commandID: UUID? = nil, error: (any Error)? = nil) {
+        guard ["parent", "listener"].contains(role),
+              ["requested", "accepted", "confirmed", "timed_out", "failed", "gated", "unpaired", "received", "applied", "not_applied"].contains(phase) else { return }
+        var entry = "monitoring_command phase=\(phase) role=\(role)"
+        if let enabled { entry += " enabled=\(enabled)" }
+        if let commandID { entry += " command_id=\(commandID.uuidString.lowercased())" }
+        if let error { entry += " " + Self.errorDetails(error) }
+        append(entry)
+    }
+    /// A caregiver role, availability or escalation change made on this iPhone.
+    /// Only the changed fields are written; `revision` matches the server's row.
+    func caregiverDuty(phase: String, revision: Int, primaryIsSelf: Bool? = nil, secondaryEnabled: Bool? = nil,
+                       escalationSeconds: Int? = nil, error: (any Error)? = nil) {
+        guard ["requested", "confirmed", "failed"].contains(phase) else { return }
+        var entry = "caregiver_duty phase=\(phase) revision=\(revision)"
+        if let primaryIsSelf { entry += " primary=\(primaryIsSelf ? "self" : "other")" }
+        if let secondaryEnabled { entry += " secondary_enabled=\(secondaryEnabled)" }
+        if let escalationSeconds { entry += " escalation_seconds=\(escalationSeconds)" }
+        if let error { entry += " " + Self.errorDetails(error) }
+        append(entry)
+    }
+    /// The app's version and, when the build supplied one, the commit it was built from.
+    private static var buildFields: String {
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        return "version=\(bundleValue("CFBundleShortVersionString", "^[0-9.]{1,16}$")) build=\(bundleValue("CFBundleVersion", "^[0-9.]{1,16}$"))"
+            + " build_ref=\(buildRef) os=\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)"
+    }
+    /// `CRIB_BUILD_REF` at build time: a commit hash, or `unknown` when none was passed.
+    private static var buildRef: String { bundleValue("CribBuildRef", "^[0-9a-f]{7,40}(-dirty)?$") }
+    private static func bundleValue(_ key: String, _ pattern: String) -> String {
+        guard let text = Bundle.main.object(forInfoDictionaryKey: key) as? String,
+              text.range(of: pattern, options: .regularExpression) != nil else { return "unknown" }
+        return text
     }
     func alertRequestStarted(eventID: UUID, clientRequestID: UUID) {
         append("alert_upload phase=started event_id=\(eventID.uuidString.lowercased()) client_request_id=\(clientRequestID.uuidString.lowercased())")
@@ -202,7 +266,8 @@ import Observation
         if let connectionID { entry += " connection_id=\(connectionID.uuidString.lowercased())" }
         if let commandID { entry += " command_id=\(commandID.uuidString.lowercased())" }
         let safeReason = reason.flatMap { ["transport", "decoding", "invalid_message", "keepalive_timeout", "keepalive_send",
-            "send_timeout", "levels_send", "sound_state_send", "command_send", "requested", "connection_closed"].contains($0) ? $0 : nil }
+            "send_timeout", "levels_send", "sound_state_send", "command_send", "requested", "connection_closed",
+            "frame_too_large"].contains($0) ? $0 : nil }
         if let safeReason { entry += " reason=\(safeReason)" }
         if let closeCode, (1000...4999).contains(closeCode) { entry += " close_code=\(closeCode)" }
         if let httpStatus, (100...599).contains(httpStatus) { entry += " http_status=\(httpStatus)" }
@@ -225,7 +290,7 @@ import Observation
     func network(operation: String, outcome: String, status: Int? = nil, requestID: UUID? = nil,
                  elapsedMS: Int, storageUnavailable: Bool = false, error: (any Error)? = nil, eventID: UUID? = nil, benchmarkAttempt: UUID? = nil, serverDiagnosticMS: Int? = nil, diagnosticState: String? = nil,
                  metrics: DiagnosticNetworkTiming? = nil, clock: DiagnosticClockSample? = nil, monotonic: Bool = false, clientRequestID: UUID? = nil) {
-        let operations: Set<String> = ["alarm_scheduled", "alarm_attempts", "alarm_settings", "alert_test_status", "register", "pairing_create", "pairing_claim", "push_token", "watch_token", "heartbeat", "alert", "status", "timeline", "monitoring", "monitoring_complete", "settings", "acknowledge", "test_push", "connection_preferences", "unpair", "delete_device", "resume_alerts", "stop_alerts"]
+        let operations: Set<String> = ["alarm_scheduled", "alarm_attempts", "alarm_settings", "alert_test_status", "register", "pairing_create", "pairing_claim", "push_token", "watch_token", "heartbeat", "alert", "status", "timeline", "monitoring", "monitoring_complete", "caregiver_duty", "settings", "acknowledge", "test_push", "connection_preferences", "unpair", "delete_device", "resume_alerts", "stop_alerts"]
         guard operations.contains(operation), ["ok", "http_error", "transport_error", "decode_error", "encode_error", "cancelled", "invalid_response"].contains(outcome) else { return }
         if operation == "status" {
             benchmark.requestFinished(benchmarkAttempt, outcome: outcome, requestID: requestID, status: status, elapsedMS: elapsedMS)
@@ -312,7 +377,7 @@ import Observation
     /// The server's decision for this event. "acknowledged" includes uploads silenced
     /// by a snooze or Stop, which then leave the outbox; keep that tied to the event.
     func alertReceipt(_ alert: CryAlert, status: String, at now: Date) {
-        let known: Set<String> = ["sent", "resolved", "acknowledged", "failed", "uncertain", "blocked", "pending", "sending", "request_failed"]
+        let known: Set<String> = ["sent", "resolved", "acknowledged", "failed", "uncertain", "blocked", "pending", "sending", "request_failed", "rejected"]
         alertOutbox(alert, phase: "receipt", at: now, extra: " status=\(known.contains(status) ? status : "other")")
     }
     private func alertOutbox(_ alert: CryAlert, phase: String, at now: Date, extra: String) {
@@ -439,6 +504,7 @@ import Observation
         if let failure = error as? KeychainError {
             return "error=keychain domain=NSOSStatusErrorDomain code=\(failure.status)"
         }
+        if error is AlertRejection { return "error=backend_http status=400 rejection=worker_validation" }
         if let failure = error as? BackendError {
             switch failure {
             case .message: return "error=backend_configuration_or_response"
@@ -563,7 +629,7 @@ import Observation
             classifierPending = "classifier_recovery_pending " + pending + " suppressed_failures=\(suppressedClassifierFailures)\n"
         }
         #endif
-        return "Crib Service diagnostics · app=\(version) build=\(build) os=\(ProcessInfo.processInfo.operatingSystemVersionString)\npersistence=\(persistenceAvailable ? "available" : "unavailable")\n"
+        return "Crib Service diagnostics · app=\(version) build=\(build) build_ref=\(Self.buildRef) os=\(ProcessInfo.processInfo.operatingSystemVersionString)\npersistence=\(persistenceAvailable ? "available" : "unavailable")\n"
             + "retention_limit=\(Self.maximumLines) retained_lines=\(lines.count)\n"
             + "first_record_at=\(coverageDate(lines.first)) last_record_at=\(coverageDate(lines.last))\n"
             + "diagnostic_coverage " + coverageFields + "\n"

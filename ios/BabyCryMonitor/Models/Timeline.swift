@@ -23,6 +23,10 @@ public struct TimelineEvent: Codable, Identifiable, Equatable, Sendable {
         default: .monitoring
         }
     }
+    /// The backend rejected this alert upload, so no notification was sent. Stored
+    /// as a failed `alert` (crying) or `connection_alert` (monitoring stopped) so
+    /// Parent apps that predate this row still show "Alert delivery failed".
+    public var isServerRejection: Bool { id.hasPrefix("rejected:") && (kind == "alert" || kind == "connection_alert") }
     public var isObservation: Bool { kind == "coverage_active" || kind == "coverage_stopped" || kind == "coverage_standby" }
     public var coverageState: TimelineCoverage.State? {
         switch kind {
@@ -35,6 +39,22 @@ public struct TimelineEvent: Codable, Identifiable, Equatable, Sendable {
         default: nil
         }
     }
+    /// How long heartbeats were missing before this gap was recorded (`occurredAt - endAt`),
+    /// when `kind == "heartbeat_missing"` and `endAt` precedes `occurredAt`.
+    public var missingThreshold: TimeInterval? {
+        guard kind == "heartbeat_missing", let last = endAt else { return nil }
+        let seconds = occurredAt.timeIntervalSince(last)
+        return seconds > 0 ? seconds : nil
+    }
+    /// Human-readable threshold for missing-heartbeat detail text (e.g. "1 minute", "3 minutes").
+    public static func missingThresholdText(_ seconds: TimeInterval) -> String {
+        let rounded = Int(seconds.rounded())
+        if rounded > 0 && rounded % 60 == 0 {
+            let minutes = rounded / 60
+            return "\(minutes) \(minutes == 1 ? "minute" : "minutes")"
+        }
+        return "\(max(1, rounded)) \(rounded == 1 ? "second" : "seconds")"
+    }
 }
 public enum TimelineCategory: String, CaseIterable, Sendable {
     case all = "All events", crying = "Crying-like sound", alerts = "Alerts", connection = "Connection", monitoring = "Monitoring", device = "Power & device"
@@ -46,6 +66,32 @@ public struct TimelineResponse: Codable, Sendable {
     public var events: [TimelineEvent]
     public var truncated: Bool
     public var lastHeartbeat: Date? = nil
+}
+public enum StandbyStart: Equatable, Sendable {
+    /// Standby began at this server time.
+    case at(Date)
+    /// Standby was already under way at this server time, the oldest state the
+    /// fetched history knows (the server's window boundary, or where logging began).
+    case before(Date)
+}
+extension TimelineResponse {
+    /// When the current Standby run began, using the same coverage rules as
+    /// Activity. A connection gap or relaunch between two Standby stretches is
+    /// treated as one pause. Nil when the newest state is not Standby or the
+    /// history is truncated.
+    public func standbyStart() -> StandbyStart? {
+        let from = availableSince.addingTimeInterval(-1)
+        // End just after the response time so an event stamped exactly then still counts.
+        let segments = TimelineCoverage.segments(events: events, from: from, to: serverTime.addingTimeInterval(1),
+                                                 availableSince: availableSince, historyTruncated: truncated)
+        guard var index = segments.indices.last, segments[index].state == .standby else { return nil }
+        // segments merges equal neighbours, so the walk only needs to bridge gaps.
+        while index >= 2, [.updatesMissing, .unverified].contains(segments[index - 1].state), segments[index - 2].state == .standby {
+            index -= 2
+        }
+        let start = segments[index].start
+        return index > 0 && segments[index - 1].state == .noHistory ? .before(start) : .at(start)
+    }
 }
 public struct TimelineCoverage: Identifiable, Equatable, Sendable {
     public enum State: String, CaseIterable, Sendable {

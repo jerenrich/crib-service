@@ -133,13 +133,15 @@ struct SilentCryAlarmRequest: Sendable {
     }
 
     /// A recent authenticated push is positive evidence from the service at send
-    /// time. Never use it to override a local Snooze or a newer negative status.
+    /// time. Never use it to override a local Snooze (but see `endedSnooze`) or a
+    /// newer negative status.
     func fallbackIneligibilityReason(enabled: Bool, acknowledgementPending: Bool,
-        localMutedUntil: Date?, stoppedBefore: Date?, evidence: ServerEvidence?, now: Date) -> Rejection? {
+        localMutedUntil: Date?, stoppedBefore: Date?, syncedAt: Date? = nil, evidence: ServerEvidence?, now: Date) -> Rejection? {
         if !enabled { return .disabled }
         if acknowledgementPending { return .acknowledgementPending }
         if !(-5...Self.maximumPushAge).contains(now.timeIntervalSince(createdAt)) { return .stale }
-        if !isTest, (localMutedUntil ?? .distantPast) > now { return .locallyMuted }
+        if !isTest, (localMutedUntil ?? .distantPast) > now,
+           !endedSnooze(until: localMutedUntil, from: stoppedBefore, syncedAt: syncedAt, evidence: evidence) { return .locallyMuted }
         if !isTest, createdAt <= (stoppedBefore ?? .distantPast) { return .stopped }
         if let evidence, evidence.observedAt >= createdAt {
             if !evidence.paired { return .unpaired }
@@ -148,6 +150,16 @@ struct SilentCryAlarmRequest: Sendable {
             if !isTest, (evidence.mutedUntil ?? .distantPast) > now { return .serverMuted }
         }
         return nil
+    }
+
+    /// The service pushes a connection problem during a long snooze only after ending
+    /// that snooze. The service's own deadline counts too: a snooze made longer there
+    /// keeps its first, short deadline here. An alert from before the Snooze reached
+    /// the service was snoozed; the few seconds allow for the two clocks.
+    private func endedSnooze(until: Date?, from start: Date?, syncedAt: Date?, evidence: ServerEvidence?) -> Bool {
+        guard isDisconnected || isMonitoringFailure, let until, let start, let syncedAt, syncedAt >= start else { return false }
+        return MonitoringConfiguration.endsEarly(from: start, until: max(until, evidence?.mutedUntil ?? until))
+            && createdAt > syncedAt.addingTimeInterval(5)
     }
 
     struct ServerEvidence: Codable, Equatable, Sendable {

@@ -203,4 +203,145 @@ final class ParentMonitoringEvidenceTests: XCTestCase {
         evidence.receiveLive(at: now.addingTimeInterval(3))
         XCTAssertEqual(evidence.state(at: now.addingTimeInterval(3), statusAvailable: true), .monitoring)
     }
+
+}
+
+/// The cry lane beside the sound bars: the scores each reading carries to the Parent.
+final class CryScoreTrackTests: XCTestCase {
+    private func frame() -> SoundLevelFrame {
+        SoundLevelFrame(sampledAt: 100, levels: (0..<120).map { -80 + Double($0 % 20) },
+                        threshold: -45, state: .crying, episodeStartedAt: 95, alertDuration: 30)
+    }
+
+    private func score(_ confidence: Double, observedAt: Date, capture: UUID = UUID()) -> SoundClassificationEvent {
+        .result(SoundClassificationObservation(captureID: capture, windowStart: observedAt.addingTimeInterval(-4.5),
+                                               windowEnd: observedAt.addingTimeInterval(-0.5), confidence: confidence, observedAt: observedAt))
+    }
+
+    func testFrameCarriesOneCryScorePerReading() throws {
+        var value = frame()
+        value.cryScores = (0..<120).map { $0 < 4 ? nil : Double($0) / 120 }
+        let received = try JSONDecoder().decode(SoundLevelFrame.self, from: JSONEncoder().encode(value))
+        XCTAssertEqual(received, value)
+        XCTAssertTrue(received.isValid)
+        XCTAssertNil(received.cryScores?[0] ?? nil)
+
+        value.cryScores = Array(repeating: 0.5, count: 119)
+        XCTAssertFalse(value.isValid)
+        value.cryScores = Array(repeating: 1.01, count: 120)
+        XCTAssertFalse(value.isValid)
+        value.cryScores = Array(repeating: Double.nan, count: 120)
+        XCTAssertFalse(value.isValid)
+    }
+
+    func testFrameFromAnOlderListenerHasNoCryLane() throws {
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(frame())) as? [String: Any])
+        XCTAssertNil(json["cryScores"], "Frames without scores must not send the key")
+        json.removeValue(forKey: "cryScores")
+        let received = try JSONDecoder().decode(SoundLevelFrame.self, from: JSONSerialization.data(withJSONObject: json))
+        XCTAssertNil(received.cryScores)
+        XCTAssertTrue(received.isValid)
+    }
+
+    func testCryTrackPairsEachReadingWithTheLatestFreshScore() {
+        let now = Date(timeIntervalSince1970: 1_000)
+        var track = CryScoreTrack()
+        XCTAssertEqual(track.scores.count, SoundLevelFrame.barCount)
+        track.append(readingAt: now)
+        XCTAssertNil(track.current)
+
+        track.receive(score(0.8734, observedAt: now), at: now)
+        track.append(readingAt: now.addingTimeInterval(0.25))
+        XCTAssertEqual(track.current, 0.87)
+        // The same score stands beside readings until it is older than the limit.
+        track.append(readingAt: now.addingTimeInterval(CryScoreTrack.maximumAge))
+        XCTAssertEqual(track.current, 0.87)
+        track.append(readingAt: now.addingTimeInterval(CryScoreTrack.maximumAge + 0.25))
+        XCTAssertNil(track.current)
+        XCTAssertEqual(track.scores.count, SoundLevelFrame.barCount)
+        XCTAssertEqual(track.scores.suffix(4), [nil, 0.87, 0.87, nil])
+    }
+
+    func testCryTrackIgnoresInvalidOrStaleScoresAndClearsOnNewCapture() {
+        let now = Date(timeIntervalSince1970: 1_000)
+        var track = CryScoreTrack()
+        track.receive(score(1.2, observedAt: now), at: now)
+        track.receive(score(.nan, observedAt: now), at: now)
+        track.receive(score(0.9, observedAt: now.addingTimeInterval(-4)), at: now)
+        track.append(readingAt: now)
+        XCTAssertNil(track.current)
+
+        let old = UUID(), capture = UUID()
+        track.receive(score(0.9, observedAt: now, capture: old), at: now)
+        track.receive(.started(id: capture, at: now, sampleRate: 48_000, voiceProcessing: false), at: now)
+        track.append(readingAt: now)
+        XCTAssertNil(track.current, "A new capture must not inherit the old score")
+        track.receive(score(0.9, observedAt: now, capture: old), at: now)
+        track.append(readingAt: now)
+        XCTAssertNil(track.current, "A late result from the old capture is not shown")
+
+        // A fresh callback for audio captured long ago is not a current score.
+        var lagging = SoundClassificationObservation(captureID: capture, windowStart: now.addingTimeInterval(-10),
+            windowEnd: now.addingTimeInterval(-6), confidence: 0.9, observedAt: now)
+        lagging.audioWindowEndAt = now.addingTimeInterval(-6)
+        track.receive(.result(lagging), at: now)
+        track.append(readingAt: now)
+        XCTAssertNil(track.current)
+
+        track.receive(score(0.4, observedAt: now, capture: capture), at: now)
+        track.receive(.droppedBuffers(count: 2, at: now), at: now)
+        track.append(readingAt: now)
+        XCTAssertEqual(track.current, 0.4)
+        track.reset()
+        XCTAssertEqual(track.scores, CryScoreTrack().scores)
+        track.append(readingAt: now)
+        XCTAssertNil(track.current, "A reset clears the latest score")
+        track.receive(score(0.5, observedAt: now, capture: capture), at: now)
+        track.append(readingAt: now)
+        XCTAssertEqual(track.current, 0.5, "A reset keeps the running capture")
+    }
+
+    func testRelayKeepsTheCryLaneWithinTheWorkerLimit() throws {
+        var value = frame()
+        value.cryScores = (0..<120).map { _ in Double(Int.random(in: 0...100)) / 100 }
+        // A normal frame is sent exactly as encoded.
+        XCTAssertEqual(try JSONDecoder().decode(SoundLevelFrame.self, from: XCTUnwrap(value.relayData())), value)
+
+        // The busiest frame: unrounded levels, every challenge and marker.
+        value.levels = (0..<120).map { _ in Double.random(in: -99.9 ... -0.1) }
+        value.requestIDs = (0..<16).map { _ in UUID().uuidString }
+        value.requestID = value.requestIDs?.last
+        value.notificationTimes = (0..<32).map { 100 - Double($0) * 0.937 - 0.123456789 }
+        XCTAssertGreaterThan(try JSONEncoder().encode(value).count, SoundLevelFrame.maximumRelayBytes)
+        let data = try XCTUnwrap(value.relayData())
+        XCTAssertLessThanOrEqual(data.count, SoundLevelFrame.maximumRelayBytes)
+        let sent = try JSONDecoder().decode(SoundLevelFrame.self, from: data)
+        XCTAssertEqual(sent.cryScores, value.cryScores, "Rounding levels comes before dropping the lane")
+        XCTAssertTrue(sent.isValid)
+        for (sentLevel, level) in zip(sent.levels, value.levels) { XCTAssertEqual(sentLevel, level, accuracy: 0.005) }
+    }
+
+    func testCryTrackNeverRoundsUpToTheAlertThreshold() {
+        let now = Date(timeIntervalSince1970: 1_000)
+        var track = CryScoreTrack()
+        track.receive(score(0.597, observedAt: now), at: now)
+        track.append(readingAt: now)
+        XCTAssertEqual(track.current, 0.59)
+        XCTAssertLessThan(try XCTUnwrap(track.current), 0.6)
+        track.receive(score(0.6, observedAt: now), at: now)
+        track.append(readingAt: now)
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(track.current), 0.6)
+        for exact in [0.29, 0.57, 0.58] {
+            track.receive(score(exact, observedAt: now), at: now)
+            track.append(readingAt: now)
+            XCTAssertEqual(track.current, exact, "An exact hundredth must not read 1% low")
+        }
+    }
+
+    func testCryTrackHistoryEndsAtTheNewestReading() {
+        let track = CryScoreTrack(scores: [0.1, 0.2])
+        XCTAssertEqual(track.scores.count, SoundLevelFrame.barCount)
+        XCTAssertEqual(track.scores.suffix(3), [nil, 0.1, 0.2])
+        XCTAssertEqual(track.current, 0.2)
+    }
 }

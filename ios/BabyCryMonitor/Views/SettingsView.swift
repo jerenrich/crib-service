@@ -21,7 +21,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Alert timing")
                 } footer: {
-                    Text("Each detector observes the full selected window. An alert requires qualifying sound for at least 80% of that window and 80% of the latest 5 seconds, with a qualifying latest reading. Sound qualifies by reaching your volume threshold or, independently, an Apple baby-cry score of at least \(CryConfidenceDetector.thresholdDescription). The detectors share one alert episode.")
+                    Text("Each detector observes the full selected window. An alert requires qualifying sound for at least 75% of that window and 80% of the latest 5 seconds, with a qualifying latest reading. Sound qualifies by reaching your volume threshold or, independently, an Apple baby-cry score of at least \(CryConfidenceDetector.thresholdDescription). Stop-start crying also alerts once cry scores add up to 30 seconds within 90, or to your full window within three times its length if it is longer. The detectors share one alert episode.")
                 }
                 Section {
                     Picker("Reset timer after quiet", selection: model.setting(\.quietResetDuration)) {
@@ -72,7 +72,7 @@ struct SettingsView: View {
                             Toggle("Server connection alerts", isOn: Binding(get: { model.parentStatus?.connectionAlertsEnabled ?? enabled }, set: { value in Task { await model.setConnectionAlerts(value) } }))
                                 .disabled(model.changingConnectionAlerts || !model.paired)
                                 .accessibilityIdentifier("serverConnectionAlerts")
-                            if let delay = connectionAlertDelay, model.parentStatus?.connectionAlertsEnabled ?? enabled {
+                            if let delay = model.adjustableConnectionAlertDelay {
                                 SteppedSlider(title: "Alert after no update for", stops: AppModel.connectionAlertDelays,
                                               value: delay, label: alertDurationText,
                                               lowLabel: "1 min", highLabel: "20 min",
@@ -83,7 +83,7 @@ struct SettingsView: View {
                             LabeledContent("Server connection alerts", value: model.paired ? "Status unavailable" : "On by default")
                         }
                     } header: { Text("Monitoring connection") } footer: {
-                        Text("On by default for new registrations. The server alerts you when the Listener stops unexpectedly, or when it sends no update for \(connectionAlertDelay.map { "\(alertDurationText($0)) (checked each minute, so up to a minute later)" } ?? "about 3 minutes"), for example during an internet outage. This works even while Parent Mode is closed or the phone is locked. Missing-update alerts repeat at your chosen alert frequency until snoozed or the Listener reconnects, and use Silent Watch alarms when enabled. Snooze pauses crying and connection-loss alerts together. Receiving these alerts requires internet and allowed notifications.")
+                        Text("On by default for new registrations. The server alerts you when the Listener stops unexpectedly, or when it sends no update for \(model.parentStatus?.connectionAlertDelay.map { "\(alertDurationText($0)) (checked each minute, so up to a minute later)" } ?? "about 3 minutes"), for example during an internet outage. This works even while Parent Mode is closed or the phone is locked. Missing-update alerts repeat at your chosen alert frequency until snoozed or the Listener reconnects, and use Silent Watch alarms when enabled. Snooze pauses crying and connection-loss alerts together. Receiving these alerts requires internet and allowed notifications.")
                     }
                     Section {
                         Toggle("Local overdue-check warning", isOn: Binding(get: { model.localConnectionWarningEnabled }, set: { model.setLocalConnectionWarning($0) }))
@@ -115,7 +115,7 @@ struct SettingsView: View {
                     Text("Unpairing stops this iPhone's monitoring and removes the pair's server episode history, alerts, and connection history. Both phones can then pair with a replacement. Deleting also removes this device's server registration and resets its local history. Calibration audio is removed separately with Delete saved audio. The other phone's local data and restricted server diagnostic records are not erased remotely.")
                 }
                 Section("Privacy & supervision") {
-                    Text("Audio is processed on the Listener iPhone. Optional calibration recordings stay on that iPhone unless you explicitly export and share them. Numeric sound-level readings are relayed to the paired Parent for the live chart and are not saved by the connection service. No recordings or audio streams are automatically uploaded.")
+                    Text("Audio is processed on the Listener iPhone. Optional calibration recordings stay on that iPhone unless you explicitly export and share them. Numeric sound-level readings and baby-cry scores are relayed to the paired Parent for the live chart and are not saved by the connection service. No recordings or audio streams are automatically uploaded.")
                     Text("Sound detection only. Cannot detect breathing problems, movement problems, silent distress, medical emergencies, or unsafe sleep conditions. Adult supervision is required; this is not a medical monitor.").font(.footnote).foregroundStyle(.secondary)
                 }
                 if model.role == .listener, let recording = model.calibrationAudio {
@@ -143,10 +143,6 @@ struct SettingsView: View {
         }.tint(Palette.mint)
     }
 
-    /// The server's saved delay, or nil for a server that predates the setting
-    /// (it alerts after 3 minutes and cannot change that).
-    private var connectionAlertDelay: Double? { model.parentStatus?.connectionAlertDelay }
-
     private func alertDurationText(_ seconds: Double) -> String {
         if seconds.truncatingRemainder(dividingBy: 60) == 0 {
             let minutes = Int(seconds / 60)
@@ -169,7 +165,7 @@ struct AlertTimingView: View {
                                   lowLabel: "Faster alerts", highLabel: "Fewer false alarms",
                                   identifier: "quickAlertDuration") { model.saveSetting(\.alertDuration, $0) }
                 } footer: {
-                    Text("After a full observation window, either detector can alert when at least 80% of that window qualifies, including 80% of the latest 5 seconds and a qualifying latest reading. Missing audio contributes no qualifying time. The detectors share one alert episode.")
+                    Text("After a full observation window, either detector can alert when at least 75% of that window qualifies, including 80% of the latest 5 seconds and a qualifying latest reading. Sound qualifies by reaching your volume threshold or, independently, an Apple baby-cry score of at least \(CryConfidenceDetector.thresholdDescription). Stop-start crying also alerts once cry scores add up to 30 seconds within 90, or to your full window within three times its length if it is longer. A gap in the audio restarts that detector's window. The detectors share one alert episode.")
                 }
                 if let duty = model.caregiverDuty, duty.secondary != nil {
                     Section("Secondary caregiver") {

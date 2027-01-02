@@ -5,10 +5,14 @@ const NIGHT_START_HOUR = 18, NIGHT_END_HOUR = 11, BACKGROUND_NIGHTS = 10;
 const SWEEPS = {
   threshold: { values: [-60, -55, -50, -45, -40, -35, -30, -25, -20, -15, -10], fmt: (v) => `${v} dBFS`, head: 'Threshold' },
   alertDuration: { values: [5, 10, 15, 20, 30, 45, 60, 120, 180, 300, 600], fmt: (v) => fmtDuration(v), head: 'Window' },
+  // Literal steps, matching the Required coverage slider, so a row compares
+  // equal to the slider's value (summed 0.05 steps drift off by rounding).
+  requiredFraction: { values: [0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95, 1], fmt: (v) => `${Math.round(v * 100)}%`, head: 'Coverage' },
 };
+const APP_FRACTION = DEFAULTS.requiredFraction;  // fixed in the app (SoundEvidenceWindow.requiredFraction)
 // Observation windows the app offers (SettingsView.swift), and the finer steps
 // the slider walks when "Only values the app offers" is off.
-const APP_DURATIONS = [5, 30, 60, 120, 180, 300, 600];
+const APP_DURATIONS = [5, 10, 30, 60, 120, 180, 300, 600];
 const ALL_DURATIONS = [5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 300, 450, 600];
 const durationSteps = () => (state.appSteps ? APP_DURATIONS : ALL_DURATIONS);
 const nearestIndex = (list, v) => list.reduce((best, x, i) => (Math.abs(x - v) < Math.abs(list[best] - v) ? i : best), 0);
@@ -1205,7 +1209,8 @@ async function runSweep() {
   const scale = (n) => (n / maxAlerts) * 100;
   table.innerHTML = `<thead><tr><th>${def.head}</th><th>Alerts</th><th class="bar"></th><th>Cries caught</th><th>False alarms</th><th>To label</th></tr></thead><tbody>${rows.map((r) => {
     const cur = !state.settings.asRecorded && r.v === state.settings[by];
-    const tags = [cur ? 'current' : null, used.has(r.v) ? 'used' : null, by === 'alertDuration' && !APP_DURATIONS.includes(r.v) ? 'not in app' : null].filter(Boolean);
+    const tags = [cur ? 'current' : null, used.has(r.v) ? 'used' : null, by === 'alertDuration' && !APP_DURATIONS.includes(r.v) ? 'not in app' : null,
+      by === 'requiredFraction' && r.v === APP_FRACTION ? 'app' : null].filter(Boolean);
     return `<tr data-v="${r.v}" class="${cur ? 'current' : ''}"><td class="mono">${def.fmt(r.v)}${tags.map((t) => `<span class="tag">${t}</span>`).join('')}</td>
       <td class="mono">${r.alerts}</td>
       <td class="bar"><div class="barwrap">
@@ -1218,7 +1223,9 @@ async function runSweep() {
   $('sweepNote').textContent = (anyLabels
     ? 'Bars: blue = alerts on a labelled cry, grey = labelled false alarms, orange = not labelled yet.'
     : 'Label alerts as Cry or Not a cry to count cries caught and false alarms at each setting.')
-    + ` Covers ${ids.length} ticked night${ids.length === 1 ? '' : 's'}. Click a row to use that setting.`
+    + ` Covers ${ids.length} ticked night${ids.length === 1 ? '' : 's'}.`
+    + (by === 'requiredFraction' ? ` Every row uses the ${fmtDuration(settings.alertDuration)} window and ${settings.threshold} dBFS from the sliders; change the window to compare coverage there. The app always requires ${Math.round(APP_FRACTION * 100)}%.` : '')
+    + ' Click a row to use that setting.'
     + (missing ? ` ${missing} night${missing === 1 ? '' : 's'} couldn't be replayed for some settings and ${missing === 1 ? "isn't" : "aren't"} counted in those rows.` : '');
   $('sweepNote').classList.toggle('warn', missing > 0);
 }
@@ -1232,7 +1239,7 @@ document.querySelectorAll('#sweepBy button').forEach((b) => {
 
 // ---------- settings ----------
 function touched() { store.set('settingsTouched', true); store.set('settings', state.settings); }
-const RECORDED_KEYS = ['threshold', 'alertDuration', 'quietResetDuration', 'classifierThreshold'];
+const RECORDED_KEYS = ['threshold', 'alertDuration', 'quietResetDuration', 'classifierThreshold', 'requiredFraction', 'runningTotalSpan'];
 /// Replay with the phone's own settings: the sliders show the night's main ones.
 function useRecorded() {
   const rec = state.data.get(state.focus)?.recordedSettings;
@@ -1268,6 +1275,7 @@ function syncControls() {
   $('appSteps').checked = state.appSteps;
   $('classifier').checked = s.classifierEnabled; $('classifierSub').hidden = !s.classifierEnabled;
   $('classThr').value = s.classifierThreshold; $('classThrOut').textContent = s.classifierThreshold.toFixed(2);
+  $('total').checked = s.runningTotalSpan > 0;
   $('gate').checked = s.gateEnabled; $('gateSub').hidden = !s.gateEnabled;
   $('gateMin').value = s.gateMin; $('gateMinOut').textContent = s.gateMin.toFixed(2);
   $('gateWin').value = s.gateWindow; $('gateWinOut').textContent = `${s.gateWindow} s`;
@@ -1299,6 +1307,10 @@ $('appSteps').onchange = () => {
   touched(); syncControls(); refresh();
 };
 $('classifier').onchange = () => { state.settings.classifierEnabled = $('classifier').checked; touched(); syncControls(); refresh(); };
+$('total').onchange = () => {
+  state.settings.runningTotalSpan = $('total').checked ? DEFAULTS.runningTotalSpan : 0; state.settings.asRecorded = false;
+  touched(); syncControls(); refresh();
+};
 $('gate').onchange = () => { state.settings.gateEnabled = $('gate').checked; touched(); syncControls(); refresh(); };
 $('asRecorded').onchange = () => {
   if ($('asRecorded').checked) useRecorded();

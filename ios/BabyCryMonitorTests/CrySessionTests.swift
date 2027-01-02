@@ -187,6 +187,59 @@ final class CrySessionTests: XCTestCase {
         }
     }
 
+    func testThirtySecondWindowNeedsSeventyFivePercent() {
+        // Loud, a quiet gap, then loud to the end of the first complete window.
+        for (quietFrames, alerts) in [(30, 1), (31, 0)] {
+            var s = Simulation(); var config = MonitoringConfiguration(); config.alertDuration = 30
+            s.engine.configure(config)
+            s.run(6); s.run(Double(quietFrames) / 4, loud: false)
+            s.run(Double(121 - 24 - quietFrames) / 4)
+            XCTAssertEqual(s.emitted.count, alerts, "\(quietFrames) of 120 readings quiet")
+        }
+    }
+
+    /// The nursery readings of a real 2.5-minute cry that raised no alert at 80%.
+    /// `#`/`.` is a 250 ms level at/below the volume threshold; `C`/`q` is a
+    /// one-second cry score at/below 0.60. No sound is recorded here.
+    func testRecordedBurstyCryAlerts() throws {
+        let recording = """
+            ...#q#...q....q###.q....q##..q....q.###q#...q#.##q####q####C###.C.###C..#.C.###q####q####C.#..C....q
+            .##.q...#q####q#...q.###q####C####C##..C####C####C####C####C####C#...C....q....q###.q..##q..##q####q
+            ####C###.C..##C####C####C####C.###C####C####C#.##C..##C##..q....q..##q####q####C##..C....q.###C####C
+            ####C#..#C...#C####q.#..q#..#q####C####C####C####C...#C.###C####C####C##.#C.###C##..C#..#q####C####C
+            ###.C....C....C....q....q....q....q....q####C####C####q##..C.###q####C####C#..#C..##C####C####C#...C
+            ....C###.q....q....q....q...#q####C####C#...C....C....C....q....q.###C#.##C....C..##C####q#...q....q
+            ..##q..#.q....q..##q#...q..##q#...q....q...#q###.q....q####q####q####C###.C..#.C####C####C####C##..C
+            ....C#..#q####C####C####C##..C.###q####C####C####C##..C....q...#q####C####C####C....C..##C....q..##q
+            ####q###.q.##.q....q.###q....q....q....q##..q..#.q....q....q....q....q....q....q....q....q....q....q
+            ....q....q....q....q...
+            """.filter { !$0.isWhitespace }
+        var engine = CrySessionManager(), config = MonitoringConfiguration()
+        config.alertDuration = 30; engine.configure(config)
+        let origin = Date(timeIntervalSince1970: 1000), capture = UUID(), listener = UUID()
+        var alerts: [CryAlert] = [], frame = 0, end = 4.0
+        _ = engine.consumeClassification(.started(id: capture, at: origin.addingTimeInterval(-10), sampleRate: 48_000,
+            voiceProcessing: false), at: origin, listenerId: listener)
+        for reading in recording {
+            let now = origin.addingTimeInterval(Double(frame) / 4)
+            if reading == "#" || reading == "." {
+                frame += 1
+                alerts += engine.consume(.init(timestamp: origin.addingTimeInterval(Double(frame) / 4),
+                    dbFS: reading == "#" ? -15 : -60, window: .init(captureID: capture, startFrame: Int64(frame - 1) * 12000,
+                    endFrame: Int64(frame) * 12000, sampleRate: 48000)), listenerId: listener)
+            } else {
+                alerts += engine.consumeClassification(.result(.init(captureID: capture,
+                    windowStart: origin.addingTimeInterval(end - 4), windowEnd: origin.addingTimeInterval(end),
+                    confidence: reading == "C" ? 0.9 : 0.1, observedAt: now, audioWindowEndAt: now)), at: now, listenerId: listener)
+                end += 1
+            }
+        }
+        let alert = try XCTUnwrap(alerts.first)
+        XCTAssertEqual(alerts.count, 1)
+        // The cry starts about 7 s in and lasts until about 158 s.
+        XCTAssertEqual(alert.createdAt.timeIntervalSince(origin), 51, accuracy: 2)
+    }
+
     func testMissingRMSReadingsDoNotDonatePositiveTime() {
         var s = Simulation(); var config = MonitoringConfiguration(); config.alertDuration = 5
         s.engine.configure(config); s.run(3)
@@ -337,13 +390,13 @@ final class CrySessionTests: XCTestCase {
         let fresh = MonitoringConfiguration()
         XCTAssertEqual(fresh.alertDuration, 5)
         XCTAssertEqual(fresh.repeatInterval, 5)
-        XCTAssertEqual(fresh.snoozeDuration, 60)
+        XCTAssertEqual(fresh.snoozeDuration, 300)
         for legacy in ["null", "15", "120", "300"] {
             let data = Data("{\"alertDuration\":300,\"quietResetDuration\":20,\"repeatInterval\":\(legacy),\"absoluteThreshold\":-35}".utf8)
             let restored = try JSONDecoder().decode(MonitoringConfiguration.self, from: data)
             XCTAssertEqual(restored.alertDuration, 300)
             XCTAssertEqual(restored.repeatInterval, 5)
-            XCTAssertEqual(restored.snoozeDuration, 60)
+            XCTAssertEqual(restored.snoozeDuration, 300)
             XCTAssertTrue(restored.isValid)
         }
     }
@@ -506,6 +559,40 @@ final class CrySessionTests: XCTestCase {
         XCTAssertEqual(restored.snapshot.failedAlerts.first?.failedAt, s.time)
         XCTAssertEqual(restored.snapshot.failedAlerts.map(\.alert), [alert])
         XCTAssertEqual(restored.snapshot.pending.map { $0.alert.eventId }, [other.eventId])
+    }
+    func testRejectedAlertLetsAStillCryingEpisodeAlertAgainAfterAMinute() throws {
+        var s = Simulation(); s.run(306)
+        let first = try XCTUnwrap(s.emitted.first)
+        s.engine.rejected(first.eventId, at: s.time)
+        XCTAssertTrue(s.engine.snapshot.pending.isEmpty)
+        XCTAssertEqual(s.engine.snapshot.failedAlerts.map(\.alert), [first])
+        s.run(30)
+        XCTAssertEqual(s.emitted.count, 1, "Re-alerts after a rejection are spaced out")
+        s.run(31)
+        XCTAssertEqual(s.emitted.count, 2)
+        let second = try XCTUnwrap(s.emitted.last)
+        XCTAssertNotEqual(second.eventId, first.eventId)
+        XCTAssertEqual(second.episodeId, first.episodeId)
+        XCTAssertFalse(second.isRepeat)
+        XCTAssertEqual(second.durationSeconds, second.createdAt.timeIntervalSince(second.cryStartedAt), accuracy: 0.001)
+        // A failure the server stored (its own reminders apply) never re-alerts.
+        var stored = Simulation(); stored.run(306)
+        stored.engine.permanentlyFailed(try XCTUnwrap(stored.emitted.first).eventId, at: stored.time)
+        stored.run(120)
+        XCTAssertEqual(stored.emitted.count, 1)
+    }
+    func testLaterAcceptedAlertClearsTheShownFailureButKeepsItsHistory() throws {
+        var s = Simulation(); s.run(306)
+        let first = try XCTUnwrap(s.emitted.first)
+        s.engine.rejected(first.eventId, at: s.time)
+        XCTAssertEqual(s.engine.snapshot.unresolvedFailure?.id, first.eventId)
+        s.run(61)
+        let second = try XCTUnwrap(s.emitted.last)
+        s.engine.delivered(second.eventId, at: s.time)
+        XCTAssertNil(s.engine.snapshot.unresolvedFailure)
+        XCTAssertEqual(s.engine.snapshot.failedAlerts.map(\.alert), [first])
+        let restored = try JSONDecoder().decode(SessionSnapshot.self, from: JSONEncoder().encode(s.engine.snapshot))
+        XCTAssertNil(restored.unresolvedFailure)
     }
     func testPermanentFailureHistoryIsBoundedAndKeepsNewestFailures() {
         var engine = CrySessionManager()

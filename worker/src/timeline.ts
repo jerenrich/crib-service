@@ -1,3 +1,4 @@
+import {connectionAlertDelays} from './connection-timing';
 import {APIError,type Device,type Env,type Heartbeat} from './types';
 import {pairFor} from './devices';
 
@@ -7,16 +8,15 @@ export interface TimelineEvent {
 }
 type Pair={parent_id:string;listener_id:string;created_at:number};
 const hour=3600000;
-export function timelineInsert(env:Env,pair:Pair,event:TimelineEvent) {
+const silencedStatusSQL="CASE WHEN sent_at IS NULL AND acknowledged_at IS NOT NULL AND COALESCE(json_extract(payload,'$.isTest'),0)=0 THEN 'silenced' ELSE status END";
+export function timelineInsert(env:Env,pair:Pair,event:TimelineEvent,guard?:{requiredID:string}|{currentHeartbeat:string}) {
+ const [required,args]=!guard?['',[]]:'requiredID' in guard
+  ?[' AND EXISTS(SELECT 1 FROM timeline_events WHERE parent_id=? AND listener_id=? AND pair_created_at=? AND id=?)',[pair.parent_id,pair.listener_id,pair.created_at,guard.requiredID]]
+  :[' AND EXISTS(SELECT 1 FROM heartbeats WHERE listener_id=? AND received_at=?)',[pair.listener_id,guard.currentHeartbeat]];
  return env.DB.prepare(`INSERT INTO timeline_events(id,parent_id,listener_id,pair_created_at,kind,occurred_at,payload)
- SELECT ?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM pairs WHERE parent_id=? AND listener_id=? AND created_at=?)
- ON CONFLICT DO NOTHING`).bind(event.id,pair.parent_id,pair.listener_id,pair.created_at,event.kind,Date.parse(event.occurredAt),JSON.stringify(event),pair.parent_id,pair.listener_id,pair.created_at);
-}
-/** Inserts `event` only when the timeline already holds the row `requiredID`. */
-function timelineInsertIf(env:Env,pair:Pair,event:TimelineEvent,requiredID:string) {
- return env.DB.prepare(`INSERT INTO timeline_events(id,parent_id,listener_id,pair_created_at,kind,occurred_at,payload)
- SELECT ?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM timeline_events WHERE parent_id=? AND listener_id=? AND pair_created_at=? AND id=?)
- ON CONFLICT DO NOTHING`).bind(event.id,pair.parent_id,pair.listener_id,pair.created_at,event.kind,Date.parse(event.occurredAt),JSON.stringify(event),pair.parent_id,pair.listener_id,pair.created_at,requiredID);
+ SELECT ?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM pairs WHERE parent_id=? AND listener_id=? AND created_at=?)${required}
+ ON CONFLICT DO NOTHING`).bind(event.id,pair.parent_id,pair.listener_id,pair.created_at,event.kind,Date.parse(event.occurredAt),JSON.stringify(event),pair.parent_id,pair.listener_id,pair.created_at,
+  ...args);
 }
 /** `afterMs` is when the gap counted as missing: 3 minutes, or a shorter alert delay. */
 export function missingHeartbeat(last:string,afterMs=180000):TimelineEvent {
@@ -36,8 +36,13 @@ export function heartbeatTimeline(env:Env,pair:Pair,beat:Heartbeat,previous:{rec
   events.push({id:`restored:${previous.received_at}`,kind:'connection_restored',occurredAt:stamp,endAt:previous.received_at});
  }
  // Never describe the first observation as an exact start/stop time.
- if(!old||old.monitoring!==beat.monitoring||old.microphoneActive!==beat.microphoneActive||old.detectionPaused!==beat.detectionPaused||previous&&now-Date.parse(previous.received_at)>180000)
-  events.push({id:`state:${stamp}`,kind:beat.monitoring?'monitoring_observed':beat.detectionPaused?'detection_paused_observed':beat.microphoneActive?'standby_observed':'stopped_observed',occurredAt:stamp});
+ const observedKind=beat.monitoring?'monitoring_observed':beat.detectionPaused?'detection_paused_observed':beat.microphoneActive?'standby_observed':'stopped_observed';
+ const stateRecorded=!old||old.monitoring!==beat.monitoring||old.microphoneActive!==beat.microphoneActive||old.detectionPaused!==beat.detectionPaused||Boolean(previous&&now-Date.parse(previous.received_at)>180000);
+ if(stateRecorded){
+  // Two heartbeats in one millisecond share this id; the later state replaces
+  // the earlier one (see the conflict clause below), as in the heartbeats row.
+  events.push({id:`state:${stamp}`,kind:observedKind,occurredAt:stamp});
+ }
  events.push({id:`coverage:${Math.floor(now/hour)}`,kind:beat.monitoring?'coverage_active':beat.microphoneActive?'coverage_standby':'coverage_stopped',occurredAt:stamp});
  if(old&&!(beat.timelineEvents?.length)) {
   if(old.powerConnected!==beat.powerConnected)events.push({id:`power:${stamp}`,kind:beat.powerConnected?'power_connected':'power_disconnected',occurredAt:stamp});
@@ -53,20 +58,26 @@ export function heartbeatTimeline(env:Env,pair:Pair,beat:Heartbeat,previous:{rec
  const accepted=events.filter(e=>Date.parse(e.occurredAt)>=pair.created_at&&Date.parse(e.occurredAt)<=now+5000&&
   (!e.episodeID||!e.endAt||Date.parse(e.endAt)>=pair.created_at));
  // A second detector can confirm an earlier onset after the first heartbeat.
- // Only move that episode's start earlier; retries and other events stay stable.
+ // Only move that episode's start earlier, and let a later heartbeat in the same
+ // millisecond replace an observed state; retries and other events stay stable.
  // A gap shorter than 3 minutes is history only if the cron recorded it for a
- // short alert delay; then close it here too.
- const restored=previous&&!events.some(e=>e.kind==='heartbeat_missing')?[timelineInsertIf(env,pair,
-  {id:`restored:${previous.received_at}`,kind:'connection_restored',occurredAt:stamp,endAt:previous.received_at},`missing:${previous.received_at}`)]:[];
+ // short alert delay (1 minute at least); then close it here too, along with a
+ // fresh state observation so coverage resumes immediately instead of waiting
+ // for the next hourly sample.
+ const shortRecovery=Boolean(previous&&now-Date.parse(previous.received_at)>connectionAlertDelays[0]*1000&&!events.some(e=>e.kind==='heartbeat_missing'));
+ const restored=shortRecovery?[
+  timelineInsert(env,pair,{id:`restored:${previous!.received_at}`,kind:'connection_restored',occurredAt:stamp,endAt:previous!.received_at},{requiredID:`missing:${previous!.received_at}`}),
+  ...(!stateRecorded?[timelineInsert(env,pair,{id:`state:${stamp}`,kind:observedKind,occurredAt:stamp},{requiredID:`missing:${previous!.received_at}`})]:[])
+ ]:[];
  return [...restored,env.DB.prepare(`INSERT INTO timeline_events(id,parent_id,listener_id,pair_created_at,kind,occurred_at,payload)
   SELECT json_extract(value,'$.id'),?,?,?,json_extract(value,'$.kind'),
   CAST(ROUND((julianday(json_extract(value,'$.occurredAt'))-2440587.5)*86400000) AS INTEGER),value
   FROM json_each(?) WHERE EXISTS(SELECT 1 FROM pairs WHERE parent_id=? AND listener_id=? AND created_at=?)
-  ON CONFLICT DO UPDATE SET occurred_at=excluded.occurred_at,payload=excluded.payload
-  WHERE timeline_events.kind='cry_started' AND excluded.kind='cry_started'
+  ON CONFLICT DO UPDATE SET kind=excluded.kind,occurred_at=excluded.occurred_at,payload=excluded.payload
+  WHERE (timeline_events.kind='cry_started' AND excluded.kind='cry_started' AND excluded.occurred_at<timeline_events.occurred_at
+   OR timeline_events.id LIKE 'state:%')
   AND timeline_events.parent_id=excluded.parent_id AND timeline_events.listener_id=excluded.listener_id
-  AND timeline_events.pair_created_at=excluded.pair_created_at
-  AND excluded.occurred_at<timeline_events.occurred_at`).bind(pair.parent_id,pair.listener_id,pair.created_at,JSON.stringify(accepted),pair.parent_id,pair.listener_id,pair.created_at)];
+  AND timeline_events.pair_created_at=excluded.pair_created_at`).bind(pair.parent_id,pair.listener_id,pair.created_at,JSON.stringify(accepted),pair.parent_id,pair.listener_id,pair.created_at)];
 }
 
 export async function timeline(env:Env,device:Device) {
@@ -79,17 +90,21 @@ export async function timeline(env:Env,device:Device) {
   env.DB.prepare(`SELECT payload FROM timeline_events WHERE parent_id=? AND listener_id=? AND pair_created_at=? AND occurred_at<?
    AND kind IN ('monitoring_started','monitoring_stopped','monitoring_paused','audio_interrupted','audio_resumed','monitoring_unverified','monitoring_observed','stopped_observed','standby_observed','detection_paused','detection_resumed','detection_paused_observed','heartbeat_missing','connection_restored','coverage_active','coverage_stopped','coverage_standby') ORDER BY occurred_at DESC,id DESC LIMIT 1`)
    .bind(pair.parent_id,pair.listener_id,pair.created_at,cutoff).first<{payload:string}>(),
-  env.DB.prepare(`SELECT episode_id,CASE WHEN delivery_state IS NOT NULL THEN 'both' ELSE push_target END AS push_target,status,COALESCE(json_extract(payload,'$.isTest'),0) AS test,
+  // A real alert acknowledged without ever being sent was silenced by a snooze,
+  // a Stop or a settled episode. Show it as 'silenced' rather than hiding it.
+  env.DB.prepare(`SELECT episode_id,CASE WHEN delivery_state IS NOT NULL THEN 'both' ELSE push_target END AS push_target,${silencedStatusSQL} AS status,COALESCE(json_extract(payload,'$.isTest'),0) AS test,
    COALESCE(json_extract(payload,'$.type') IN ('listener_disconnected','monitoring_failed'),0) AS disconnected,COUNT(*) AS count,MIN(COALESCE(sent_at,json_extract(payload,'$.createdAt'))) AS first_at,
    MAX(COALESCE(sent_at,json_extract(payload,'$.createdAt'))) AS last_at
    FROM events WHERE parent_id=? AND listener_id=? AND created_at>=? AND
    COALESCE(sent_at,json_extract(payload,'$.createdAt'))>=? AND COALESCE(sent_at,json_extract(payload,'$.createdAt'))<=?
-   AND (acknowledged_at IS NULL OR sent_at IS NOT NULL)
-   GROUP BY episode_id,CASE WHEN delivery_state IS NOT NULL THEN 'both' ELSE push_target END,status,test,disconnected ORDER BY first_at DESC LIMIT 401`)
+   AND (acknowledged_at IS NULL OR sent_at IS NOT NULL OR COALESCE(json_extract(payload,'$.isTest'),0)=0)
+   GROUP BY episode_id,CASE WHEN delivery_state IS NOT NULL THEN 'both' ELSE push_target END,${silencedStatusSQL},test,disconnected ORDER BY first_at DESC LIMIT 401`)
    .bind(pair.parent_id,pair.listener_id,pair.created_at,new Date(cutoff).toISOString(),new Date(now).toISOString())
    .all<{episode_id:string;push_target:string|null;status:string;test:number;disconnected:number;count:number;first_at:string;last_at:string}>(),
-  env.DB.prepare(`SELECT id,state,status,sent_at,created_at FROM connection_notices WHERE parent_id=? AND listener_id=? AND created_at>=? ORDER BY created_at DESC LIMIT 201`)
-   .bind(pair.parent_id,pair.listener_id,Math.max(pair.created_at,cutoff)).all<{id:string;state:string;status:string;sent_at:string|null;created_at:number}>(),
+  // A notice still in its first hold (stoppedNoticeGraceMs) is not an alert yet: a Pause may cancel it.
+  env.DB.prepare(`SELECT id,state,status,sent_at,created_at FROM connection_notices WHERE parent_id=? AND listener_id=? AND created_at>=?
+   AND NOT (status='pending' AND attempts=0 AND next_attempt>?) ORDER BY created_at DESC LIMIT 201`)
+   .bind(pair.parent_id,pair.listener_id,Math.max(pair.created_at,cutoff),now).all<{id:string;state:string;status:string;sent_at:string|null;created_at:number}>(),
   env.DB.prepare('SELECT received_at,metadata FROM heartbeats WHERE listener_id=?').bind(pair.listener_id).first<{received_at:string;metadata:string}>()
  ]);
  const events:TimelineEvent[]=journal.results.slice(0,1000).map(row=>JSON.parse(row.payload) as TimelineEvent);

@@ -122,6 +122,16 @@ struct OvernightSetupView: View {
             } else {
                 if !model.canStartMonitoringRemotely && model.pendingMonitoringCommand == nil && !model.requestingMonitoring {
                     NurseryMonitoringInstruction()
+                } else if model.restartGate(at: model.now) != nil || model.powerGate(at: model.now) != nil,
+                          model.pendingMonitoringCommand == nil, !model.requestingMonitoring {
+                    let restart = model.restartGate(at: model.now)
+                    if let restart { RestartGateNotice(restartAt: restart, now: model.now) }
+                    if let power = model.powerGate(at: model.now) { PowerGateNotice(readiness: power, listener: false) }
+                    HoldToConfirmButton(title: PowerGate.holdTitle(restartAt: restart, now: model.now),
+                                        tint: restart != nil ? RestartGate.red : Palette.amber) {
+                        Task { await model.requestMonitoring(true, ignoringRestartGate: true, ignoringPowerGate: true) }
+                    }
+                    .disabled(model.managingDevice)
                 } else {
                     Button(model.pendingMonitoringCommand != nil || model.requestingMonitoring ? "Starting…" : "Start Monitoring") {
                         Task { await model.requestMonitoring(true) }

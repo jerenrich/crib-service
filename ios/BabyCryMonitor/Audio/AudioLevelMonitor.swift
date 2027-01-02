@@ -137,6 +137,7 @@ extension AudioLevelProviding {
     private let otherAudioPollInterval: Duration
     private let otherAudioResumeDelay: Duration
     private let reactivationRetryDelays: [Duration]
+    private let recordPermission: @MainActor () async -> Bool
     /// The last Start asked for voice-processing capture. Recovery asks for it
     /// too; while locked the driver falls back to .measurement when iOS refuses.
     private var wantsIdleVoiceProcessing = false
@@ -166,7 +167,8 @@ extension AudioLevelProviding {
     init(driver: (any AudioCaptureDriving)? = nil, currentTime: @escaping () -> ContinuousClock.Instant = { .now },
          sampleStream: AsyncStream<AudioLevelSample>? = nil, otherAudioPlaying: (@MainActor () -> Bool)? = nil,
          otherAudioPollInterval: Duration = .milliseconds(250), otherAudioResumeDelay: Duration = .seconds(5),
-         reactivationRetryDelays: [Duration] = [.seconds(1), .seconds(3), .seconds(10)]) {
+         reactivationRetryDelays: [Duration] = [.seconds(1), .seconds(3), .seconds(10)],
+         recordPermission: (@MainActor () async -> Bool)? = nil) {
         let pair = AsyncStream<AudioLevelSample>.makeStream(bufferingPolicy: .bufferingNewest(16))
         let classifications = AsyncStream<SoundClassificationEvent>.makeStream(bufferingPolicy: .bufferingNewest(64))
         levels = sampleStream ?? pair.stream
@@ -183,6 +185,11 @@ extension AudioLevelProviding {
         self.otherAudioPollInterval = otherAudioPollInterval
         self.otherAudioResumeDelay = otherAudioResumeDelay
         self.reactivationRetryDelays = reactivationRetryDelays
+        // An injected driver never opens the microphone. Asking iOS would show
+        // a permission alert that nobody answers in a test host.
+        if let recordPermission { self.recordPermission = recordPermission }
+        else if driver == nil { self.recordPermission = { await AVAudioApplication.requestRecordPermission() } }
+        else { self.recordPermission = { true } }
         classificationTask = Task { [weak self] in
             for await event in classifications.stream {
                 guard !Task.isCancelled else { break }
@@ -201,7 +208,7 @@ extension AudioLevelProviding {
         })
     }
     deinit { classificationTask?.cancel(); otherAudioTask?.cancel() }
-    func requestPermission() async -> Bool { await AVAudioApplication.requestRecordPermission() }
+    func requestPermission() async -> Bool { await recordPermission() }
     func start(idleVoiceProcessing: Bool) async throws {
         try Task.checkCancellation()
         wantsIdleVoiceProcessing = idleVoiceProcessing
@@ -356,6 +363,9 @@ extension AudioLevelProviding {
             // down. Recover it as after a lost route instead of leaving it deaf.
             guard generation == expected, wantsMonitoring, !(error is CancellationError) else { throw error }
             log?.record("audio_capture_restore_failed", code: 1, error: error)
+            // Cover the retries and any failure report if the phone locks meanwhile.
+            let grant = BackgroundTimeGrant.begin("AudioReactivation") {}
+            defer { grant.end() }
             report(.recovering("Audio route changed. Recovering microphone…"))
             if await retryReactivation(generation: expected) { reportActive() }
             else if generation == expected, wantsMonitoring {
@@ -387,6 +397,9 @@ extension AudioLevelProviding {
             // The rebuild tore capture down. Reactivate as after a lost route.
             guard generation == expected, wantsMonitoring, !(error is CancellationError) else { return }
             log?.record("audio_capture_restore_failed", error: error)
+            // Cover the retries and any failure report if the phone locks meanwhile.
+            let grant = BackgroundTimeGrant.begin("AudioReactivation") {}
+            defer { grant.end() }
             report(.recovering("Audio route changed. Recovering microphone…"))
             if await retryReactivation(generation: expected) { reportActive(); return }
             guard generation == expected, wantsMonitoring else { return }
@@ -449,12 +462,10 @@ extension AudioLevelProviding {
         }
     }
     /// When an interruption ends, the other session may not have released
-    /// audio yet. Retry briefly under background time instead of giving up,
-    /// since a locked Listener otherwise stays deaf until someone opens it.
+    /// audio yet. Retry briefly instead of giving up, since a locked Listener
+    /// otherwise stays deaf until someone opens it. The caller holds background time.
     private func retryReactivation(generation expected: Int) async -> Bool {
         guard !reactivationRetryDelays.isEmpty else { return false }
-        let grant = BackgroundTimeGrant.begin("AudioReactivation") {}
-        defer { grant.end() }
         for (index, delay) in reactivationRetryDelays.enumerated() {
             do { try await Task.sleep(for: delay) } catch { return false }
             guard generation == expected, wantsMonitoring else { return false }
@@ -664,6 +675,12 @@ extension AudioLevelProviding {
         } catch {
             guard generation == expected, wantsMonitoring else { return }
             log?.record("audio_interrupted", code: unprompted ? 1 : 0, error: error)
+            // Hold background time through the retries and the failure report. That
+            // report queues the monitoring-stopped alert and begins its upload under
+            // the app's own grant; ending this one first could suspend a locked
+            // Listener before the Parent hears that monitoring stopped.
+            let grant = BackgroundTimeGrant.begin("AudioReactivation") {}
+            defer { grant.end() }
             if await retryReactivation(generation: expected) {
                 logStop(stopped, phase: "stopped", reason: stopReason)
                 logSound(phase: "capture_restored")

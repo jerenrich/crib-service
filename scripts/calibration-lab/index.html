@@ -196,7 +196,7 @@ tr.sel td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
       <div class="field tunable">
         <label for="duration">Observation window <output id="durationOut"></output></label>
         <input type="range" id="duration" min="0" max="6" step="1">
-        <div class="hint">How long sound must last (80% of the time) before an alert. The app offers 5 s, 30 s, 1, 2, 3, 5 and 10 min.</div>
+        <div class="hint">How long sound must last (75% of the time) before an alert. The app offers 5 s, 30 s, 1, 2, 3, 5 and 10 min.</div>
       </div>
       <div class="field tunable">
         <div class="label">Reset after quiet</div>
@@ -211,6 +211,8 @@ tr.sel td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
           <label for="classThr" class="label">Confidence needed <output id="classThrOut"></output></label>
           <input type="range" id="classThr" min="0.1" max="0.95" step="0.05">
           <div class="hint">Fixed at 0.60 in the app.</div>
+          <label class="check"><input type="checkbox" id="total"> Add up stop-start crying</label>
+          <div class="hint">Also alerts when crying adds up to one observation window (at least 30 s) within three times as long, however broken up. Always on in the app since this rule was added.</div>
         </div>
       </div>
       <div class="field">
@@ -227,7 +229,7 @@ tr.sel td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
         <div class="field">
           <label for="fraction">Required coverage <output id="fractionOut"></output></label>
           <input type="range" id="fraction" min="0.5" max="1" step="0.05">
-          <div class="hint">Share of the window that must be above the threshold. 80% in the app.</div>
+          <div class="hint">Share of the window that must be above the threshold. 75% in the app; the latest 5 seconds always need 80%.</div>
         </div>
       </details>
     </section>
@@ -261,7 +263,7 @@ tr.sel td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
         <button class="tab" data-tab="sweep">Compare settings</button>
         <span class="spacer"></span>
         <span class="note" id="tabNote"></span>
-        <div class="seg" id="sweepBy" style="margin:0 0 6px"><button data-v="threshold">Threshold</button><button data-v="alertDuration">Observation window</button></div>
+        <div class="seg" id="sweepBy" style="margin:0 0 6px"><button data-v="threshold">Threshold</button><button data-v="alertDuration">Observation window</button><button data-v="requiredFraction">Required coverage</button></div>
       </div>
       <div class="scroll" id="paneAlerts"><table id="events"></table></div>
       <div class="scroll" id="paneSweep" hidden><table class="sweep" id="sweep"></table><div class="note" id="sweepNote" style="margin-top:8px"></div></div>
